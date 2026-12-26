@@ -17,4 +17,6 @@ git -C "$db" log -1 --format='RustSec %H %cs'
 cargo audit --db "$db" --no-fetch --no-yanked --deny warnings
 ./scripts/check
 cargo test --locked -p argus-recorder
-"${PYTHON:-target/vision-test/bin/python}" -B benchmarks/test_vision.py -v
+python=${PYTHON:-target/vision-test/bin/python}
+"$python" -B benchmarks/test_host.py -v
+"$python" -B benchmarks/test_vision.py -v

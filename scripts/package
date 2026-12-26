@@ -37,6 +37,8 @@ version="$base+git$SOURCE_DATE_EPOCH.$(printf %.12s "$revision")"
 pkg="debian/$name"
 mkdir -p "$pkg/DEBIAN"
 install -D -m 0755 "target/release/$name" "$pkg/usr/bin/$name"
+install -D -m 0755 deploy/debian/host_check.py "$pkg/usr/sbin/argus-host-check"
+install -D -m 0644 deploy/debian/sshd.conf "$pkg/usr/share/argus/sshd.conf"
 install -D -m 0644 deploy/debian/argus-recorder@.service "$pkg/usr/lib/systemd/system/argus-recorder@.service"
 install -D -m 0644 deploy/debian/argus.sysusers "$pkg/usr/lib/sysusers.d/argus.conf"
 install -D -m 0644 deploy/debian/argus.tmpfiles "$pkg/usr/lib/tmpfiles.d/argus.conf"
@@ -51,7 +53,7 @@ Section: video
 Priority: optional
 Architecture: amd64
 Maintainer: Argus contributors <coolblu@users.noreply.github.com>
-Depends: ffmpeg, systemd (>= 257), ${deps#shlibs:Depends=}
+Depends: ffmpeg, systemd (>= 257), python3, util-linux, ${deps#shlibs:Depends=}
 Homepage: https://github.com/coolblu/argus
 Description: Argus local video recorder and archive verifier
 EOF
