@@ -355,6 +355,20 @@ pub(super) fn capture(
     })
 }
 
+fn schema_version(db: &Connection) -> io::Result<i64> {
+    let version = db
+        .prepare_cached("PRAGMA user_version")
+        .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
+        .map_err(io::Error::other)?;
+    match version {
+        0..=2 => Ok(version),
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "unsupported archive schema",
+        )),
+    }
+}
+
 fn open(dir: &Path, writer: Option<SourceClock>) -> io::Result<Connection> {
     let path = dir.join("archive/index.sqlite");
     let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -391,6 +405,13 @@ fn open(dir: &Path, writer: Option<SourceClock>) -> io::Result<Connection> {
         Some(db) => db,
         None => Connection::open_with_flags(path, flags).map_err(io::Error::other)?,
     };
+    let version = schema_version(&db)?;
+    let wrong_clock =
+        || io::Error::new(ErrorKind::InvalidInput, "source clock differs from archive");
+    if version != 0 && writer.is_some_and(|clock| (clock == SourceClock::UnixMs) != (version == 2))
+    {
+        return Err(wrong_clock());
+    }
     // New indexes write smaller WAL frames for each individual commit.
     // SQLite leaves the page size of populated databases unchanged.
     db.execute_batch("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
@@ -400,41 +421,29 @@ fn open(dir: &Path, writer: Option<SourceClock>) -> io::Result<Connection> {
        ) WITHOUT ROWID;
        CREATE INDEX IF NOT EXISTS times ON fragments(start,end);
        CREATE INDEX IF NOT EXISTS spans ON fragments(end-start);").map_err(io::Error::other)?;
-    let version: i64 = db
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(io::Error::other)?;
-    let wrong_clock =
-        || io::Error::new(ErrorKind::InvalidInput, "source clock differs from archive");
-    match version {
-        0 => {
-            let tx = db.transaction().map_err(io::Error::other)?;
-            tx.execute_batch(include_str!("history.sql"))
-                .map_err(io::Error::other)?;
-            if writer == Some(SourceClock::UnixMs) {
-                // Only an empty archive can opt in. Version 2 uses the same
-                // range index, but prevents older writers from mixing clocks.
-                if tx
-                    .query_row("SELECT EXISTS(SELECT 1 FROM fragments)", [], |row| {
-                        row.get::<_, bool>(0)
-                    })
-                    .map_err(io::Error::other)?
-                    || fs::read_dir(dir.join(".capture-watch"))?
-                        .next()
-                        .transpose()?
-                        .is_some()
-                {
-                    return Err(wrong_clock());
-                }
-                tx.pragma_update(None, "user_version", 2)
-                    .map_err(io::Error::other)?;
+    if version == 0 {
+        let tx = db.transaction().map_err(io::Error::other)?;
+        tx.execute_batch(include_str!("history.sql"))
+            .map_err(io::Error::other)?;
+        if writer == Some(SourceClock::UnixMs) {
+            // Only an empty archive can opt in. Version 2 uses the same
+            // range index, but prevents older writers from mixing clocks.
+            if tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM fragments)", [], |row| {
+                    row.get::<_, bool>(0)
+                })
+                .map_err(io::Error::other)?
+                || fs::read_dir(dir.join(".capture-watch"))?
+                    .next()
+                    .transpose()?
+                    .is_some()
+            {
+                return Err(wrong_clock());
             }
-            tx.commit().map_err(io::Error::other)?;
+            tx.pragma_update(None, "user_version", 2)
+                .map_err(io::Error::other)?;
         }
-        1 | 2 if writer.is_some_and(|clock| (clock == SourceClock::UnixMs) != (version == 2)) => {
-            return Err(wrong_clock());
-        }
-        1 | 2 => {}
-        _ => return Err(invalid("unsupported archive schema")),
+        tx.commit().map_err(io::Error::other)?;
     }
     Ok(db)
 }
@@ -470,11 +479,17 @@ fn process(
     };
     let decoded_at = Instant::now();
     let (start, end) = (ms(evidence.span.start)?, ms(evidence.span.end)?);
-    db.prepare_cached("INSERT INTO fragments VALUES(?,?,?,?,?,?,?)")
+    let inserted = db
+        .prepare_cached("INSERT INTO fragments VALUES(?,?,?,?,?,?,?)")
         .and_then(|mut stmt| {
             stmt.execute(params![f.id, f.init, f.offset, f.len, f.crc, start, end])
         })
         .map_err(io::Error::other)?;
+    if inserted != 1 {
+        return Err(io::Error::other(
+            "archive index did not insert the fragment",
+        ));
+    }
     let committed = Instant::now();
     peaks[1] = peaks[1].max(committed.duration_since(closed));
     if let Some(monitor) = monitor {
@@ -633,10 +648,14 @@ pub(super) fn query(dir: &Path, action: &str, window: Option<Range<Duration>>) -
     let mut decoder = (action == "verify")
         .then(|| Decoder::new(None))
         .transpose()?;
-    let mut respond = |window: Range<Duration>| match action {
-        "history" => indexed(&db, window),
-        "review" => review(dir, &db, &window),
-        _ => media_window(dir, &db, window, decoder.as_mut()),
+    let mut respond = |window: Range<Duration>| {
+        // A persistent reader can see a new index format between requests.
+        schema_version(&db)?;
+        match action {
+            "history" => indexed(&db, window),
+            "review" => review(dir, &db, &window),
+            _ => media_window(dir, &db, window, decoder.as_mut()),
+        }
     };
     if let Some(window) = window {
         return respond(window);

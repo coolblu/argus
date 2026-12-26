@@ -304,6 +304,15 @@ class Ingest(IngestFixture):
             self.assertTrue(pending.samefile(first))
             self.assertEqual(index.exists(), empty)
 
+    def test_unknown_archive_version_prevents_a_service_restart_loop(self):
+        self.start()
+        self.stop()
+        with closing(sqlite3.connect(self.camera / "archive/index.sqlite")) as db:
+            db.execute("PRAGMA user_version=99")
+        result = sp.run(self.worker.args, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 78, result.stderr)
+        self.assertIn(b"unsupported archive schema", result.stderr)
+
     def test_timed_writer_cannot_relabel_a_relative_archive(self):
         self.start()
         pull(self.frames[:40], self.connection).check_returncode()

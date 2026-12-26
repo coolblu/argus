@@ -1144,6 +1144,90 @@ fn empty_reconnect_never_starts_a_failing_muxer() -> io::Result<()> {
 }
 
 #[test]
+fn ignored_insert_keeps_the_fragment_pending_until_it_is_indexed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = scratch("ignored-insert")?;
+    fs::create_dir(dir.join("archive"))?;
+    recover(&dir)?;
+    let db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
+    db.execute_batch(
+        "CREATE TRIGGER skip BEFORE INSERT ON fragments BEGIN SELECT RAISE(IGNORE); END;",
+    )?;
+    assert!(!stop_with_buffered_input(&dir, &super::video_for("0", 2)?)?);
+    let retry = Command::new(RECORDER).arg("recover").arg(&dir).output()?;
+    assert!(!retry.status.success());
+    assert!(
+        retry.stdout.is_empty(),
+        "acknowledged an uncommitted fragment"
+    );
+    assert_eq!(coverage(&dir, "0", "2000")?, "unknown 0..2000 ms\n");
+    db.execute_batch("DROP TRIGGER skip")?;
+    drop(db);
+    recover(&dir)?;
+    assert_eq!(ranges(&coverage(&dir, "0", "2000")?), ["0-2000"]);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn queries_reject_newer_time_units_even_between_requests() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::process::Stdio;
+    let dir = scratch("future-clock")?;
+    assert!(stop_with_buffered_input(&dir, &super::video_for("0", 2)?)?);
+    let mut reader = super::Worker(
+        Command::new(RECORDER)
+            .arg("history")
+            .arg(&dir)
+            .arg("--stdin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut input = reader.0.stdin.take().ok_or("stdin")?;
+    let mut output = BufReader::new(reader.0.stdout.take().ok_or("stdout")?);
+    writeln!(input, "0 2000")?;
+    assert_eq!(session_reply(&mut output)?, "indexed 0..2000 ms\ndone\n");
+    let db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
+    db.execute_batch("BEGIN; UPDATE fragments SET end=180000; PRAGMA user_version=3; COMMIT;")?;
+    writeln!(input, "2000 180000")?;
+    drop(input);
+    assert_eq!(session_reply(&mut output)?, "");
+    assert!(!reader.0.wait()?.success());
+    for action in ["history", "coverage", "verify", "review"] {
+        let result = Command::new(RECORDER)
+            .arg(action)
+            .arg(&dir)
+            .args(["0", "180000"])
+            .output()?;
+        assert!(!result.status.success(), "{action}");
+        assert!(result.stdout.is_empty(), "{action}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported archive schema"));
+    }
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn recovery_leaves_an_unrecognized_database_untouched() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = scratch("future-index")?;
+    fs::create_dir(dir.join("archive"))?;
+    let path = dir.join("archive/index.sqlite");
+    rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version=3")?;
+    let before = fs::read(&path)?;
+    let result = Command::new(RECORDER).arg("recover").arg(&dir).output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported archive schema"));
+    assert!(
+        fs::read(path)? == before,
+        "recovery changed an unknown schema"
+    );
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn later_index_failure_cannot_roll_back_a_verified_predecessor()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = scratch("commit-prefix")?;

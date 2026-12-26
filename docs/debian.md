@@ -252,11 +252,14 @@ ExecStart=/usr/bin/argus-recorder serve %i /etc/argus/front.conf /srv/argus/reco
 ```
 
 Timed archives use index version 2. Media-clock archives use version 1.
-A writer with a mismatched clock exits 78. The query bounds and results
-always use the archive's clock in milliseconds, including after `recover`.
+The service exits 78 for a mismatched clock or unsupported index version.
+Query bounds and results use the archive's clock in milliseconds, including
+after `recover`.
 Keep a compatible reader and a matching backup for each version. Earlier
-writers cannot resume a timed archive. Never change `user_version` or
-replace the index to bypass this check.
+writers cannot resume a timed archive. Stop writers and close query
+sessions before migrating. Each request checks the index version, but
+a migration during a running query is unsafe. Never change `user_version`
+or replace the index to bypass this check.
 
 ## Interpret health
 
