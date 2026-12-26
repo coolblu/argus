@@ -58,3 +58,21 @@ on the host. Measure capture lag and available space under load, cancel
 builds first and disable co-location if recording degrades. Never execute
 fork or pull-request code on the recorder. A Unix account or container
 alone is insufficient isolation for arbitrary build scripts.
+
+## Build and verify the Debian package
+
+Use the same clean Git checkout and Debian compiler, linker, C headers
+and library versions for both builds. Install `dpkg-dev` and `python3`.
+Run `./scripts/package` in each of two independently checked out copies
+of the same revision. Compare the actual bytes with `cmp`. The package
+and SHA-256 sidecar are under `target/packages/`. The version contains
+the source timestamp and abbreviated commit ID. The full ID is inside
+`/usr/share/doc/argus-recorder/revision`.
+
+Archive both the approved package and its predecessor away from the
+recorder. Obtain the expected SHA-256 from a trusted, independent build
+log. A sidecar travelling with a package detects accidental corruption
+but cannot authenticate a replacement. Do not install or distribute a
+binary from a pull request. Keep builds internal pending licensing review.
+Reproducible builds here require the same toolchain and system libraries.
+Different Debian updates can change both generated code and dependencies.

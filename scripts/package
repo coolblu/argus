@@ -1,0 +1,62 @@
+#!/bin/sh
+set -eu
+umask 022
+cd "$(dirname "$0")/.."
+
+if [ "$(dpkg --print-architecture)" != amd64 ] || [ "$(cut -d. -f1 /etc/debian_version)" != 13 ]; then
+    echo "Build on Debian 13 amd64" >&2
+    exit 1
+fi
+changes=$(git status --porcelain)
+if [ -n "$changes" ]; then
+    echo "Package a clean commit" >&2
+    exit 1
+fi
+
+revision=$(git rev-parse HEAD)
+SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$revision")
+export SOURCE_DATE_EPOCH LC_ALL=C TZ=UTC CARGO_NET_OFFLINE=true
+out="$PWD/target/packages"
+mkdir -p "$out"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+mkdir source
+git -C "$OLDPWD" archive "$revision" > source.tar
+tar -xf source.tar -C source
+cd source
+
+# Compile the committed tree with fresh native objects and stable source paths.
+export CARGO_TARGET_DIR="$PWD/target"
+export RUSTFLAGS="--remap-path-prefix=$PWD=/src/argus --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+export CFLAGS="-ffile-prefix-map=$PWD=/src/argus -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+cargo build --locked --release -p argus-recorder --features archive
+name=argus-recorder
+base=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/argus-recorder/Cargo.toml", "rb"))["package"]["version"])')
+version="$base+git$SOURCE_DATE_EPOCH.$(printf %.12s "$revision")"
+pkg="debian/$name"
+mkdir -p "$pkg/DEBIAN" "$pkg/usr/share/doc/$name"
+install -D -m 0755 "target/release/$name" "$pkg/usr/bin/$name"
+printf '%s\n' "$revision" > "$pkg/usr/share/doc/$name/revision"
+printf 'Source: %s\n' "$name" > debian/control
+deps=$(dpkg-shlibdeps -O -e"$pkg/usr/bin/$name")
+cat > "$pkg/DEBIAN/control" <<EOF
+Package: $name
+Version: $version
+Section: video
+Priority: optional
+Architecture: amd64
+Maintainer: Argus contributors <coolblu@users.noreply.github.com>
+Depends: ffmpeg, ${deps#shlibs:Depends=}
+Homepage: https://github.com/coolblu/argus
+Description: Argus local video recorder and archive verifier
+EOF
+file="${name}_${version}_amd64.deb"
+dpkg-deb --root-owner-group --threads-max=1 --build "$pkg" "$work/$file"
+dpkg-deb --extract "$work/$file" "$work/check"
+cmp "$pkg/usr/bin/$name" "$work/check/usr/bin/$name"
+cd "$work"
+sha256sum "$file" > "$file.sha256"
+mv "$file" "$file.sha256" "$out/"
+cd "$out"
+sha256sum --check "$file.sha256"
