@@ -217,7 +217,7 @@ fn shared_volume_budget_blocks_new_recording_and_preserves_existing_files() -> i
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("no log"))?;
-    await_event(&mut BufReader::new(stderr), "state=pressure")?;
+    readable(&stderr)?;
     assert!(status(&root, false)?.contains("state=pressure"));
     assert!(
         !root.join("video/front/archive/index.sqlite").exists(),

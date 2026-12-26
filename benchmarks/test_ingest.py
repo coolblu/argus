@@ -110,6 +110,15 @@ class Ingest(unittest.TestCase):
         pull(self.frames, self.connection, transport="udp", loss=5).check_returncode()
         self.assert_archive(4000, [(1000, 3000, 10), (3000, 4000, 30)], ["unknown 0..1000 ms"])
 
+    def test_late_clip_is_placed_at_capture_time_and_only_fills_its_own_span(self):
+        self.start()
+        pull(self.frames[:14], self.connection, start_ms=6000).check_returncode()
+        self.reconnect()
+        pull(self.frames[:40], self.connection).check_returncode()
+        self.assert_archive(8000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30),
+                                   (6000, 7000, 0), (7000, 7400, 10)],
+                            ["unknown 4000..6000 ms", "unknown 7400..8000 ms"])
+
     def test_variable_cadence_is_unknown_until_next_independent_picture(self):
         self.start()
         pull(self.frames[:40], self.connection, shift=4500).check_returncode()
