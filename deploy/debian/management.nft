@@ -1,0 +1,8 @@
+destroy table inet argus_management
+table inet argus_management {
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname { "lo", "tailscale0" } return
+        tcp dport 22 drop
+    }
+}
