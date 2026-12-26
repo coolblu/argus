@@ -35,19 +35,23 @@ name=argus-recorder
 base=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/argus-recorder/Cargo.toml", "rb"))["package"]["version"])')
 version="$base+git$SOURCE_DATE_EPOCH.$(printf %.12s "$revision")"
 pkg="debian/$name"
-mkdir -p "$pkg/DEBIAN" "$pkg/usr/share/doc/$name"
+mkdir -p "$pkg/DEBIAN"
 install -D -m 0755 "target/release/$name" "$pkg/usr/bin/$name"
-printf '%s\n' "$revision" > "$pkg/usr/share/doc/$name/revision"
+install -D -m 0644 deploy/debian/argus-recorder@.service "$pkg/usr/lib/systemd/system/argus-recorder@.service"
+install -D -m 0644 deploy/debian/argus.sysusers "$pkg/usr/lib/sysusers.d/argus.conf"
+install -D -m 0644 deploy/debian/argus.tmpfiles "$pkg/usr/lib/tmpfiles.d/argus.conf"
+install -m 0755 deploy/debian/postinst deploy/debian/prerm "$pkg/DEBIAN/"
 printf 'Source: %s\n' "$name" > debian/control
 deps=$(dpkg-shlibdeps -O -e"$pkg/usr/bin/$name")
 cat > "$pkg/DEBIAN/control" <<EOF
 Package: $name
 Version: $version
+X-Argus-Revision: $revision
 Section: video
 Priority: optional
 Architecture: amd64
 Maintainer: Argus contributors <coolblu@users.noreply.github.com>
-Depends: ffmpeg, ${deps#shlibs:Depends=}
+Depends: ffmpeg, systemd (>= 257), ${deps#shlibs:Depends=}
 Homepage: https://github.com/coolblu/argus
 Description: Argus local video recorder and archive verifier
 EOF

@@ -385,6 +385,9 @@ fn storage_reserve_pauses_capture_without_deleting_existing_evidence() -> io::Re
 #[cfg(all(target_os = "linux", feature = "archive"))]
 mod archive;
 
+#[cfg(all(target_os = "linux", feature = "archive"))]
+mod service;
+
 fn damage_picture(clip: &Path, index: usize, count: usize) -> io::Result<()> {
     // Keep the MP4 sample tables and NAL length intact. Destroy the payload
     // of one predicted frame, leaving all packet timestamps in place.

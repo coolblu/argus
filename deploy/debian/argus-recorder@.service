@@ -1,0 +1,46 @@
+[Unit]
+Description=Argus local video recorder (%i)
+RequiresMountsFor=/srv/argus/recordings
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=exec
+User=argus
+Group=argus
+UMask=0077
+RuntimeDirectory=argus/%i
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/argus-recorder serve %i /etc/argus/recorder.conf /srv/argus/recordings /run/argus
+Restart=always
+RestartPreventExitStatus=78
+RestartSec=2s
+RestartSteps=5
+RestartMaxDelaySec=1min
+# The supervisor closes FFmpeg's input and waits for the writer and verifier.
+KillMode=mixed
+TimeoutStopSec=90s
+OOMPolicy=kill
+CPUWeight=700
+IOWeight=700
+MemoryHigh=512M
+MemoryMax=768M
+TasksMax=64
+StandardOutput=null
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ReadWritePaths=/srv/argus/recordings/%i
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

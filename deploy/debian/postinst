@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+if [ "$1" = configure ]; then
+    systemd-sysusers /usr/lib/sysusers.d/argus.conf
+    if [ "$(id -u argus)" -eq 0 ] || [ "$(id -gn argus)" != argus ] ||
+       [ "$(getent passwd argus | cut -d: -f6-)" != /var/lib/argus:/usr/sbin/nologin ]; then
+        echo 'Existing account conflicts with the Argus service identity' >&2
+        exit 1
+    fi
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/argus.conf
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+    fi
+fi

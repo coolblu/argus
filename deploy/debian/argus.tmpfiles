@@ -1,0 +1,5 @@
+d /etc/argus 0750 root argus -
+d /var/lib/argus 0700 argus argus -
+d /srv/argus 0750 root argus -
+d /srv/argus/recordings 0750 root argus -
+d /run/argus 0750 root argus -

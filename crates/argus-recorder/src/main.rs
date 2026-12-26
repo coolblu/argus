@@ -25,6 +25,23 @@ fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         #[cfg(all(target_os = "linux", feature = "archive"))]
+        [action, config] if action == "check-config" => service_config(config).map(|_| ()),
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        [action, config, volume] if action == "storage" => {
+            service_config(config)?.storage(Path::new(volume))
+        }
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        [action, name, config, volume, runtime] if action == "serve" => service_config(config)?
+            .serve(name, Path::new(volume), Path::new(runtime))
+            .map_err(config_error),
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        [action, dir] if action == "health" => {
+            if !watch::service::health(Path::new(dir))? {
+                std::process::exit(3);
+            }
+            Ok(())
+        }
+        #[cfg(all(target_os = "linux", feature = "archive"))]
         [action, args @ ..] if action == "decode-worker" && args.len() <= 1 => {
             archive::worker(args.first().map(Path::new), false)
         }
@@ -99,9 +116,23 @@ fn main() -> io::Result<()> {
             verify(Path::new(dir), window)
         }
         _ => Err(io::Error::other(
-            "usage: argus-recorder demo NEW_DIR | record DIR < stream.ts | verify DIR START_MS END_MS | watch DIR SOCKET [--segment-seconds N | --archive-fragments N [--sample-socket PATH | --adaptive-socket PATH]] [--idle-ms N] [--reserve-mib N] [--queue N] | recover DIR | coverage DIR START_MS END_MS | history DIR START_MS END_MS | review DIR START_MS END_MS | (history|coverage|verify|review) DIR --stdin | schedule PRIVATE_DIR COUNT",
+            "usage: argus-recorder demo NEW_DIR | record DIR < stream.ts | verify DIR START_MS END_MS | watch DIR SOCKET [--segment-seconds N | --archive-fragments N [--sample-socket PATH | --adaptive-socket PATH]] [--idle-ms N] [--reserve-mib N] [--queue N] | recover DIR | coverage DIR START_MS END_MS | history DIR START_MS END_MS | review DIR START_MS END_MS | (history|coverage|verify|review) DIR --stdin | schedule PRIVATE_DIR COUNT | serve CAMERA CONFIG VOLUME RUNTIME | check-config CONFIG | storage CONFIG VOLUME | health CAMERA_RUNTIME",
         )),
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "archive"))]
+fn service_config(path: &str) -> io::Result<watch::service::Config> {
+    watch::service::Config::read(Path::new(path)).map_err(config_error)
+}
+
+#[cfg(all(target_os = "linux", feature = "archive"))]
+fn config_error(e: io::Error) -> io::Error {
+    if e.kind() == ErrorKind::InvalidInput {
+        eprintln!("event=invalid_config error={e}");
+        std::process::exit(78);
+    }
+    e
 }
 
 fn time_window(start: &str, end: &str) -> io::Result<Range<Duration>> {

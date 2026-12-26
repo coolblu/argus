@@ -1,5 +1,8 @@
 //! One supervisor per camera. Backpressure is confined to that camera's socket.
 
+#[cfg(all(target_os = "linux", feature = "archive"))]
+pub(super) mod service;
+
 use crate::{catalog, media};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl, statvfs};
@@ -32,11 +35,13 @@ struct Settings {
     fragments: Option<usize>,
     #[cfg(all(target_os = "linux", feature = "archive"))]
     sample_socket: Option<crate::samples::Target>,
+    #[cfg(all(target_os = "linux", feature = "archive"))]
+    monitor: Option<service::Monitor>,
 }
 
-impl Settings {
-    fn parse(options: &[String]) -> io::Result<Self> {
-        let mut settings = Self {
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
             idle: Duration::from_secs(10),
             reserve: 512 << 20,
             queue: 8,
@@ -44,7 +49,15 @@ impl Settings {
             fragments: None,
             #[cfg(all(target_os = "linux", feature = "archive"))]
             sample_socket: None,
-        };
+            #[cfg(all(target_os = "linux", feature = "archive"))]
+            monitor: None,
+        }
+    }
+}
+
+impl Settings {
+    fn parse(options: &[String]) -> io::Result<Self> {
+        let mut settings = Self::default();
         for pair in options.chunks(2) {
             let [key, value] = pair else {
                 return Err(io::Error::other("missing option value"));
@@ -91,6 +104,10 @@ impl Settings {
     }
 
     fn headroom(&self, stage: &Path) -> io::Result<()> {
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        if let Some(monitor) = &self.monitor {
+            return monitor.headroom(0);
+        }
         let stat = statvfs(stage)?;
         let free = stat.f_bavail.saturating_mul(stat.f_frsize);
         if free < self.reserve {
@@ -155,7 +172,10 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
 }
 
 pub(super) fn run(dir: &Path, socket: &Path, options: &[String]) -> io::Result<()> {
-    let cfg = Settings::parse(options)?;
+    run_configured(dir, socket, &Settings::parse(options)?)
+}
+
+fn run_configured(dir: &Path, socket: &Path, cfg: &Settings) -> io::Result<()> {
     let _lock = lock(dir)?;
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [SIGTERM, SIGINT] {
@@ -164,19 +184,31 @@ pub(super) fn run(dir: &Path, socket: &Path, options: &[String]) -> io::Result<(
     let stage = dir.join(STAGE);
     #[cfg(all(target_os = "linux", feature = "archive"))]
     if let Some(fragments) = cfg.fragments {
-        return crate::archive::run(dir, cfg.queue, cfg.sample_socket.as_ref(), &stop, |tx| {
-            supervise(&stage, socket, &cfg, &stop, |stream| {
-                crate::archive::capture(
-                    dir,
-                    stream,
-                    tx,
-                    fragments,
-                    cfg.idle,
-                    &stop,
-                    |input, feed| pump(input, feed, &cfg, &stage, &stop, || Ok(())),
-                )
-            })
-        });
+        let record = || {
+            crate::archive::run(
+                dir,
+                cfg.queue,
+                cfg.sample_socket.as_ref(),
+                &stop,
+                cfg.monitor.as_ref(),
+                |writer| {
+                    supervise(&stage, socket, cfg, &stop, |stream| {
+                        crate::archive::capture(
+                            writer,
+                            stream,
+                            fragments,
+                            cfg.idle,
+                            &stop,
+                            |input, feed| pump(input, feed, cfg, &stage, &stop, || Ok(())),
+                        )
+                    })
+                },
+            )
+        };
+        return match &cfg.monitor {
+            Some(monitor) => monitor.observe(socket, &stop, record),
+            None => record(),
+        };
     }
     if dir.join("archive").try_exists()? {
         return Err(io::Error::other(
@@ -210,8 +242,8 @@ pub(super) fn run(dir: &Path, socket: &Path, options: &[String]) -> io::Result<(
             );
             Ok(())
         });
-        let outcome = supervise(&stage, socket, &cfg, &stop, |stream| {
-            session(&stage, stream, &cfg, &tx, &stop)
+        let outcome = supervise(&stage, socket, cfg, &stop, |stream| {
+            session(&stage, stream, cfg, &tx, &stop)
         });
         drop(tx);
         verifier
@@ -241,6 +273,23 @@ fn has_input(input: &UnixStream, idle: Duration, stop: &AtomicBool) -> io::Resul
     Ok(rustix::io::ioctl_fionread(input)? != 0)
 }
 
+// A stalled producer can fill its listen queue. On Linux a nonblocking
+// Unix connect then returns EAGAIN, so the ordinary reconnect loop can run.
+#[cfg(target_os = "linux")]
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let fd = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    net::connect(&fd, &SocketAddrUnix::new(path)?)?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 fn supervise(
     stage: &Path,
     socket: &Path,
@@ -251,18 +300,39 @@ fn supervise(
     let mut delay = POLL;
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
-        let connection = cfg
-            .headroom(stage)
-            .and_then(|()| UnixStream::connect(socket));
+        #[cfg(not(target_os = "linux"))]
+        let connect = UnixStream::connect;
+        let connection = cfg.headroom(stage).and_then(|()| connect(socket));
         let connected = connection.is_ok();
         let result = connection.and_then(|input| {
+            #[cfg(all(target_os = "linux", feature = "archive"))]
+            if let Some(monitor) = &cfg.monitor {
+                monitor.transition(service::State::Idle);
+            }
             if has_input(&input, cfg.idle, stop)? {
                 cfg.headroom(stage)?;
+                #[cfg(all(target_os = "linux", feature = "archive"))]
+                if let Some(monitor) = &cfg.monitor {
+                    monitor.transition(service::State::Receiving);
+                }
                 session(input)
             } else {
                 Ok(())
             }
         });
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        if let Some(monitor) = &cfg.monitor {
+            monitor.transition(
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == ErrorKind::StorageFull)
+                {
+                    service::State::Pressure
+                } else {
+                    service::State::Waiting
+                },
+            );
+        }
         if let Err(e) = &result {
             eprintln!("session stopped: {e}");
         }

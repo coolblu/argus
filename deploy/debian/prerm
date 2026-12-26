@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+# Keep one recorder generation in memory for the lifetime of its decoder workers.
+if [ -d /run/systemd/system ]; then
+    active=$(systemctl list-units --no-legend --plain --no-pager \
+        --state=activating,active,reloading,deactivating 'argus-recorder@*.service')
+    if [ -n "$active" ]; then
+        echo 'Drain the Argus instances before replacing or removing this package' >&2
+        exit 1
+    fi
+fi

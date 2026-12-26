@@ -66,8 +66,9 @@ and library versions for both builds. Install `dpkg-dev` and `python3`.
 Run `./scripts/package` in each of two independently checked out copies
 of the same revision. Compare the actual bytes with `cmp`. The package
 and SHA-256 sidecar are under `target/packages/`. The version contains
-the source timestamp and abbreviated commit ID. The full ID is inside
-`/usr/share/doc/argus-recorder/revision`.
+the source timestamp and abbreviated commit ID. The package manager retains
+the full ID even on minimal installs that exclude documentation. Read it
+with `dpkg-query -W -f='${X-Argus-Revision}\n' argus-recorder`.
 
 Archive both the approved package and its predecessor away from the
 recorder. Obtain the expected SHA-256 from a trusted, independent build

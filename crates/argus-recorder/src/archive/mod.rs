@@ -2,6 +2,7 @@
 //! Only complete, independently decoded moof/mdat pairs enter coverage.
 mod decoder;
 use super::media;
+use crate::watch::service::Monitor;
 use decoder::Decoder;
 pub(crate) use decoder::worker;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -183,16 +184,21 @@ fn send(tx: &SyncSender<Job>, job: Job) -> io::Result<()> {
     }
 }
 
-fn write_stream(
-    dir: &Path,
-    mut input: impl Read,
-    tx: &SyncSender<Job>,
-    limit: usize,
-) -> io::Result<()> {
+pub(super) struct Writer<'a> {
+    dir: &'a Path,
+    tx: &'a SyncSender<Job>,
+    monitor: Option<&'a Monitor>,
+}
+
+fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::Result<()> {
+    let Writer { dir, tx, monitor } = *writer;
     let Some(init) = pair(&mut input, *b"ftyp", *b"moov")? else {
         return Ok(());
     };
     while let Some(mut body) = pair(&mut input, *b"moof", *b"mdat")? {
+        if let Some(guard) = monitor {
+            guard.headroom((init.len() + body.len()) as u64)?;
+        }
         let id = u64::try_from(
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -220,6 +226,12 @@ fn write_stream(
             let Some(next) = pair(&mut input, *b"moof", *b"mdat")? else {
                 break;
             };
+            if let Some(guard) = monitor
+                && let Err(e) = guard.headroom(next.len() as u64)
+            {
+                send(tx, Job::Seal(pending))?;
+                return Err(e);
+            }
             body = next;
         }
         send(tx, Job::Seal(pending))?;
@@ -228,9 +240,8 @@ fn write_stream(
 }
 
 pub(super) fn capture(
-    dir: &Path,
+    writer: &Writer<'_>,
     mut input: UnixStream,
-    tx: &SyncSender<Job>,
     limit: usize,
     idle: Duration,
     stop: &AtomicBool,
@@ -259,7 +270,7 @@ pub(super) fn capture(
         .take()
         .ok_or_else(|| io::Error::other("missing mux output"))?;
     thread::scope(|scope| {
-        let writer = scope.spawn(move || write_stream(dir, out, tx, limit));
+        let writer = scope.spawn(move || write_stream(writer, out, limit));
         let sent = pump(&mut input, &mut feed);
         drop(feed);
         let drained =
@@ -268,7 +279,10 @@ pub(super) fn capture(
             .join()
             .map_err(|_| io::Error::other("archive writer failed"))?;
         if let Err(e) = saved {
-            if !matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::InvalidData) {
+            // A budget denial occurs before a write. A kernel ENOSPC can
+            // leave a torn file and requires pending-file recovery on restart.
+            let budget = e.kind() == ErrorKind::StorageFull && e.raw_os_error().is_none();
+            if !budget && !matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::InvalidData) {
                 stop.store(true, Ordering::Relaxed);
             }
             return Err(e);
@@ -312,6 +326,7 @@ fn process(
     decoder: &mut Decoder,
     job: Job,
     peaks: &mut [Duration; 2],
+    monitor: Option<&Monitor>,
 ) -> io::Result<()> {
     let (f, closed) = match job {
         Job::Seal(path) => return fs::remove_file(path),
@@ -324,6 +339,9 @@ fn process(
     }
     f.copy_checked(dir, decoder.input()?, None)?;
     let Some(span) = decoder.check()? else {
+        if let Some(monitor) = monitor {
+            monitor.verdict(closed, false);
+        }
         eprintln!("rejected fragment {} at {}", f.id, f.offset);
         return Ok(());
     };
@@ -334,6 +352,9 @@ fn process(
         })
         .map_err(io::Error::other)?;
     peaks[1] = peaks[1].max(closed.elapsed());
+    if let Some(monitor) = monitor {
+        monitor.verdict(closed, true);
+    }
     println!("verified archive/{}.mp4 {} {start} {end}", f.id, f.offset);
     Ok(())
 }
@@ -381,6 +402,7 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
                     &mut decoder,
                     Job::Verify(f, Instant::now()),
                     &mut [Duration::ZERO; 2],
+                    None,
                 )?;
             }
             Ok(())
@@ -402,7 +424,8 @@ pub(super) fn run(
     queue: usize,
     sample_socket: Option<&crate::samples::Target>,
     stop: &AtomicBool,
-    supervise: impl FnOnce(&SyncSender<Job>) -> io::Result<()>,
+    monitor: Option<&Monitor>,
+    supervise: impl FnOnce(&Writer<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     if dir.join("coverage.sqlite").try_exists()? {
         return Err(io::Error::other("use a separate directory for archives"));
@@ -416,7 +439,7 @@ pub(super) fn run(
         let verifier = scope.spawn(move || {
             let mut peaks = [Duration::ZERO; 2];
             for job in rx {
-                if let Err(e) = process(dir, &db, &mut decoder, job, &mut peaks) {
+                if let Err(e) = process(dir, &db, &mut decoder, job, &mut peaks, monitor) {
                     stop.store(true, Ordering::Relaxed);
                     return Err(e);
                 }
@@ -428,7 +451,11 @@ pub(super) fn run(
             );
             Ok(())
         });
-        let outcome = supervise(&tx);
+        let outcome = supervise(&Writer {
+            dir,
+            tx: &tx,
+            monitor,
+        });
         drop(tx);
         verifier
             .join()
