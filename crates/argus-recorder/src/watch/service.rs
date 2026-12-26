@@ -1,18 +1,42 @@
 //! System service boundary for a single archive. Each camera has a private
 //! runtime directory, while all workers account for the same filesystem.
+mod journal;
 use super::Settings;
+use crate::archive::{Decoded, Latency, Pictures, SourceClock};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{StatVfs, StatVfsMountFlags, fstatvfs};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+pub(crate) fn invalid_config(e: &io::Error) -> i32 {
+    eprintln!("event=invalid_config error={e}");
+    78
+}
+
+pub(crate) fn serve(name: &str, path: &Path, volume: &Path, runtime: &Path) -> io::Result<()> {
+    let code = journal::capture(|lost| {
+        match Config::read(path).and_then(|c| c.record(name, volume, runtime, lost)) {
+            Ok(()) => 0,
+            Err(e) if e.kind() == ErrorKind::InvalidInput => invalid_config(&e),
+            Err(e) => {
+                eprintln!("Error: {e:?}");
+                1
+            }
+        }
+    })?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
 
 fn bad(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message)
@@ -36,6 +60,7 @@ pub(crate) struct Config {
     max_used: u64,
     idle: Duration,
     fragments: usize,
+    clock: SourceClock,
 }
 
 impl Config {
@@ -82,6 +107,11 @@ impl Config {
             .ok()
             .filter(|n| (1..=3600).contains(n))
             .ok_or_else(|| bad("invalid archive_fragments"))?;
+        let clock = match fields.remove("source_clock") {
+            Some("unix_ms") => SourceClock::UnixMs,
+            None | Some("media") => SourceClock::Media,
+            _ => return Err(bad("invalid source_clock")),
+        };
         if !fields.is_empty() {
             return Err(bad("unknown recorder setting"));
         }
@@ -91,6 +121,7 @@ impl Config {
             max_used,
             idle: Duration::from_millis(idle),
             fragments,
+            clock,
         })
     }
 
@@ -118,10 +149,11 @@ impl Config {
             .saturating_sub(self.reserve)
             .min(self.max_used.saturating_sub(used));
         if report {
-            println!(
+            writeln!(
+                io::stdout().lock(),
                 "used_bytes={used} available_bytes={free} free_inodes={} budget_left_bytes={remaining}",
                 stat.f_favail
-            );
+            )?;
         }
         if remaining == 0 || bytes > remaining || stat.f_favail < 1024 {
             return Err(io::Error::new(
@@ -139,7 +171,13 @@ impl Config {
         self.headroom(&fstatvfs(self.open(volume)?)?, 0, true)
     }
 
-    pub(crate) fn serve(self, name: &str, volume: &Path, runtime: &Path) -> io::Result<()> {
+    fn record(
+        self,
+        name: &str,
+        volume: &Path,
+        runtime: &Path,
+        lost: Arc<AtomicBool>,
+    ) -> io::Result<()> {
         if !identifier(name) {
             return Err(bad("invalid camera name"));
         }
@@ -184,6 +222,7 @@ impl Config {
             idle: self.idle,
             fragments: Some(self.fragments),
             monitor: Some(Monitor {
+                lost,
                 config: self,
                 // ProtectSystem=strict exposes only this per-camera mount
                 // as writable, even when the parent is on the same disk.
@@ -220,12 +259,28 @@ impl State {
     }
 }
 
+// Keep moving replays distinct from repeated stills. The window is per
+// service process, even when a new producer connection starts at zero.
+const RECENT: usize = 32;
+
+struct Observation {
+    end: Duration,
+    pictures: Pictures,
+    sequence: &'static str,
+    repeat: &'static str,
+    unchanged: Duration,
+    latency: Latency,
+}
+
 struct Progress {
     state: State,
     since: Instant,
     verified: u64,
     rejected: u64,
     last: Option<Instant>,
+    latest_end: Option<Duration>,
+    observation: Option<Observation>,
+    recent: VecDeque<Pictures>,
 }
 
 impl Progress {
@@ -236,15 +291,61 @@ impl Progress {
             verified: 0,
             rejected: 0,
             last: None,
+            latest_end: None,
+            observation: None,
+            recent: VecDeque::with_capacity(RECENT),
         }
     }
 
-    fn verdict(&mut self, closed: Instant, accepted: bool) {
-        if accepted {
+    fn commit(&mut self, Decoded { span, pictures }: Decoded, latency: Latency) {
+        let sequence = match self.latest_end {
+            None => "first",
+            Some(last) if span.end <= last => "nonadvancing",
+            Some(last) if span.start < last => "overlap",
+            Some(last) if span.start > last => "gap",
+            Some(_) => "contiguous",
+        };
+        self.latest_end = self.latest_end.max(Some(span.end));
+        let repeat = if pictures == Pictures::Unknown {
+            "unknown"
+        } else if self.recent.contains(&pictures) {
+            "yes"
+        } else {
+            "no"
+        };
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(pictures);
+        let mut unchanged = Duration::ZERO;
+        if matches!(pictures, Pictures::Unchanged(_)) {
+            unchanged = span.end.saturating_sub(span.start);
+            if let Some(previous) = &self.observation
+                && previous.end == span.start
+                && previous.pictures == pictures
+            {
+                unchanged += previous.unchanged;
+            }
+        }
+        self.observation = Some(Observation {
+            end: span.end,
+            pictures,
+            sequence,
+            repeat,
+            unchanged,
+            latency,
+        });
+    }
+
+    fn verdict(&mut self, closed: Instant, decoded: Option<(Decoded, Latency)>) {
+        let accepted = decoded.is_some();
+        if let Some((evidence, latency)) = decoded {
+            self.commit(evidence, latency);
             self.verified += 1;
             self.last = Some(closed);
         } else {
             self.rejected += 1;
+            self.observation = None;
         }
         // The writer joins before reconnect. A queued job from a previous
         // connection can still complete after the next one begins.
@@ -262,7 +363,7 @@ impl Progress {
         }
     }
 
-    fn report(&self, idle: Duration, now: Instant) -> String {
+    fn report(&self, idle: Duration, now: Instant, unix_time: Option<Duration>) -> String {
         let age = self.last.map(|i| now.saturating_duration_since(i));
         let expired = match self.state {
             State::Recording => age.is_none_or(|age| age > idle),
@@ -272,14 +373,56 @@ impl Progress {
         let state = if expired { "stale" } else { self.state.label() };
         let ready = u8::from(self.state == State::Recording && !expired);
         let elapsed = age.map_or_else(|| "none".to_owned(), |d| d.as_millis().to_string());
-        format!(
-            "ready={ready} state={state} verified={} rejected={} last_verified_age_ms={elapsed}\n",
+        let line = format!(
+            "ready={ready} state={state} verified={} rejected={} last_verified_age_ms={elapsed}",
             self.verified, self.rejected
-        )
+        );
+        if self.state == State::Recording
+            && let Some(obs) = &self.observation
+        {
+            let picture = match obs.pictures {
+                Pictures::Unknown => "unknown",
+                Pictures::Single(_) => "single",
+                Pictures::Unchanged(_) => "unchanged",
+                Pictures::Changing(_) => "changing",
+            };
+            let (freshness, capture_age) = match unix_time.map(|utc| utc.as_millis()) {
+                None => ("unmapped", "none".to_owned()),
+                Some(utc) if utc < obs.end.as_millis() => {
+                    ("future", format!("-{}", obs.end.as_millis() - utc))
+                }
+                Some(utc) => {
+                    let delta = utc - obs.end.as_millis();
+                    (
+                        if delta > idle.as_millis() {
+                            "late"
+                        } else {
+                            "recent"
+                        },
+                        delta.to_string(),
+                    )
+                }
+            };
+            format!(
+                "{line} media_end_ms={} sequence={} picture={picture} repeat={} unchanged_ms={} freshness={freshness} capture_age_ms={capture_age} sync_us={} queue_us={} read_us={} decode_us={} index_us={}\n",
+                obs.end.as_millis(),
+                obs.sequence,
+                obs.repeat,
+                obs.unchanged.as_millis(),
+                obs.latency.sync.as_micros(),
+                obs.latency.queue.as_micros(),
+                obs.latency.read.as_micros(),
+                obs.latency.decode.as_micros(),
+                obs.latency.index.as_micros(),
+            )
+        } else {
+            format!("{line}\n")
+        }
     }
 }
 
 pub(crate) struct Monitor {
+    lost: Arc<AtomicBool>,
     config: Config,
     volume: File,
     progress: Mutex<Progress>,
@@ -287,6 +430,10 @@ pub(crate) struct Monitor {
 }
 
 impl Monitor {
+    pub(crate) fn clock(&self) -> SourceClock {
+        self.config.clock
+    }
+
     pub(crate) fn headroom(&self, bytes: u64) -> io::Result<()> {
         // Do not repeatedly reconnect when even one complete GOP cannot fit.
         let needed = bytes.max(self.refused.load(Ordering::Relaxed));
@@ -313,12 +460,19 @@ impl Monitor {
         }
     }
 
-    pub(crate) fn verdict(&self, closed: Instant, accepted: bool) {
+    pub(crate) fn resume(&self, latest: Option<Duration>) {
+        self.progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest_end = latest;
+    }
+
+    pub(crate) fn verdict(&self, closed: Instant, decoded: Option<(Decoded, Latency)>) {
         let mut p = self
             .progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        p.verdict(closed, accepted);
+        p.verdict(closed, decoded);
     }
 
     // A slow status client never owns the recorder's progress lock during I/O.
@@ -391,11 +545,22 @@ impl Monitor {
                 }
                 Err(e) => return Err(e),
             };
-            let answer = self
+            let unix_time = if self.clock() == SourceClock::UnixMs {
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+            } else {
+                None
+            };
+            let mut answer = self
                 .progress
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .report(self.config.idle, Instant::now());
+                .report(self.config.idle, Instant::now(), unix_time);
+            if self.lost.load(Ordering::Relaxed) {
+                answer.truncate(answer.len() - 1);
+                answer.push_str(" log_loss=1\n");
+            }
             if let Err(e) = peer.write_all(answer.as_bytes())
                 && e.kind() != ErrorKind::BrokenPipe
             {
@@ -413,7 +578,7 @@ pub(crate) fn health(runtime: &Path) -> io::Result<bool> {
     if !line.ends_with('\n') || !line.starts_with("ready=") {
         return Err(bad("invalid health response"));
     }
-    print!("{line}");
+    write!(io::stdout().lock(), "{line}")?;
     Ok(line.starts_with("ready=1 "))
 }
 
@@ -428,19 +593,28 @@ fn delayed_verification_cannot_make_an_old_or_rejected_source_ready() {
         since: start,
         ..Progress::new()
     };
-    progress.verdict(previous, true);
+    let valid = || {
+        Some((
+            Decoded {
+                span: Duration::ZERO..Duration::from_secs(2),
+                pictures: Pictures::Unknown,
+            },
+            Latency::default(),
+        ))
+    };
+    progress.verdict(previous, valid());
     assert_eq!(
-        progress.report(idle, start),
+        progress.report(idle, start, None),
         "ready=0 state=verifying verified=1 rejected=0 last_verified_age_ms=1000\n"
     );
-    progress.verdict(start, true);
+    progress.verdict(start, valid());
     assert_eq!(
-        progress.report(idle, start + Duration::from_secs(11)),
-        "ready=0 state=stale verified=2 rejected=0 last_verified_age_ms=11000\n"
+        progress.report(idle, start + Duration::from_secs(11), None),
+        "ready=0 state=stale verified=2 rejected=0 last_verified_age_ms=11000 media_end_ms=2000 sequence=nonadvancing picture=unknown repeat=unknown unchanged_ms=0 freshness=unmapped capture_age_ms=none sync_us=0 queue_us=0 read_us=0 decode_us=0 index_us=0\n"
     );
-    progress.verdict(start + Duration::from_secs(12), false);
+    progress.verdict(start + Duration::from_secs(12), None);
     assert_eq!(
-        progress.report(idle, start + Duration::from_secs(12)),
+        progress.report(idle, start + Duration::from_secs(12), None),
         "ready=0 state=rejected verified=2 rejected=1 last_verified_age_ms=12000\n"
     );
 }
@@ -454,6 +628,7 @@ fn capacity_requires_writable_blocks_and_inodes() -> io::Result<()> {
         max_used: 9 * 4096,
         idle: Duration::from_secs(10),
         fragments: 60,
+        clock: SourceClock::Media,
     };
     let mut stat = fstatvfs(File::open(std::env::temp_dir())?)?;
     stat.f_blocks = 10;
@@ -481,6 +656,7 @@ fn capacity_requires_writable_blocks_and_inodes() -> io::Result<()> {
 fn retry_requires_space_for_a_complete_refused_fragment() -> io::Result<()> {
     let volume = File::open(std::env::temp_dir())?;
     let monitor = Monitor {
+        lost: Arc::default(),
         volume,
         refused: AtomicU64::new(0),
         progress: Mutex::new(Progress::new()),
@@ -490,6 +666,7 @@ fn retry_requires_space_for_a_complete_refused_fragment() -> io::Result<()> {
             max_used: u64::MAX,
             idle: Duration::from_secs(10),
             fragments: 60,
+            clock: SourceClock::Media,
         },
     };
     monitor.headroom(0)?;
@@ -498,4 +675,103 @@ fn retry_requires_space_for_a_complete_refused_fragment() -> io::Result<()> {
     assert_eq!(check(u64::MAX), Err(ErrorKind::StorageFull));
     assert_eq!(check(0), Err(ErrorKind::StorageFull));
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn capture_age_uses_the_same_milliseconds_as_the_freshness_verdict() {
+    let mut progress = Progress {
+        state: State::Receiving,
+        ..Progress::new()
+    };
+    let now = progress.since;
+    let idle = Duration::from_millis(500);
+    progress.verdict(
+        now,
+        Some((
+            Decoded {
+                span: Duration::ZERO..Duration::from_secs(1),
+                pictures: Pictures::Single(1),
+            },
+            Latency::default(),
+        )),
+    );
+    for (us, expected) in [
+        (999_999, "future capture_age_ms=-1 "),
+        (1_000_000, "recent capture_age_ms=0 "),
+        (1_500_999, "recent capture_age_ms=500 "),
+        (1_501_000, "late capture_age_ms=501 "),
+    ] {
+        let status = progress.report(idle, now, Some(Duration::from_micros(us)));
+        assert!(status.contains(expected), "{status}");
+        assert!(status.contains("picture=single repeat=no unchanged_ms=0 "));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn late_arrivals_cannot_move_the_live_edge_back() {
+    let mut progress = Progress {
+        state: State::Receiving,
+        ..Progress::new()
+    };
+    let now = progress.since;
+    for (a, b, sequence) in [
+        (4, 6, "first"),
+        (0, 2, "nonadvancing"),
+        (2, 5, "nonadvancing"),
+        (5, 7, "overlap"),
+        (9, 11, "gap"),
+        (11, 12, "contiguous"),
+    ] {
+        progress.verdict(
+            now,
+            Some((
+                Decoded {
+                    span: Duration::from_secs(a)..Duration::from_secs(b),
+                    pictures: Pictures::Changing(7),
+                },
+                Latency::default(),
+            )),
+        );
+        let status = progress.report(Duration::from_secs(1), now, None);
+        assert!(
+            status.contains(&format!("sequence={sequence} ")),
+            "{status}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replay_comparisons_expire_and_separate_still_pictures_from_sequences() {
+    let mut progress = Progress {
+        state: State::Receiving,
+        ..Progress::new()
+    };
+    let now = progress.since;
+    let mut seen = |pictures| {
+        let start = Duration::from_secs(progress.verified);
+        progress.verdict(
+            now,
+            Some((
+                Decoded {
+                    span: start..start + Duration::from_secs(1),
+                    pictures,
+                },
+                Latency::default(),
+            )),
+        );
+        progress
+            .report(Duration::from_secs(1), now, None)
+            .contains(" repeat=yes ")
+    };
+    assert!(!seen(Pictures::Changing(1)));
+    assert!(!seen(Pictures::Changing(2)));
+    assert!(!seen(Pictures::Unchanged(2)));
+    for _ in 0..30 {
+        assert!(!seen(Pictures::Unknown));
+    }
+    assert!(seen(Pictures::Changing(2)));
+    assert!(!seen(Pictures::Changing(1)));
 }

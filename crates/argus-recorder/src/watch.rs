@@ -24,7 +24,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-const POLL: Duration = Duration::from_millis(100);
+pub(super) const POLL: Duration = Duration::from_millis(100);
 const STAGE: &str = ".capture-watch";
 
 struct Settings {
@@ -132,6 +132,23 @@ fn lock(dir: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
+// A commit is durable before we announce it. One short write by the
+// sole sender fits PIPE_BUF. Losing a log reader must never stop capture.
+pub(super) fn notify(message: std::fmt::Arguments<'_>) {
+    static WARN: std::sync::Once = std::sync::Once::new();
+    let out = io::stdout();
+    let mut fds = [PollFd::new(&out, PollFlags::OUT)];
+    if matches!(
+        poll(&mut fds, Some(&rustix::event::Timespec::default())),
+        Ok(1)
+    ) && fds[0].revents() == PollFlags::OUT
+        && writeln!(out.lock(), "verified {message}").is_ok()
+    {
+        return;
+    }
+    WARN.call_once(|| eprintln!("event=notification_unavailable check archive coverage"));
+}
+
 fn validate(db: &rusqlite::Connection, dir: &Path, ready: &Path) -> io::Result<bool> {
     match catalog::publish(db, dir, ready) {
         Ok(()) => Ok(true),
@@ -199,7 +216,9 @@ fn run_configured(dir: &Path, socket: &Path, cfg: &Settings) -> io::Result<()> {
                             fragments,
                             cfg.idle,
                             &stop,
-                            |input, feed| pump(input, feed, cfg, &stage, &stop, || Ok(())),
+                            |input, feed, mux| {
+                                pump(input, feed, cfg, &stage, &stop, mux, || Ok(()))
+                            },
                         )
                     })
                 },
@@ -426,6 +445,7 @@ fn pump(
     cfg: &Settings,
     stage: &Path,
     stop: &AtomicBool,
+    mux: &mut Child,
     mut progress: impl FnMut() -> io::Result<()>,
 ) -> io::Result<bool> {
     input.set_read_timeout(Some(POLL))?;
@@ -465,6 +485,20 @@ fn pump(
                 let total = remainder + n;
                 remainder = total % 188;
                 let whole = total - remainder;
+                // FFmpeg can resynchronize past an unexpected clock header
+                // and publish subsequent video on the wrong timeline.
+                if let Some(i) = buf[..whole]
+                    .as_chunks::<188>()
+                    .0
+                    .iter()
+                    .position(|packet| packet[0] != 0x47)
+                {
+                    feed.write_all(&buf[..i * 188])?;
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "lost MPEG-TS sync at packet boundary",
+                    ));
+                }
                 feed.write_all(&buf[..whole])?;
                 forwarded |= whole > 0;
                 buf.copy_within(whole..total, 0);
@@ -472,6 +506,11 @@ fn pump(
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                // Active writers see EPIPE. A quiet producer must also
+                // reconnect promptly if the muxer exits during a pause.
+                if mux.try_wait()?.is_some() {
+                    return Err(io::Error::other("muxer exited during capture"));
+                }
                 if received.elapsed() >= cfg.idle {
                     // Closing stdin lets the muxer flush a complete final GOP.
                     eprintln!("source idle, draining before reconnect");
@@ -497,17 +536,11 @@ fn session(
     let (mut mux, mut feed) = start_mux(stage, cfg)?;
     let result = (|| {
         let mut events = Closures::new(&mut mux)?;
-        let forwarded = pump(&mut input, &mut feed, cfg, stage, stop, || {
-            events.drain(stage, tx)?;
-            if mux.try_wait()?.is_some() {
-                return Err(io::Error::other("muxer exited during capture"));
-            }
-            Ok(())
-        })?;
-        drop(feed);
-        drain_mux(&mut mux, cfg.idle, stop, forwarded, || {
+        let sent = pump(&mut input, &mut feed, cfg, stage, stop, &mut mux, || {
             events.drain(stage, tx)
-        })
+        });
+        drop(feed);
+        drain_mux(&mut mux, cfg.idle, stop, sent, || events.drain(stage, tx))
     })();
     if mux.try_wait()?.is_none() {
         mux.kill()?;
@@ -520,19 +553,23 @@ pub(super) fn drain_mux(
     mux: &mut Child,
     idle: Duration,
     stop: &AtomicBool,
-    forwarded: bool,
+    sent: io::Result<bool>,
     mut progress: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     let end = Instant::now();
     loop {
         progress()?;
         if let Some(status) = mux.try_wait()? {
+            // Even a failed input can leave complete video in the muxer.
+            // Drain its final close records before returning the source error.
+            let closed = progress();
+            let forwarded = sent?;
             // FFmpeg rejects an idle connection closed before its first packet.
             // Once given input, a mux failure must survive a concurrent stop.
             if !status.success() && (forwarded || !stop.load(Ordering::Relaxed)) {
                 return Err(io::Error::other(format!("muxer exited: {status}")));
             }
-            return progress();
+            return closed;
         }
         if end.elapsed() > idle.max(Duration::from_secs(5)) {
             mux.kill()?;

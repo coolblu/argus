@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::process::{self, Command, Stdio};
@@ -34,8 +34,7 @@ pub(super) fn record(dir: &Path, input: impl Read) -> io::Result<()> {
         let clip = decode(&partial)?;
         let name = filename(&clip);
         fs::hard_link(&partial, dir.join(&name))?;
-        println!("recorded {name}");
-        Ok(())
+        writeln!(io::stdout().lock(), "recorded {name}")
     })();
     let cleanup = fs::remove_dir_all(staging);
     result.and(cleanup)
@@ -46,6 +45,10 @@ pub(super) fn copy_video() -> Command {
     cmd.args(["-protocol_whitelist", "pipe"]).args([
         "-analyzeduration",
         "500000",
+        // A local TS clock can start just below 2^33. Interpreting it
+        // as negative loses the epoch and millisecond alignment.
+        "-correct_ts_overflow",
+        "0",
         "-copyts",
         "-f",
         "mpegts",

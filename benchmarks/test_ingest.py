@@ -1,22 +1,29 @@
 """Actual RTSP pull, MPEG-TS relay, archive commit and independent pixel checks."""
 
+from contextlib import closing, suppress
+import fcntl
 import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
+import struct
 import subprocess as sp
 import tempfile
+import time
 import unittest
+import zlib
 
-from media import FF, ROOT, pictures
+from media import FF, ROOT, fixture, pictures
 from rtsp_fixture import generate, pull
 from watch import fragment_pictures
 
 
 RECORDER = Path(os.environ.get("ARGUS_RECORDER", ROOT / "target/debug/argus-recorder"))
+UNIX = "source_clock=unix_ms\n"
 
 
-class Ingest(unittest.TestCase):
+class IngestFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         folder = tempfile.TemporaryDirectory()
@@ -41,11 +48,11 @@ class Ingest(unittest.TestCase):
         self.listener.bind(str(self.runtime / "source.sock"))
         self.listener.listen()
 
-    def start(self, idle=10000):
+    def start(self, idle=10000, settings="", *, env=None, stdout=sp.DEVNULL, stderr=sp.PIPE):
         self.config.write_text("volume_id=fixture\nreserve_mib=1\nmax_used_mib=1099511627776\n"
-                               f"archive_fragments=2\nidle_ms={idle}\n")
+                               f"archive_fragments=2\nidle_ms={idle}\n{settings}")
         self.worker = sp.Popen([RECORDER, "serve", "alpha", self.config, self.camera.parent,
-                                self.runtime.parent], stdout=sp.DEVNULL, stderr=sp.PIPE)
+                                self.runtime.parent], stdout=stdout, stderr=stderr, env=env)
         self.addCleanup(self.stop)
         self.connection = self.listener.accept()[0]
         self.addCleanup(self.connection.close)
@@ -59,12 +66,31 @@ class Ingest(unittest.TestCase):
             self.worker.kill()
             self.worker.wait()
             raise
+        self.errors = errors
         self.assertEqual(self.worker.returncode, 0, errors)
 
     def reconnect(self):
         self.connection.close()
         self.connection = self.listener.accept()[0]
         self.addCleanup(self.connection.close)
+
+    def assert_no_commit(self):
+        status = sp.run([RECORDER, "health", self.runtime], capture_output=True, timeout=5)
+        self.assertEqual(status.returncode, 3, status.stderr)
+        self.assertIn(b" verified=0 ", status.stdout)
+
+    def health(self, commits):
+        deadline = time.monotonic() + 12
+        while True:
+            result = sp.run([RECORDER, "health", self.runtime], capture_output=True,
+                            text=True, timeout=3)
+            self.assertIn(result.returncode, (0, 3), result.stderr)
+            status = dict(pair.split("=", 1) for pair in result.stdout.split())
+            if int(status["verified"]) >= commits:
+                self.assertEqual(result.returncode, 0, status)
+                return status
+            self.assertLess(time.monotonic(), deadline, status)
+            self.assertIsNone(self.worker.poll())
 
     def assert_archive(self, end, expected, gaps, *, ticks=9000):
         self.reconnect()
@@ -85,6 +111,357 @@ class Ingest(unittest.TestCase):
                 self.assertEqual((int(pts), int(duration)), (start * 90 + i * ticks, ticks))
                 self.assertEqual((size, crc), self.reference[index+i][2:])
         return fragments
+
+
+class Ingest(IngestFixture):
+
+    def test_concealed_slice_is_not_verified_video(self):
+        # Destroy the middle of one predicted picture without touching the
+        # packet boundaries, cadence, slice header or the next keyframe.
+        path = self.runtime / "source.ts"
+        fixture(path, "sd", 4)
+        self.reference = pictures(path, {})
+        self.assertEqual(len(self.reference), 40)
+        positions = json.loads(sp.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_packets",
+            "-show_entries", "packet=pos", "-of", "json", path,
+        ], timeout=10))["packets"]
+        damaged = bytearray(path.read_bytes())
+        pos = int(positions[3]["pos"]) + 188
+        self.assertLess(pos + 188, int(positions[4]["pos"]))
+        self.assertEqual(damaged[pos:pos+3], b"\x47\x01\x00")
+        self.assertEqual(damaged[pos+3] >> 4, 1)  # payload only
+        damaged[pos+4:pos+188] = b"\xff" * 184
+        strict = sp.run(FF + ["-threads", "1", "-err_detect", "crccheck+explode",
+                              "-i", "-", "-f", "null", "-"], input=damaged,
+                        capture_output=True, timeout=10)
+        self.assertNotEqual(strict.returncode, 0)
+        self.start()
+        self.connection.sendall(damaged)
+        rows = self.assert_archive(4000, [(2000, 4000, 20)], ["unknown 0..2000 ms"])
+        self.assertIn(b"rejected fragment", self.errors)
+
+        # Reproduce an index made by an older verifier. Its stored checksum
+        # agrees with the damaged bytes. Scrub and review still have to fail.
+        _, name, header, pos, *_ = rows[0]
+        first = (self.camera / name).read_bytes()[:int(pos)]
+        with closing(sqlite3.connect(self.camera / "archive/index.sqlite")) as db:
+            db.execute("INSERT INTO fragments VALUES(?,?,?,?,?,0,2000)",
+                       (int(Path(name).stem), int(header), int(header),
+                        int(pos)-int(header), zlib.crc32(first)))
+            db.commit()
+        for mode in ("coverage", "verify", "review"):
+            query = sp.run([RECORDER, mode, self.camera, "0", "2000"],
+                           capture_output=True, timeout=10)
+            if mode == "coverage":
+                self.assertEqual(query.returncode, 0, query.stderr)
+                self.assertTrue(query.stdout.startswith(b"fragment "))
+            else:
+                self.assertEqual(query.returncode, 1, query.stderr)
+                self.assertEqual(query.stdout, b"unknown 0..2000 ms\n" if mode == "verify" else b"")
+
+    def test_muxer_exit_during_a_pause_reconnects_before_source_timeout(self):
+        (self.runtime / "ffmpeg").symlink_to("/bin/false")
+        self.start(idle=10000, env=dict(os.environ, PATH=str(self.runtime)))
+        self.connection.settimeout(3)
+        self.connection.sendall(b"\x47" + bytes(187))
+        self.assertEqual(self.connection.recv(1), b"")
+        self.reconnect()
+        self.assert_no_commit()
+
+    def test_full_notification_pipe_cannot_stall_or_kill_recording(self):
+        read, write = os.pipe()
+        with os.fdopen(read, "rb") as sink, os.fdopen(write, "wb") as notifications:
+            size = fcntl.fcntl(write, fcntl.F_GETPIPE_SZ)
+            self.assertEqual(os.write(write, bytes(size)), size)
+            self.start(stdout=notifications)
+            pull(self.frames[:40], self.connection).check_returncode()
+            self.assertEqual(self.health(2)["media_end_ms"], "3000")
+            # The subsequent closed reader must be harmless too.
+            sink.close()
+            self.reconnect()
+            pull(self.frames[:40], self.connection, start_ms=4000).check_returncode()
+            self.assert_archive(8000, [(a+d, b+d, i) for d in (0, 4000)
+                                      for a, b, i in ((0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30))], [])
+            self.assertIn(b"notification", self.errors)
+        self.assertNotIn(b"panicked", self.errors)
+
+    def test_read_only_queries_report_a_broken_pipe_without_a_panic(self):
+        self.start()
+        pull(self.frames[:40], self.connection).check_returncode()
+        self.health(2)
+        read, write = os.pipe()
+        os.close(read)
+        with os.fdopen(write, "wb") as lost:
+            for args in (["verify", self.camera, "0", "6000"],
+                         ["coverage", self.camera, "5000", "6000"],
+                         ["health", self.runtime], ["storage", self.config, self.camera.parent]):
+                result = sp.run([RECORDER, *args], stdout=lost,
+                                stderr=sp.PIPE, timeout=5)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(b"BrokenPipe", result.stderr)
+                self.assertNotIn(b"panicked", result.stderr)
+
+    def test_stopped_journal_cannot_block_workers_or_reconnect(self):
+        journal, sender = socket.socketpair()
+        with journal, sender:
+            sender.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                while True:
+                    sender.send(bytes(4096))
+            sender.setblocking(True)
+            self.config.write_text("source_clock=unknown\n")
+            invalid = sp.run([RECORDER, "serve", "alpha", self.config, self.camera.parent,
+                              self.runtime.parent], stderr=sender, timeout=5)
+            self.assertEqual(invalid.returncode, 78)
+            self.start(stderr=sender)
+            pull(self.frames[:40], self.connection).check_returncode()
+            status = self.health(2)
+            self.assertEqual(status["media_end_ms"], "3000")
+            self.assertEqual(status["log_loss"], "1")
+            # Close the journal during capture, including the next muxer start.
+            journal.close()
+            self.reconnect()
+            pull(self.frames[:40], self.connection, start_ms=4000).check_returncode()
+            self.assert_archive(8000, [(a+d, b+d, i) for d in (0, 4000)
+                                      for a, b, i in ((0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30))], [])
+            self.assertTrue(os.get_blocking(sender.fileno()))
+
+    def test_shared_log_pipe_cannot_block_recording(self):
+        read, write = os.pipe()
+        with os.fdopen(read, "rb"), os.fdopen(write, "wb") as sink:
+            size = fcntl.fcntl(write, fcntl.F_GETPIPE_SZ)
+            self.assertEqual(os.write(write, bytes(size)), size)
+            self.start(stdout=sink, stderr=sp.STDOUT)
+            pull(self.frames[:40], self.connection).check_returncode()
+            self.assertEqual(self.health(2)["log_loss"], "1")
+            self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+            self.assertTrue(os.get_blocking(write))
+
+    def test_stalled_clock_must_release_the_source(self):
+        self.start(idle=500, settings=UNIX)
+        self.connection.sendall(b"ARGUS01\n")
+        self.connection.settimeout(5)
+        self.assertEqual(self.connection.recv(1), b"")
+        self.assert_archive(1000, [], ["unknown 0..1000 ms"])
+        self.assertIn(b"source clock timeout", self.errors)
+
+    def test_dead_muxer_must_release_the_source_without_waiting_for_idle(self):
+        # Keep sending past socket capacity after the child closes stdin.
+        (self.runtime / "ffmpeg").symlink_to("/bin/false")
+        self.start(idle=10000, env=dict(os.environ, PATH=str(self.runtime)))
+        self.connection.settimeout(3)
+        with self.assertRaises((ConnectionResetError, BrokenPipeError)):
+            self.connection.sendall((b"\x47" + bytes(187)) * 10000)
+        self.reconnect()
+        self.assert_no_commit()
+
+    def test_local_pts_wrap_during_a_timed_session(self):
+        self.start(settings=UNIX)
+        epoch = 1_750_000_000_000
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch))
+        # First PTS is about 1.7 seconds before the 33-bit wrap.
+        pull(self.frames[:40], self.connection, start_ms=95_442_000).check_returncode()
+        a = epoch + 95_442_000
+        self.assert_archive(a+4000, [(a, a+1000, 0), (a+1000, a+3000, 10),
+                                     (a+3000, a+4000, 30)], [f"unknown 0..{a} ms"])
+
+    def test_new_clock_requires_a_new_connection_even_on_packet_boundary(self):
+        epoch = 1_750_000_000_000
+        parts = []
+        for ms in (0, 4000):
+            with (self.runtime / "clip.ts").open("w+b") as out:
+                pull(self.frames[:40], out, start_ms=ms).check_returncode()
+                out.seek(0)
+                parts.append(out.read())
+        self.start(settings=UNIX)
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch) + parts[0])
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch+30000) + parts[1])
+        self.assert_archive(epoch+8000, [(epoch, epoch+1000, 0), (epoch+1000, epoch+3000, 10),
+                                         (epoch+3000, epoch+4000, 30)],
+                            [f"unknown 0..{epoch} ms", f"unknown {epoch+4000}..{epoch+8000} ms"])
+        self.assertIn(b"MPEG-TS sync", self.errors)
+
+    def test_missing_clock_index_cannot_reclassify_pending_archive(self):
+        self.start(settings=UNIX)
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", 1_750_000_000_000))
+        pull(self.frames[:40], self.connection).check_returncode()
+        self.reconnect()
+        self.stop()
+        archive = self.camera / "archive"
+        first = next(archive.glob("*.mp4"))
+        pending = self.camera / ".capture-watch" / (first.stem + ".pending")
+        os.link(first, pending)
+        index = archive / "index.sqlite"
+        index.rename(self.camera / "lost.sqlite")
+        for empty in (False, True):
+            if empty:
+                index.touch()
+            result = sp.run([RECORDER, "recover", self.camera], capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"missing archive index", result.stderr)
+            self.assertTrue(pending.samefile(first))
+            self.assertEqual(index.exists(), empty)
+
+    def test_timed_writer_cannot_relabel_a_relative_archive(self):
+        self.start()
+        pull(self.frames[:40], self.connection).check_returncode()
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+        self.config.write_text(self.config.read_text() + UNIX)
+        wrong = sp.run([RECORDER, "serve", "alpha", self.config, self.camera.parent,
+                        self.runtime.parent], capture_output=True, timeout=5)
+        self.assertEqual(wrong.returncode, 78, wrong.stderr)
+        self.assertIn(b"clock", wrong.stderr)
+        history = sp.check_output([RECORDER, "history", self.camera, "0", "4000"], timeout=5)
+        self.assertEqual(history, b"indexed 0..4000 ms\n")
+
+    def test_unsupported_picture_hints_never_block_valid_video(self):
+        path = self.runtime / "444.ts"
+        sp.run(FF + ["-f", "lavfi", "-i", "testsrc=size=160x96:rate=10:duration=4",
+                     "-threads", "1", "-c:v", "libx264", "-pix_fmt", "yuv444p",
+                     "-g", "10", "-sc_threshold", "0", "-bf", "0",
+                     "-mpegts_copyts", "1", path], check=True, timeout=10)
+        self.reference = pictures(path, {})
+        self.start()
+        self.connection.sendall(path.read_bytes())
+        status = self.health(2)
+        self.assertEqual((status["picture"], status["repeat"]), ("unknown", "unknown"))
+        self.assertEqual(status["unchanged_ms"], "0")
+        self.assert_archive(4000, [(t*1000, t*1000+1000, t*10) for t in range(4)], [])
+
+    def test_first_commit_needs_only_two_following_small_pictures(self):
+        with (self.runtime / "source.ts").open("w+b") as out:
+            pull(self.frames[:40], out).check_returncode()
+            out.seek(0)
+            data = out.read()
+        packets = json.loads(sp.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "packet=pos,pts",
+            "-of", "json", "-",
+        ], input=data, timeout=10))["packets"]
+        self.assertEqual(packets[12]["pts"], 108000)
+        end = int(packets[12]["pos"])
+        self.start(idle=20000)
+        self.connection.sendall(data[:end])
+        self.assertEqual(self.health(1)["media_end_ms"], "1000")
+        self.connection.sendall(data[end:])
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+
+    def test_repeated_pictures_are_reported_without_discarding_quiet_video(self):
+        # Three independent still GOPs followed by a different still frame.
+        # A single chroma change is invisible to a luma-only comparison.
+        frame = bytes([64]) * (160*96) + bytes([128]) * (160*96//2)
+        other = frame[:-1] + b"\x90"
+        path = self.runtime / "quiet.ts"
+        sp.run(FF + [
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "160x96", "-r", "10",
+            "-i", "-", "-threads", "1", "-c:v", "libx264", "-qp", "0", "-g", "10",
+            "-bf", "0", "-sc_threshold", "0", "-mpegts_copyts", "1", path,
+        ], input=frame*30 + other*50, check=True, timeout=15)
+        self.reference = pictures(path, {})
+        self.assertEqual(len(self.reference), 80)
+        self.assertEqual(len({r[-1] for r in self.reference}), 2)
+        self.start()
+        self.connection.sendall(path.read_bytes())
+        status = self.health(5)
+        self.assertEqual(status["picture"], "unchanged")
+        self.assertEqual(status["repeat"], "yes")
+        self.assertEqual(int(status["unchanged_ms"]), int(status["media_end_ms"])-3000)
+        self.assertEqual(status["freshness"], "unmapped")
+        self.assertEqual(status["capture_age_ms"], "none")
+        self.assert_archive(8000, [(i*1000, i*1000+1000, i*10) for i in range(8)], [])
+
+    def test_replayed_motion_with_new_timestamps_and_a_late_reconnect(self):
+        self.start()
+        pull(self.frames[:40], self.connection).check_returncode()
+        first = self.health(1)
+        self.assertEqual((first["picture"], first["repeat"]), ("changing", "no"))
+        self.reconnect()
+        pull(self.frames[:40], self.connection, start_ms=4000).check_returncode()
+        repeated = self.health(4)
+        self.assertEqual((repeated["picture"], repeated["repeat"]), ("changing", "yes"))
+        self.assertEqual(repeated["sequence"], "contiguous")
+        self.assertEqual(repeated["unchanged_ms"], "0")
+        self.reconnect()
+        pull(self.frames[:40], self.connection).check_returncode()
+        late = self.health(7)
+        self.assertEqual((late["sequence"], late["repeat"]), ("nonadvancing", "yes"))
+        self.assert_archive(8000, [(a+d, b+d, i) for d in (0, 4000)
+                                  for a, b, i in ((0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30))], [])
+
+    def test_epoch_survives_rollover_restart_and_a_late_clip(self):
+        # The two connections use the very same RTP and TS origins. The
+        # source clock crosses a 33-bit wrap between the two captures.
+        now_ms = time.time_ns() // 1_000_000
+        epoch = (((now_ms * 90 >> 33) - 1) << 33) // 90 - 2123
+        self.start(settings=UNIX)
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch + 6000))
+        pull(self.frames[:40], self.connection).check_returncode()
+        live = self.health(1)
+        self.assertEqual(live["freshness"], "late")
+        self.assertGreater(int(live["capture_age_ms"]), 10_000)
+        self.assertGreaterEqual(int(live["media_end_ms"]), epoch + 7000)
+        self.reconnect()
+        self.connection.close()
+        self.stop()
+        self.start(settings=UNIX)
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch))
+        pull(self.frames[:40], self.connection).check_returncode()
+        late = self.health(1)
+        self.assertEqual(late["sequence"], "nonadvancing")
+        self.assertEqual(late["repeat"], "no")  # comparisons never persist on disk
+        self.assert_archive(epoch + 10_000, [
+            (a+d, b+d, i) for d in (epoch, epoch+6000)
+            for a, b, i in ((0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30))
+        ], [f"unknown 0..{epoch} ms", f"unknown {epoch+4000}..{epoch+6000} ms"])
+        # A raw producer must never silently mix clock domains on this disk.
+        self.config.write_text(self.config.read_text().replace(UNIX, ""))
+        wrong = sp.run([RECORDER, "serve", "alpha", self.config, self.camera.parent,
+                        self.runtime.parent], capture_output=True, timeout=4)
+        self.assertEqual(wrong.returncode, 78, wrong.stderr)
+        self.assertIn(b"clock", wrong.stderr)
+
+    def test_incomplete_or_invalid_epoch_cannot_publish_relative_footage(self):
+        self.start(settings=UNIX)
+        # One write contains a full header plus media, with a nonzero PTS.
+        raw = sp.check_output(FF + [
+            "-framerate", "10", "-i", self.video, "-c:v", "copy",
+            "-output_ts_offset", "0.4", "-mpegts_copyts", "1", "-f", "mpegts", "-",
+        ], timeout=10)
+        epoch = time.time_ns() // 1_000_000 + 60_000
+        for bad in (b"ARGUS01\n\x80", b"ARGUS00\n" + struct.pack("<Q", epoch) + raw,
+                    b"ARGUS01\n" + bytes(8) + raw, b"ARGUS01\n" + b"\xff"*8 + raw):
+            # The recorder can reject the header before the producer has
+            # queued the trailing media. Check each diagnostic below.
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.connection.sendall(bad)
+            self.reconnect()
+        self.assert_no_commit()
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch) + raw)
+        status = self.health(1)
+        self.assertEqual(status["freshness"], "future")
+        self.assertLess(int(status["capture_age_ms"]), 0)
+        self.assert_archive(epoch+4600, [
+            (epoch+400, epoch+1400, 0), (epoch+1400, epoch+3400, 10),
+            (epoch+3400, epoch+4600, 30),
+        ], [f"unknown 0..{epoch+400} ms"])
+        self.assertEqual(self.errors.count(b"invalid source clock"), 3)
+        self.assertEqual(self.errors.count(b"incomplete source clock"), 1)
+
+    def test_raw_transport_cannot_resynchronize_past_a_clock_header(self):
+        self.start()
+        media = sp.check_output(FF + [
+            "-framerate", "10", "-i", self.video, "-c:v", "copy",
+            "-mpegts_copyts", "1", "-f", "mpegts", "-",
+        ], timeout=10)
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", 1_750_000_000_000) + media)
+        self.reconnect()
+        self.assert_no_commit()
+        pull(self.frames[:40], self.connection, start_ms=6000).check_returncode()
+        self.assert_archive(10000, [(6000, 7000, 0), (7000, 9000, 10), (9000, 10000, 30)],
+                            ["unknown 0..6000 ms"])
+        self.assertIn(b"MPEG-TS sync", self.errors)
 
     def test_udp_clock_wrap_and_variable_keyframe_intervals(self):
         self.start()

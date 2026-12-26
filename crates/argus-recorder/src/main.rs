@@ -15,7 +15,7 @@ mod samples;
 use argus_timeline::recording_gaps;
 use std::env;
 use std::fs;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::process::Stdio;
@@ -31,9 +31,12 @@ fn main() -> io::Result<()> {
             service_config(config)?.storage(Path::new(volume))
         }
         #[cfg(all(target_os = "linux", feature = "archive"))]
-        [action, name, config, volume, runtime] if action == "serve" => service_config(config)?
-            .serve(name, Path::new(volume), Path::new(runtime))
-            .map_err(config_error),
+        [action, name, config, volume, runtime] if action == "serve" => watch::service::serve(
+            name,
+            Path::new(config),
+            Path::new(volume),
+            Path::new(runtime),
+        ),
         #[cfg(all(target_os = "linux", feature = "archive"))]
         [action, dir] if action == "health" => {
             if !watch::service::health(Path::new(dir))? {
@@ -107,8 +110,7 @@ fn main() -> io::Result<()> {
                 #[cfg(unix)]
                 {
                     let clips = catalog::intervals(Path::new(dir), &window)?;
-                    report_gaps(window, &clips);
-                    return Ok(());
+                    return report_gaps(window, &clips);
                 }
                 #[cfg(not(unix))]
                 return Err(io::Error::other("coverage requires Unix"));
@@ -123,16 +125,12 @@ fn main() -> io::Result<()> {
 
 #[cfg(all(target_os = "linux", feature = "archive"))]
 fn service_config(path: &str) -> io::Result<watch::service::Config> {
-    watch::service::Config::read(Path::new(path)).map_err(config_error)
-}
-
-#[cfg(all(target_os = "linux", feature = "archive"))]
-fn config_error(e: io::Error) -> io::Error {
-    if e.kind() == ErrorKind::InvalidInput {
-        eprintln!("event=invalid_config error={e}");
-        std::process::exit(78);
+    match watch::service::Config::read(Path::new(path)) {
+        Err(e) if e.kind() == ErrorKind::InvalidInput => {
+            std::process::exit(watch::service::invalid_config(&e))
+        }
+        result => result,
     }
-    e
 }
 
 fn time_window(start: &str, end: &str) -> io::Result<Range<Duration>> {
@@ -254,20 +252,22 @@ fn verify(dir: &Path, window: Range<Duration>) -> io::Result<()> {
             }
         }
     }
-    report_gaps(window, &clips);
+    report_gaps(window, &clips)?;
     if damaged {
         return Err(io::Error::other("excluded damaged recordings"));
     }
-    println!("verified {} clips", clips.len());
-    Ok(())
+    writeln!(io::stdout().lock(), "verified {} clips", clips.len())
 }
 
-fn report_gaps(window: Range<Duration>, clips: &[Range<Duration>]) {
+fn report_gaps(window: Range<Duration>, clips: &[Range<Duration>]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     for gap in recording_gaps(window, clips) {
-        println!(
+        writeln!(
+            out,
             "unknown {}..{} ms",
             gap.start.as_millis(),
             gap.end.as_millis()
-        );
+        )?;
     }
+    Ok(())
 }

@@ -81,6 +81,8 @@ fn configuration_and_volume_errors_fail_before_opening_the_archive() -> io::Resu
         format!("{CONFIG}reserve_mib=500\n"),
         format!("{CONFIG}idle_ms=0\n"),
         format!("{CONFIG}archive_fragments=0\n"),
+        format!("{CONFIG}source_clock=private-value\n"),
+        format!("{CONFIG}source_clock=media\nsource_clock=unix_ms\n"),
         format!("{CONFIG}arbitrary=private-value\n"),
     ] {
         fs::write(root.join("settings"), invalid)?;

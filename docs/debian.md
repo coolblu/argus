@@ -165,6 +165,7 @@ archive_fragments=60
 | `max_used_mib` | Required positive high-water mark for **the entire filesystem**, including the OS and other applications. The example is about 750 GB decimal. |
 | `idle_ms` | Optional, 100–60,000. The default is 10,000. Set above normal GOP spacing and expected source stalls. |
 | `archive_fragments` | Optional, 1–3,600, default 60. A file with 60 two-second GOPs holds about two minutes. |
+| `source_clock` | Optional, `media` by default. Use `unix_ms` only for the framed input below, in a new camera directory. |
 
 Capture requires both space checks and 1,024 available inodes. The guard
 also checks the byte count of each encoded fragment before writing it.
@@ -212,6 +213,72 @@ five HEVC pictures decoded through CUDA hardware download against software
 pixels. Missing utilities or unavailable hardware require review.
 It cannot establish firewall reachability, conditional SSH policy, backup
 quality, actual UPS runtime, camera readiness or inference throughput.
+
+## Source clocks
+
+Use one clock per camera directory. With `media` the producer sends raw
+188-byte MPEG-TS packets on every connection. It must maintain one time
+origin across reconnects. The recorder has no UTC mapping for this input.
+
+With `unix_ms` the producer starts **each** connection with exactly 16
+bytes. Send ASCII `ARGUS01` and a newline, followed by eight bytes
+representing a positive little-endian unsigned Unix millisecond value.
+Then send TS packets. For example, a synthetic producer can write
+`b"ARGUS01\n" + struct.pack("<Q", epoch_ms) + transport`. A new origin
+requires a new connection. Send the complete header within `idle_ms`.
+
+The value identifies **PTS zero** for that connection. A first picture
+at local 400 ms appears at `epoch_ms + 400`. Preserve the 90 kHz clock
+and cadence, including missing frames. Prefer a normalized local origin
+near zero. Supply the corresponding UTC mapping before any packets.
+Use a source with reliable capture timing. Receipt time, a motion
+notification and a session's start time can all differ from exposure time.
+If the mapping is uncertain, keep the recording on an independent media
+timeline until the relationship is established. Requalify after clock
+resets, device sleep or firmware changes.
+
+The template normally shares one configuration. For a timed camera
+named `front`, create a complete `/etc/argus/front.conf` with the same
+volume settings and permissions, and set `source_clock=unix_ms` in it.
+Run `sudo -u argus argus-recorder check-config /etc/argus/front.conf`.
+With the instance stopped and a fresh volume directory for `front`,
+use `sudo systemctl edit argus-recorder@front.service` to apply this
+drop-in to that instance only.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/argus-recorder serve %i /etc/argus/front.conf /srv/argus/recordings /run/argus
+```
+
+Timed archives use index version 2. Media-clock archives use version 1.
+A writer with a mismatched clock exits 78. The query bounds and results
+always use the archive's clock in milliseconds, including after `recover`.
+Keep a compatible reader and a matching backup for each version. Earlier
+writers cannot resume a timed archive. Never change `user_version` or
+replace the index to bypass this check.
+
+## Interpret health
+
+Read the single line as space-separated `key=value` fields. Use names
+and tolerate new fields. Counters are per process. Only a verified
+observation from the current connection supplies the following detail.
+
+| Field | Interpretation |
+| --- | --- |
+| `media_end_ms`, `sequence` | Exclusive end of the latest decision and its relation to the prior maximum end. Values include `first`, `contiguous`, `gap`, `overlap` and `nonadvancing`. The maximum survives restart. A late clip can fill an earlier gap. |
+| `freshness`, `capture_age_ms` | Signed UTC age of that end. `future` is negative, `late` exceeds `idle_ms` and `recent` is in between. `unmapped` and `none` indicate no usable clock comparison. A bad source or host clock can skew the result. |
+| `picture`, `unchanged_ms` | `changing`, `unchanged`, `single` or `unknown`. Duration accumulates across adjacent multi-picture fragments with matching still imagery. |
+| `repeat` | `yes` if a matching visual fingerprint appeared among the last 32 accepted fragments in this process, `no` otherwise, `unknown` if unavailable. Fingerprints cover visible I420 pixels. Real stillness, repeated content and collisions are possible. |
+| `sync_us`, `queue_us`, `read_us`, `decode_us`, `index_us` | Latest fragment's media sync, verifier queue, checked read and staging, worker decode and reply, and durable index update. These exclude capture, mux lookahead and transport delay. |
+
+`ready=1` means the current connection is making verified recording
+progress. A replay, a quiet room or a late clip can also satisfy it.
+Use `history` and `verify` to investigate gaps. Imagery hints never veto
+coverage or authorize deletion. Logs and commit notifications are
+best effort. `log_loss=1` flags dropped diagnostic bytes on a blocked
+service pipe or journal socket since process start. Preserve a separate
+health check even when logs look quiet.
 
 ## Operate, stop and roll back
 

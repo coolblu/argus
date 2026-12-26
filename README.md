@@ -6,7 +6,7 @@ gaps on a per-camera timeline. Its Debian service is validated with synthetic
 feeds. There is no vendor adapter, inference service or web server yet.
 
 - [Run an isolated Debian recorder](docs/debian.md) and check its storage and readiness.
-- [Inspect the VM results](benchmarks/phase46.md) for capture, recovery and CI contention.
+- [Inspect the VM results](benchmarks/phase47.md) for capture, timing, recovery and retention.
 - [Compare camera integration paths](docs/camera-research.md) and outstanding device tests.
 
 ## Record and play a synthetic stream
@@ -94,8 +94,11 @@ target/release/argus-recorder recover recordings/cam1
 ```
 
 - Use a dedicated directory and a shared **source clock** across reconnects.
-  Offsets are milliseconds of video time. Wall-clock mapping, PTS wrap and
-  clock resets remain open. The fixtures use 188-byte packets, closed GOPs,
+  `watch` expects raw TS with a consistent media timeline. For a source
+  that restarts its clock, `serve` also supports [explicit UTC origins](docs/debian.md#source-clocks)
+  supplied by a trusted producer on each connection. The recorder cannot
+  infer a camera's clock or compensate for its drift.
+  The fixtures use 188-byte packets, closed GOPs,
   no B-frames and H.264 at 10 fps or HEVC at 15 fps. Verification accepts
   constant 10, 15, 25 or 30 fps with whole-millisecond interval boundaries.
 - FFmpeg copies the first video stream, targeting two seconds per cut at
@@ -108,7 +111,9 @@ target/release/argus-recorder recover recordings/cam1
 - The worker retries disconnected or idle sources with a delay of 100 ms to
   5 s. The default idle threshold is `--idle-ms 10000`. On idle timeout,
   EOF or graceful stop, it flushes complete 188-byte packets and reports
-  any trailing fragment. An empty reconnect starts no muxer. A damaged last picture may still cost the open clip.
+  any trailing fragment. Loss of packet sync ends the connection and
+  drains the valid prefix. An empty reconnect starts no muxer. A damaged
+  last picture may still cost the open clip.
 - `--queue 8` bounds pending verification jobs per worker. A full queue
   logs a warning and blocks reads for that source. Producers that cannot
   pause may lose video. The worker logs verification delays of at least
@@ -172,7 +177,15 @@ The verifier commits each successful fragment separately. A subsequent
 index failure leaves that prefix searchable. This adds SQLite writes when
 verification falls behind. New archives use 1 KiB SQLite pages to reduce
 WAL traffic. Existing indexes retain their page size. Recovery still
-requires readable media.
+requires readable media and the matching index. If an archive has MP4
+or pending files but no usable index, preserve the directory and restore
+a matching backup. Recreating a blank database could mix clock domains.
+
+Archive verification rejects decoder-reported concealment and missing
+references. Some altered bitstreams decode without reporting any error.
+An encoder-supplied decoded-picture checksum can catch additional damage
+in HEVC. Stored CRC32 checks for changes since recording. None of these
+checks establish the identity of the sender.
 
 Choose a command according to the evidence you need.
 
@@ -297,7 +310,8 @@ shutdown `sent` and `skipped` count fragments and `pairs` counts successful
 two-picture sends. Delivery can precede the database commit. Never use
 previews to establish coverage or decide which recordings to discard.
 
-See [Phase 4.6 service and transport tests](benchmarks/phase46.md),
+See [Phase 4.7 clocks, integrity and retention](benchmarks/phase47.md),
+[Phase 4.6 service and transport tests](benchmarks/phase46.md),
 [Phase 4.5 home capture, replay and detection tests](benchmarks/phase45.md),
 [Phase 4.4 verification sessions and missed detections](benchmarks/phase44.md),
 [Phase 4.3 measurements and the optional FFmpeg build](benchmarks/phase43.md),

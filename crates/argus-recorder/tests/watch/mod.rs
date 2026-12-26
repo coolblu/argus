@@ -191,15 +191,29 @@ fn idle_source_flushes_the_last_playable_gop_before_retry() -> io::Result<()> {
 
 #[test]
 fn partial_packet_after_a_burst_does_not_discard_complete_video() -> io::Result<()> {
-    let mut input = video("0")?;
-    let dir = scratch("partial-tail")?;
-    fs::write(dir.join("complete.ts"), &input)?;
-    input.extend_from_within(..20);
+    let input = video("0")?;
+    check_prefix(&input, &input[..20], "partial transport packet")
+}
+
+#[test]
+fn loss_of_transport_sync_still_drains_the_valid_prefix() -> io::Result<()> {
+    check_prefix(&video("0")?, &[0; 188], "lost MPEG-TS sync")
+}
+
+fn check_prefix(input: &[u8], tail: &[u8], diagnostic: &str) -> io::Result<()> {
+    let dir = scratch(&format!("damaged-tail-{}", tail.len()))?;
+    fs::write(dir.join("complete.ts"), input)?;
     let (mut worker, socket) = start(&dir, &[])?;
-    connect(&socket)?.write_all(&input)?;
+    connect(&socket)?.write_all(&[input, tail].concat())?;
     let _next = connect(&socket)?;
     kill_process(Pid::from_child(&worker.0), Signal::TERM)?;
     assert!(worker.0.wait()?.success());
+    let log = worker
+        .0
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing stderr"))?;
+    assert!(io::read_to_string(log)?.contains(diagnostic));
     assert_eq!(
         coverage(&dir, "0", "9000")?,
         "clip hour-000000/0-2000.mp4\nclip hour-000000/2000-4000.mp4\n\

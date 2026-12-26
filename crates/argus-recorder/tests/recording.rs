@@ -145,6 +145,31 @@ fn record(dir: &Path) -> io::Result<Output> {
 }
 
 #[test]
+fn closed_output_after_publication_keeps_video_and_cleans_staging() -> io::Result<()> {
+    let dir = scratch("closed-output")?;
+    stream(&dir, "null")?;
+    let mut child = Command::new(RECORDER)
+        .arg("record")
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    drop(child.stdout.take());
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("missing input"))?
+        .write_all(&fs::read(dir.join("source.ts"))?)?;
+    let result = child.wait_with_output()?;
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("BrokenPipe"));
+    assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    assert!(raw_frames(&["-i", "source.ts"], &dir)? == raw_frames(&["-i", "700-2700.mp4"], &dir)?);
+    fs::remove_dir_all(dir)
+}
+
+#[test]
 fn missing_frame_is_rejected_and_a_retry_cannot_replace_recorded_evidence() -> io::Result<()> {
     let dir = scratch("retry")?;
     stream(&dir, r"select=not(eq(n\,4))")?;

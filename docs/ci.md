@@ -52,6 +52,10 @@ run formatting, Clippy, Rust tests with and without the archive feature,
 documentation, commissioning and migration policy, actual decoded playback,
 and offline vision tests. The host checks use synthetic inputs in CI. They
 never consult the recorder's accounts, disks or devices.
+The [session suite](../benchmarks/sessions.md) also uses a synthetic
+HTTP lease server on loopback. [Retention tests](../benchmarks/evidence.md)
+read recorded bytes and score event coverage. No credentials, external
+model service or automatic deletion is involved.
 Set a time limit outside the job and retain the exit status and complete
 test log alongside the commit and RustSec revisions. Discard the VM.
 

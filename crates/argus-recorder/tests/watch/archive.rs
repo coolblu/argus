@@ -312,6 +312,7 @@ fn a_damaged_picture_in_pending_storage_does_not_taint_later_keyframes() -> io::
     let stage = dir.join(".capture-watch");
     fs::create_dir(&stage)?;
     fs::create_dir(dir.join("archive"))?;
+    recover(&dir)?;
     fs::write(dir.join("input.ts"), video("0")?)?;
     let path = dir.join("archive/1.mp4");
     success(
@@ -349,6 +350,7 @@ fn hevc_source_checksum_is_enforced_even_for_fully_decodable_pictures()
     let stage = dir.join(".capture-watch");
     fs::create_dir(&stage)?;
     fs::create_dir(dir.join("archive"))?;
+    recover(&dir)?;
     let path = dir.join("archive/1.mp4");
     success(
         Command::new("ffmpeg")

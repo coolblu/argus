@@ -4,7 +4,7 @@ mod decoder;
 use super::media;
 use crate::watch::service::Monitor;
 use decoder::Decoder;
-pub(crate) use decoder::worker;
+pub(crate) use decoder::{Decoded, Pictures, worker};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fs::{self, File};
 use std::io::{self, BufRead, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -13,7 +13,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
@@ -168,8 +168,17 @@ impl Fragment {
 }
 
 enum Job {
-    Verify(Fragment, Instant),
+    Verify(Fragment, Instant, Duration),
     Seal(PathBuf),
+}
+
+#[derive(Default)]
+pub(crate) struct Latency {
+    pub(crate) sync: Duration,
+    pub(crate) queue: Duration,
+    pub(crate) read: Duration,
+    pub(crate) decode: Duration,
+    pub(crate) index: Duration,
 }
 
 fn send(tx: &SyncSender<Job>, job: Job) -> io::Result<()> {
@@ -217,9 +226,14 @@ fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::
             let frag = Fragment::new(id, &init, offset, &body)?;
             file.write_all(&body)?;
             drop(body);
+            let written = Instant::now();
             file.sync_data()?;
+            let closed = Instant::now();
             offset += frag.len;
-            send(tx, Job::Verify(frag, Instant::now()))?;
+            send(
+                tx,
+                Job::Verify(frag, closed, closed.duration_since(written)),
+            )?;
             if i == limit {
                 break;
             }
@@ -239,16 +253,64 @@ fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceClock {
+    Media,
+    UnixMs,
+}
+
+// A timed producer maps the zero of a connection's local TS clock to
+// Unix milliseconds. Apply this offset on MP4 output, after the 33-bit
+// transport clock. Never guess from receipt time or scan media for a header.
+fn origin(input: &mut UnixStream, idle: Duration, stop: &AtomicBool) -> io::Result<u64> {
+    let mut header = [0; 16];
+    let started = Instant::now();
+    let mut remaining = &mut header[..];
+    while !remaining.is_empty() {
+        let wait = idle.saturating_sub(started.elapsed());
+        if wait.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "source clock timeout"));
+        }
+        input.set_read_timeout(Some(wait.min(crate::watch::POLL)))?;
+        match input.read(remaining) {
+            Ok(0) => return Err(invalid("incomplete source clock")),
+            Ok(n) => remaining = &mut remaining[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) && !stop.load(Ordering::Relaxed) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&header[8..]);
+    let ms = u64::from_le_bytes(bytes);
+    // FFmpeg parses duration options in signed microseconds.
+    if &header[..8] != b"ARGUS01\n" || ms == 0 || ms > i64::MAX.unsigned_abs() / 1000 {
+        return Err(invalid("invalid source clock"));
+    }
+    Ok(ms)
+}
+
 pub(super) fn capture(
     writer: &Writer<'_>,
     mut input: UnixStream,
     limit: usize,
     idle: Duration,
     stop: &AtomicBool,
-    pump: impl FnOnce(&mut UnixStream, &mut UnixStream) -> io::Result<bool>,
+    pump: impl FnOnce(&mut UnixStream, &mut UnixStream, &mut Child) -> io::Result<bool>,
 ) -> io::Result<()> {
+    let timed = writer
+        .monitor
+        .is_some_and(|m| m.clock() == SourceClock::UnixMs);
+    let mut command = media::copy_video();
+    if timed {
+        let ms = origin(&mut input, idle, stop)?;
+        command.args(["-output_ts_offset", &format!("{ms}ms")]);
+    }
     let (mut feed, peer) = UnixStream::pair()?;
-    let mut mux = media::copy_video()
+    let mut mux = command
         .args([
             "-movie_timescale",
             "90000",
@@ -265,16 +327,18 @@ pub(super) fn capture(
         .stdin(Stdio::from(OwnedFd::from(peer)))
         .stdout(Stdio::piped())
         .spawn()?;
+    // Command retains its copy of stdin. A dead muxer must wake the
+    // packet pump immediately, even with a long source idle timeout.
+    drop(command);
     let out = mux
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("missing mux output"))?;
     thread::scope(|scope| {
         let writer = scope.spawn(move || write_stream(writer, out, limit));
-        let sent = pump(&mut input, &mut feed);
+        let sent = pump(&mut input, &mut feed, &mut mux);
         drop(feed);
-        let drained =
-            crate::watch::drain_mux(&mut mux, idle, stop, matches!(sent, Ok(true)), || Ok(()));
+        let drained = crate::watch::drain_mux(&mut mux, idle, stop, sent, || Ok(()));
         let saved = writer
             .join()
             .map_err(|_| io::Error::other("archive writer failed"))?;
@@ -287,16 +351,46 @@ pub(super) fn capture(
             }
             return Err(e);
         }
-        sent.and(drained)
+        drained
     })
 }
 
-fn open(dir: &Path) -> io::Result<Connection> {
-    let mut db = Connection::open_with_flags(
-        dir.join("archive/index.sqlite"),
-        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(io::Error::other)?;
+fn open(dir: &Path, writer: Option<SourceClock>) -> io::Result<Connection> {
+    let path = dir.join("archive/index.sqlite");
+    let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let existing = path
+        .try_exists()?
+        .then(|| Connection::open_with_flags(&path, flags - OpenFlags::SQLITE_OPEN_CREATE))
+        .transpose()
+        .map_err(io::Error::other)?;
+    // An orphaned MP4 carries no clock domain. Never reset it to a
+    // relative timeline by recreating an index during recovery.
+    if !existing
+        .as_ref()
+        .map(|db| db.table_exists(None, "fragments"))
+        .transpose()
+        .map_err(io::Error::other)?
+        .unwrap_or(false)
+    {
+        for path in ["archive", ".capture-watch"] {
+            for entry in fs::read_dir(dir.join(path))? {
+                if entry?
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "mp4" || ext == "pending")
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "missing archive index",
+                    ));
+                }
+            }
+        }
+    }
+    let mut db = match existing {
+        Some(db) => db,
+        None => Connection::open_with_flags(path, flags).map_err(io::Error::other)?,
+    };
     // New indexes write smaller WAL frames for each individual commit.
     // SQLite leaves the page size of populated databases unchanged.
     db.execute_batch("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
@@ -309,14 +403,37 @@ fn open(dir: &Path) -> io::Result<Connection> {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(io::Error::other)?;
+    let wrong_clock =
+        || io::Error::new(ErrorKind::InvalidInput, "source clock differs from archive");
     match version {
         0 => {
             let tx = db.transaction().map_err(io::Error::other)?;
             tx.execute_batch(include_str!("history.sql"))
                 .map_err(io::Error::other)?;
+            if writer == Some(SourceClock::UnixMs) {
+                // Only an empty archive can opt in. Version 2 uses the same
+                // range index, but prevents older writers from mixing clocks.
+                if tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM fragments)", [], |row| {
+                        row.get::<_, bool>(0)
+                    })
+                    .map_err(io::Error::other)?
+                    || fs::read_dir(dir.join(".capture-watch"))?
+                        .next()
+                        .transpose()?
+                        .is_some()
+                {
+                    return Err(wrong_clock());
+                }
+                tx.pragma_update(None, "user_version", 2)
+                    .map_err(io::Error::other)?;
+            }
             tx.commit().map_err(io::Error::other)?;
         }
-        1 => {}
+        1 | 2 if writer.is_some_and(|clock| (clock == SourceClock::UnixMs) != (version == 2)) => {
+            return Err(wrong_clock());
+        }
+        1 | 2 => {}
         _ => return Err(invalid("unsupported archive schema")),
     }
     Ok(db)
@@ -332,39 +449,56 @@ fn process(
     peaks: &mut [Duration; 2],
     monitor: Option<&Monitor>,
 ) -> io::Result<()> {
-    let (f, closed) = match job {
+    let (f, closed, sync) = match job {
         Job::Seal(path) => return fs::remove_file(path),
-        Job::Verify(f, closed) => (f, closed),
+        Job::Verify(f, closed, sync) => (f, closed, sync),
     };
-    let age = closed.elapsed();
+    let dequeued = Instant::now();
+    let age = dequeued.duration_since(closed);
     peaks[0] = peaks[0].max(age);
     if age >= Duration::from_secs(2) {
         eprintln!("verification lag {} ms", age.as_millis());
     }
     f.copy_checked(dir, decoder.input()?, None)?;
-    let Some(span) = decoder.check()? else {
+    let checked = Instant::now();
+    let Some(evidence) = decoder.check(monitor.is_some())? else {
         if let Some(monitor) = monitor {
-            monitor.verdict(closed, false);
+            monitor.verdict(closed, None);
         }
         eprintln!("rejected fragment {} at {}", f.id, f.offset);
         return Ok(());
     };
-    let (start, end) = (ms(span.start)?, ms(span.end)?);
+    let decoded_at = Instant::now();
+    let (start, end) = (ms(evidence.span.start)?, ms(evidence.span.end)?);
     db.prepare_cached("INSERT INTO fragments VALUES(?,?,?,?,?,?,?)")
         .and_then(|mut stmt| {
             stmt.execute(params![f.id, f.init, f.offset, f.len, f.crc, start, end])
         })
         .map_err(io::Error::other)?;
-    peaks[1] = peaks[1].max(closed.elapsed());
+    let committed = Instant::now();
+    peaks[1] = peaks[1].max(committed.duration_since(closed));
     if let Some(monitor) = monitor {
-        monitor.verdict(closed, true);
+        let latency = Latency {
+            sync,
+            queue: age,
+            read: checked.duration_since(dequeued),
+            decode: decoded_at.duration_since(checked),
+            index: committed.duration_since(decoded_at),
+        };
+        monitor.verdict(closed, Some((evidence, latency)));
     }
-    println!("verified archive/{}.mp4 {} {start} {end}", f.id, f.offset);
+    crate::watch::notify(format_args!(
+        "archive/{}.mp4 {} {start} {end}",
+        f.id, f.offset
+    ));
     Ok(())
 }
 
 pub(super) fn recover(dir: &Path) -> io::Result<()> {
-    let db = open(dir)?;
+    reconcile(dir, &open(dir, None)?)
+}
+
+fn reconcile(dir: &Path, db: &Connection) -> io::Result<()> {
     let mut decoder = Decoder::new(None)?;
     for entry in fs::read_dir(dir.join(".capture-watch"))? {
         let entry = entry?;
@@ -402,9 +536,9 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
                 }
                 process(
                     dir,
-                    &db,
+                    db,
                     &mut decoder,
-                    Job::Verify(f, Instant::now()),
+                    Job::Verify(f, Instant::now(), Duration::ZERO),
                     &mut [Duration::ZERO; 2],
                     None,
                 )?;
@@ -435,8 +569,22 @@ pub(super) fn run(
         return Err(io::Error::other("use a separate directory for archives"));
     }
     fs::create_dir_all(dir.join("archive"))?;
-    recover(dir)?;
-    let db = open(dir)?;
+    let db = open(
+        dir,
+        Some(monitor.map_or(SourceClock::Media, Monitor::clock)),
+    )?;
+    reconcile(dir, &db)?;
+    if let Some(guard) = monitor {
+        let latest = db
+            .query_row(
+                "SELECT end FROM history_ranges ORDER BY start DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        guard.resume(latest.map(Duration::from_millis));
+    }
     let (tx, rx) = mpsc::sync_channel(queue);
     let mut decoder = Decoder::new(sample_socket)?;
     thread::scope(|scope| {
@@ -680,7 +828,7 @@ fn media_window(
                 }
             };
             if let Some(d) = &mut decoder
-                && d.check()?.as_ref() != Some(&span)
+                && d.check(false)?.as_ref().map(|d| &d.span) != Some(&span)
             {
                 damaged = true;
                 eprintln!("excluded invalid fragment {} at {}", f.id, f.offset);
@@ -697,10 +845,16 @@ fn media_window(
                 }
                 Replay::Distinct => {}
             }
-            println!(
+            writeln!(
+                io::stdout().lock(),
                 "fragment archive/{}.mp4 {} {} {} {} {}",
-                f.id, f.init, f.offset, f.len, times.start, times.end
-            );
+                f.id,
+                f.init,
+                f.offset,
+                f.len,
+                times.start,
+                times.end
+            )?;
             previous = Some((f, times));
             if let Some(last) = spans.last_mut()
                 && last.end >= span.start
@@ -711,7 +865,7 @@ fn media_window(
             }
         }
     }
-    crate::report_gaps(window, &spans);
+    crate::report_gaps(window, &spans)?;
     if decoder.is_some() && damaged {
         return Err(invalid("damaged archive evidence"));
     }

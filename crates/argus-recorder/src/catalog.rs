@@ -3,7 +3,7 @@
 use crate::media;
 use rusqlite::{Connection, OpenFlags, params};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -84,7 +84,7 @@ pub(super) fn publish(db: &Connection, dir: &Path, ready: &Path) -> io::Result<(
     )
     .map_err(io::Error::other)?;
     fs::remove_file(ready)?;
-    println!("verified {relative}");
+    crate::watch::notify(format_args!("{relative}"));
     Ok(())
 }
 
@@ -127,7 +127,7 @@ pub(super) fn intervals(dir: &Path, window: &Range<Duration>) -> io::Result<Vec<
             eprintln!("excluded missing or changed clip {name}");
             continue;
         };
-        println!("clip {relative}");
+        writeln!(io::stdout().lock(), "clip {relative}")?;
         clips.push(clip);
     }
     Ok(clips)

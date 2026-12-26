@@ -45,7 +45,9 @@ def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, l
             "-map", "0:v:0", "-c:v", "copy",
             *(["-t", "4"] if transport == "udp" else []),
             "-output_ts_offset", f"{start_ms}ms", "-mpegts_copyts", "1",
-            "-f", "mpegts", "pipe:1",
+            # Emit bounded PES lengths where they fit. The downstream
+            # demuxer can release a complete picture one frame earlier.
+            "-omit_video_pes_length", "0", "-f", "mpegts", "pipe:1",
         ], stdout=sink, stderr=sp.PIPE, timeout=15)
         peer, _ = endpoint.accept()
         with peer, peer.makefile("rb") as request:

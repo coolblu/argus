@@ -147,15 +147,18 @@ rights. A direct WebRTC media path can still depend on Google signaling.
    receipt time separate. Handle wrap, reboot, drift and late clips before
    merging epochs. Quarantine ambiguous timing. An event timestamp alone
    cannot support a claim of continuous recording.
-3. In a disposable VM, first exercise denied and exhausted sessions, duplicate
-   and late events, failed renewal, access revocation and recovery. Then
-   compare against consenting, staged observations on a separately approved
+3. [Loopback session tests](../benchmarks/sessions.md) exercise denied and
+   exhausted sessions, duplicate and late events, failed renewal, access
+   revocation and recovery. Compare against consenting, staged observations on a separately approved
    local test. Measure event count, first decodable picture, retained lead-in,
    verified end, decoded picture loss, current draw and effects on the
    manufacturer's app. Requalify on software, firmware and entitlement changes.
-4. [The current synthetic tests](../benchmarks/phase46.md) exercise a subset
-   of this boundary. They do not authenticate to providers, negotiate
-   WebRTC, establish automatic UTC mapping, or establish vendor support.
+4. The [timed recorder input](debian.md#source-clocks) accepts a validated
+   mapping from the producer. The [VM transport studies](../benchmarks/phase47.md)
+   used synthetic peers. An RTP sender report can map a packet clock to
+   the sender's wall clock. Check that the sender timestamps actual exposure,
+   measure delay and drift, and detect resets before trusting that mapping.
+   No provider authenticated these tests.
 
 No upstream implementation is bundled by this research. A source license
 and permission to use a vendor service are separate decisions. Recheck

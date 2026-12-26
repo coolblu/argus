@@ -14,6 +14,71 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+// Private decoder reply: two millisecond bounds, the preview delivery count
+// and a picture classification with a process-local comparison value.
+const REPLY: usize = 22;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pictures {
+    Unknown,
+    Single(u32),
+    Unchanged(u32),
+    Changing(u32),
+}
+
+pub(crate) struct Decoded {
+    pub(crate) span: Range<Duration>,
+    pub(crate) pictures: Pictures,
+}
+
+// These checksums are hints only. Never expose them in logs, grant coverage
+// or discard an image based on a match. Decoder padding is uninitialized.
+#[derive(Default)]
+struct Scene {
+    first: Option<u32>,
+    changed: bool,
+    multiple: bool,
+    sequence: crc32fast::Hasher,
+}
+
+impl Scene {
+    fn observe(&mut self, picture: &frame::Video) {
+        let mut pixels = crc32fast::Hasher::new();
+        pixels.update(&picture.width().to_le_bytes());
+        pixels.update(&picture.height().to_le_bytes());
+        for i in 0..3 {
+            let width = picture.plane_width(i) as usize;
+            let stride = picture.stride(i);
+            let plane = picture.data(i);
+            if stride == width {
+                pixels.update(plane);
+            } else {
+                for line in plane.chunks_exact(stride) {
+                    pixels.update(&line[..width]);
+                }
+            }
+        }
+        let sum = pixels.finalize();
+        self.multiple = self.first.is_some();
+        self.changed |= *self.first.get_or_insert(sum) != sum;
+        self.sequence.update(&sum.to_le_bytes());
+    }
+
+    fn encode(self, reply: &mut [u8; REPLY]) {
+        if let Some(first) = self.first {
+            let (kind, value) = if self.changed {
+                (3, self.sequence.finalize())
+            } else if self.multiple {
+                (2, first)
+            } else {
+                (1, first)
+            };
+            reply[17] = kind;
+            reply[18..].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
 fn decode(
     path: &Path,
     frame: &mut frame::Video,
@@ -66,7 +131,7 @@ fn decode(
                 Err(av::Error::Eof) if eof => break,
                 Err(e) => return Err(e.into()),
             }
-            if frame.is_corrupt() || (first && !frame.is_key()) {
+            if frame.is_corrupt() || frame.has_decode_errors() || (first && !frame.is_key()) {
                 return Err("damaged or dependent picture".into());
             }
             let pts = frame.pts().ok_or("missing pts")?.try_into()?;
@@ -144,10 +209,18 @@ pub(crate) fn worker(target: Option<&Path>, adaptive: bool) -> io::Result<()> {
     let mut frame = frame::Video::empty();
     let mut token = [0];
     while channel.read(&mut token)? != 0 {
+        let mut scene = (token == [2]).then(Scene::default);
         let span = match decode(
             Path::new("/proc/self/fd/0"),
             &mut frame,
             |picture, pts, first| {
+                if let Some(summary) = &mut scene {
+                    if readable_i420(picture) {
+                        summary.observe(picture);
+                    } else {
+                        scene = None;
+                    }
+                }
                 if let Some(sample) = &mut preview {
                     sample.observe(picture, pts, first);
                 }
@@ -162,13 +235,16 @@ pub(crate) fn worker(target: Option<&Path>, adaptive: bool) -> io::Result<()> {
         };
         let start = u64::try_from(span.start.as_millis()).map_err(io::Error::other)?;
         let end = u64::try_from(span.end.as_millis()).map_err(io::Error::other)?;
-        let mut reply = [0; 17];
+        let mut reply = [0; REPLY];
         reply[..8].copy_from_slice(&start.to_le_bytes());
         reply[8..16].copy_from_slice(&end.to_le_bytes());
         if !span.is_empty()
             && let Some(sample) = &mut preview
         {
             reply[16] = sample.send();
+        }
+        if let Some(summary) = scene {
+            summary.encode(&mut reply);
         }
         channel.write_all(&reply)?;
     }
@@ -208,9 +284,9 @@ impl Process {
         })
     }
 
-    fn request(&mut self) -> io::Result<Option<Range<Duration>>> {
-        self.channel.write_all(&[1])?;
-        let mut reply = [0; 17];
+    fn request(&mut self, inspect: bool) -> io::Result<Option<Decoded>> {
+        self.channel.write_all(&[if inspect { 2 } else { 1 }])?;
+        let mut reply = [0; REPLY];
         self.channel.read_exact(&mut reply)?;
         let time = |bytes: &[u8]| {
             let mut b = [0; 8];
@@ -227,7 +303,16 @@ impl Process {
                 self.skipped += 1;
             }
         }
-        Ok((!span.is_empty()).then_some(span))
+        let mut value = [0; 4];
+        value.copy_from_slice(&reply[18..]);
+        let sum = u32::from_le_bytes(value);
+        let pictures = match reply[17] {
+            1 => Pictures::Single(sum),
+            2 => Pictures::Unchanged(sum),
+            3 => Pictures::Changing(sum),
+            _ => Pictures::Unknown,
+        };
+        Ok((!span.is_empty()).then_some(Decoded { span, pictures }))
     }
 }
 
@@ -273,16 +358,16 @@ impl Decoder {
         Ok(&mut self.file)
     }
 
-    pub(super) fn check(&mut self) -> io::Result<Option<Range<Duration>>> {
+    pub(super) fn check(&mut self, inspect: bool) -> io::Result<Option<Decoded>> {
         // Keep the exact checked bytes until the worker replies, even on restart.
-        let span = self.request()?;
+        let span = self.request(inspect)?;
         self.file.set_len(0)?;
         Ok(span)
     }
 
-    fn request(&mut self) -> io::Result<Option<Range<Duration>>> {
+    fn request(&mut self, inspect: bool) -> io::Result<Option<Decoded>> {
         if let Some(child) = &mut self.child {
-            match child.request() {
+            match child.request(inspect) {
                 Ok(span) => return Ok(span),
                 Err(e) => eprintln!("decoder unavailable, retrying fragment: {e}"),
             }
@@ -290,6 +375,6 @@ impl Decoder {
         self.child = None;
         self.child
             .insert(Process::spawn(self.target.as_ref(), &self.file)?)
-            .request()
+            .request(inspect)
     }
 }
