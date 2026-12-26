@@ -88,7 +88,10 @@ fn configuration_and_volume_errors_fail_before_opening_the_archive() -> io::Resu
         assert_eq!(output.status.code(), Some(78));
         assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value"));
     }
-    fs::write(root.join("settings"), b"#\xff\n")?;
+    fs::write(
+        root.join("settings"),
+        [CONFIG.as_bytes(), b"#\xff\n"].concat(),
+    )?;
     assert_eq!(check()?.status.code(), Some(78));
     fs::write(root.join("settings"), CONFIG)?;
     for id in [".", "../front", "/tmp", "front/../front", "UPPER", "-front"] {
