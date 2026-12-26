@@ -1,0 +1,10 @@
+nano.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx
+tiny.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx
+coco128.zip https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip
+v5n.onnx https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5n.onnx
+v5s.onnx https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5s.onnx
+v10n.onnx https://github.com/THU-MIG/yolov10/releases/download/v1.1/yolov10n.onnx
+yoloxs.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx
+drone.zip https://github.com/ultralytics/assets/releases/download/v0.0.0/VisDrone2019-DET-val.zip
+v26n.onnx https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.onnx
+v11n.onnx https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.onnx

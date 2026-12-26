@@ -1,0 +1,242 @@
+//! Capture and verified coverage queries for a single local camera source.
+
+#[cfg(unix)]
+mod catalog;
+#[cfg(unix)]
+mod watch;
+
+mod media;
+
+#[cfg(all(target_os = "linux", feature = "archive"))]
+mod archive;
+#[cfg(all(target_os = "linux", feature = "archive"))]
+mod samples;
+
+use argus_timeline::recording_gaps;
+use std::env;
+use std::fs;
+use std::io::{self, ErrorKind, Read};
+use std::ops::Range;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.as_slice() {
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        [action, args @ ..] if action == "decode-worker" && args.len() <= 1 => {
+            archive::worker(args.first().map(Path::new), false)
+        }
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        [action, path, mode] if action == "decode-worker" && mode == "adaptive" => {
+            archive::worker(Some(Path::new(path)), true)
+        }
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        [action, dir, count] if action == "schedule" => {
+            samples::schedule(Path::new(dir), count.parse().map_err(io::Error::other)?)
+        }
+        [action, dir] if action == "demo" => {
+            let dir = Path::new(dir);
+            fs::create_dir(dir)?;
+            demo(dir)?;
+            verify(dir, Duration::ZERO..Duration::from_secs(5))
+        }
+        [action, dir] if action == "record" => {
+            if Path::new(dir).join("archive").try_exists()? {
+                return Err(io::Error::other(
+                    "use a separate directory for standalone recordings",
+                ));
+            }
+            fs::create_dir_all(dir)?;
+            media::record(Path::new(dir), io::stdin().lock())
+        }
+        #[cfg(unix)]
+        [action, dir, socket, options @ ..] if action == "watch" => {
+            watch::run(Path::new(dir), Path::new(socket), options)
+        }
+        #[cfg(unix)]
+        [action, dir] if action == "recover" => watch::recover(Path::new(dir)),
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        [action, dir, flag]
+            if matches!(
+                action.as_str(),
+                "verify" | "coverage" | "history" | "review"
+            ) && flag == "--stdin" =>
+        {
+            archive::query(Path::new(dir), action, None)
+        }
+        [action, dir, start, end]
+            if matches!(
+                action.as_str(),
+                "verify" | "coverage" | "history" | "review"
+            ) =>
+        {
+            let window = time_window(start, end)?;
+            if Path::new(dir).join("archive").try_exists()? {
+                #[cfg(all(target_os = "linux", feature = "archive"))]
+                {
+                    return archive::query(Path::new(dir), action, Some(window));
+                }
+                #[cfg(not(all(target_os = "linux", feature = "archive")))]
+                return Err(io::Error::other("rebuild with --features archive on Linux"));
+            }
+            if matches!(action.as_str(), "history" | "review") {
+                return Err(io::Error::other(format!(
+                    "{action} requires an archive directory"
+                )));
+            }
+            if action == "coverage" {
+                #[cfg(unix)]
+                {
+                    let clips = catalog::intervals(Path::new(dir), &window)?;
+                    report_gaps(window, &clips);
+                    return Ok(());
+                }
+                #[cfg(not(unix))]
+                return Err(io::Error::other("coverage requires Unix"));
+            }
+            verify(Path::new(dir), window)
+        }
+        _ => Err(io::Error::other(
+            "usage: argus-recorder demo NEW_DIR | record DIR < stream.ts | verify DIR START_MS END_MS | watch DIR SOCKET [--segment-seconds N | --archive-fragments N [--sample-socket PATH | --adaptive-socket PATH]] [--idle-ms N] [--reserve-mib N] [--queue N] | recover DIR | coverage DIR START_MS END_MS | history DIR START_MS END_MS | review DIR START_MS END_MS | (history|coverage|verify|review) DIR --stdin | schedule PRIVATE_DIR COUNT",
+        )),
+    }
+}
+
+fn time_window(start: &str, end: &str) -> io::Result<Range<Duration>> {
+    let millis = |s: &str| {
+        s.parse()
+            .map(Duration::from_millis)
+            .map_err(io::Error::other)
+    };
+    let window = millis(start)?..millis(end)?;
+    if window.is_empty() {
+        return Err(io::Error::other("expected START_MS < END_MS"));
+    }
+    Ok(window)
+}
+
+fn demo(dir: &Path) -> io::Result<()> {
+    // The generator owns the clock. Restarting at a later frame preserves the
+    // original test pattern and PTS without sleeping or fabricating a gap.
+    for (start, interrupt) in [(0, false), (20, true), (30, false)] {
+        let mut generator = media::ffmpeg();
+        generator.args(["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=10"]);
+        if !interrupt {
+            generator.args(["-frames:v", "20"]);
+        }
+        let mut source = generator
+            .args(["-vf", &format!("trim=start_frame={start}")])
+            .args([
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+            ])
+            .args([
+                "-bf",
+                "0",
+                "-g",
+                "10",
+                "-mpegts_copyts",
+                "1",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stream = source
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing source pipe"))?;
+
+        if interrupt {
+            // Break this connection inside its second TS packet, before any picture.
+            eprintln!("cutting the synthetic source, expecting FFmpeg to reject the input");
+            let result = media::record(dir, (&mut stream).take(200));
+            let killed = source.kill();
+            source.wait()?;
+            killed?;
+            match result {
+                Err(e) if e.kind() == ErrorKind::InvalidData => {
+                    eprintln!("interrupted source rejected, reconnecting");
+                }
+                Err(e) => return Err(e),
+                Ok(()) => return Err(io::Error::other("published a truncated stream")),
+            }
+        } else {
+            let result = media::record(dir, stream);
+            let status = source.wait()?;
+            result?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "synthetic source failed: {status}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify(dir: &Path, window: Range<Duration>) -> io::Result<()> {
+    let mut clips = Vec::new();
+    let mut damaged = false;
+    let mut directories = vec![dir.to_path_buf()];
+    while let Some(folder) = directories.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir()
+                && folder == dir
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("hour-"))
+            {
+                directories.push(path);
+                continue;
+            }
+            if !kind.is_file() || path.extension().is_none_or(|ext| ext != "mp4") {
+                continue;
+            }
+            match media::decode(&path) {
+                Ok(clip)
+                    if entry.file_name() == media::filename(&clip).as_str()
+                        && (folder == dir || folder == dir.join(media::hour(&clip))) =>
+                {
+                    clips.push(clip);
+                }
+                Ok(_) => {
+                    damaged = true;
+                    eprintln!("recording bounds disagree with {}", path.display());
+                }
+                Err(e) if e.kind() == ErrorKind::InvalidData => {
+                    damaged = true;
+                    eprintln!("unplayable {}: {e}", path.display());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    report_gaps(window, &clips);
+    if damaged {
+        return Err(io::Error::other("excluded damaged recordings"));
+    }
+    println!("verified {} clips", clips.len());
+    Ok(())
+}
+
+fn report_gaps(window: Range<Duration>, clips: &[Range<Duration>]) {
+    for gap in recording_gaps(window, clips) {
+        println!(
+            "unknown {}..{} ms",
+            gap.start.as_millis(),
+            gap.end.as_millis()
+        );
+    }
+}

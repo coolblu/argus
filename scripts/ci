@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+export CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+
+# The runner fetches dependencies before isolating the job from the network.
+db=${RUSTSEC_DB:-"$HOME/.cargo/advisory-db"}
+changes=$(git -C "$db" status --porcelain)
+updated=$(git -C "$db" log -1 --format=%ct)
+if [ -n "$changes" ] || [ "$updated" -lt "$(date -u -d '90 days ago' +%s)" ]; then
+    echo "Use a clean, current RustSec checkout" >&2
+    exit 1
+fi
+git -C "$db" log -1 --format='RustSec %H %cs'
+cargo audit --db "$db" --no-fetch --no-yanked --deny warnings
+./scripts/check
+cargo test --locked -p argus-recorder
+"${PYTHON:-target/vision-test/bin/python}" -B benchmarks/test_vision.py -v

@@ -1,0 +1,325 @@
+# Argus
+
+Argus is a local-first video intelligence project written in Rust. The recorder
+captures synthetic video, checks playback and reports gaps on a per-camera
+timeline. There is no camera adapter, inference service or web server yet.
+
+## Record and play a synthetic stream
+
+Install [rustup](https://rustup.rs/), a C compiler, a linker and FFmpeg with the
+`libx264` encoder. On Ubuntu, install `build-essential` and `ffmpeg`. Run
+these commands from the repository root on Linux, macOS or WSL using a new
+output directory for each demo.
+
+```sh
+cargo run --locked -p argus-recorder -- demo recordings
+cargo run --locked -p argus-recorder -- verify recordings 0 5000
+```
+
+Open the two MP4s in a video player or use FFplay on a machine with a display.
+
+```sh
+ffplay -autoexit recordings/0-2000.mp4
+ffplay -autoexit recordings/3000-5000.mp4
+```
+
+The demo runs on a synthetic clock at 10 frames per second. It records frames
+0–19, cuts the next connection inside a transport packet and reconnects at
+frame 30 for another 20 frames. An FFmpeg error during the cut is expected.
+The verifier decodes every clip from disk, checks its frame timestamps against
+its filename and sends the playable ranges to
+[`argus-timeline`](crates/argus-timeline/src/lib.rs). Both commands should report
+
+```text
+unknown 2000..3000 ms
+verified 2 clips
+```
+
+The missing second is unknown. Argus cannot rule out activity during it.
+
+## Capture another test stream
+
+`record` accepts one finite MPEG-TS connection on stdin. Supply H.264 video at
+10 fps with 188-byte transport packets and millisecond-aligned timestamps.
+Use one directory per camera and a common timestamp origin across connections.
+For example, to send a paced stream through a real pipe, run
+
+```sh
+cargo build --locked -p argus-recorder
+ffmpeg -v error -re -f lavfi -i testsrc2=size=640x360:rate=10:duration=4 \
+  -c:v libx264 -bf 0 -g 10 -mpegts_copyts 1 -f mpegts pipe:1 |
+  target/debug/argus-recorder record recordings/second-camera
+target/debug/argus-recorder verify recordings/second-camera 0 4000
+```
+
+Rust supervises the processes. FFmpeg copies the encoded video into MP4
+without re-encoding. At EOF the recorder decodes the result and checks for
+continuous frame timing. It publishes a verified clip with a hard link on the
+same filesystem, refusing to overwrite an existing clip. A crash can leave a
+hidden `.capture-*` directory that contributes no coverage. A later invocation
+can record into the same directory. The demo drives reconnects. A standalone
+`record` invocation needs its caller to restart the source after a disconnect.
+
+`verify DIR START_MS END_MS` rechecks every MP4 in the directory and reports
+gaps in the half-open query window. A damaged clip is excluded and produces
+a nonzero exit. Missing coverage alone is a valid query result. This full
+decode is an offline integrity check for trusted test inputs.
+
+## Continuous recording on Linux
+
+Run a synthetic end-to-end example with Python 3.11+, FFmpeg with libx264
+and libx265, and a local filesystem that supports hard links and locking.
+It starts three sources, checks the index and compares the decoded video
+with the originals before removing the temporary files.
+
+```sh
+cargo build --release --locked -p argus-recorder
+python3 -B benchmarks/watch.py --seconds 12 --counts 1 1 1
+```
+
+For a persistent recording, run one worker per source. A trusted local
+producer listens on a Unix stream socket and sends MPEG-TS on each connection.
+
+```sh
+target/release/argus-recorder watch recordings/cam1 /tmp/argus-cam1.sock
+# In another terminal
+target/release/argus-recorder coverage recordings/cam1 0 10000
+# After stopping the worker, to retry pending verification manually
+target/release/argus-recorder recover recordings/cam1
+```
+
+- Use a dedicated directory and a shared **source clock** across reconnects.
+  Offsets are milliseconds of video time. Wall-clock mapping, PTS wrap and
+  clock resets remain open. The fixtures use 188-byte packets, closed GOPs,
+  no B-frames and H.264 at 10 fps or HEVC at 15 fps. Verification accepts
+  constant 10, 15, 25 or 30 fps with whole-millisecond interval boundaries.
+- FFmpeg copies the first video stream, targeting two seconds per cut at
+  keyframes. Each closed clip must decode independently with contiguous
+  timestamps. The verifier passes decoded frames by reference inside FFmpeg
+  using `wrapped_avframe`. The benchmark separately compares pixel checksums.
+  Set `--segment-seconds 8` to experiment with fewer files and decoder starts.
+  Longer cuts delay searchable coverage and leave more footage in the open
+  file at risk in a crash. Keep the two-second default for short recovery windows.
+- The worker retries disconnected or idle sources with a delay of 100 ms to
+  5 s. The default idle threshold is `--idle-ms 10000`. On idle timeout,
+  EOF or graceful stop, it flushes complete 188-byte packets and reports
+  any trailing fragment. An empty reconnect starts no muxer. A damaged last picture may still cost the open clip.
+- `--queue 8` bounds pending verification jobs per worker. A full queue
+  logs a warning and blocks reads for that source. Producers that cannot
+  pause may lose video. The worker logs verification delays of at least
+  two seconds. Send SIGINT or SIGTERM to the supervisor alone. It samples
+  the number of bytes queued on the input socket once, drains that many
+  bytes, closes the muxer's input and waits for queued verification.
+  A sender can keep running without extending the drain. Bytes arriving
+  later, a signal to the entire process group, SIGKILL or power loss can
+  still leave an unknown tail. An idle connection may have no video.
+- `--reserve-mib 512` pauses capture below the free-space threshold and
+  retries. It is a sampled safeguard. Concurrent writes can still exhaust
+  storage. A publishing or index I/O failure stops the worker for operator
+  attention. There is no automatic eviction. Monitor free bytes and inodes.
+- New `watch` clips use the start hour on the source clock. For example,
+  `hour-000000/3596000-3602000.mp4` spans the first hour boundary.
+  `coverage` prints paths relative to the camera directory. Prior flat
+  recordings stay in place. `verify` scrubs both layouts.
+- `coverage` reads overlapping verified clips from `coverage.sqlite` and
+  excludes missing or changed files using filesystem identity, size and
+  modification time. A gap means **unknown**, including pending validation.
+  Metadata checks cannot rule out silent corruption. Use `verify` for a
+  fresh decode. Standalone `record` and `demo` outputs have no index.
+- On startup or `recover`, the worker rechecks `.capture-watch/*.ready`
+  including a hard link left before an interrupted index commit.
+  Unconfirmed `.part` and invalid or conflicting `.rejected` files stay
+  private for inspection. Recovery requires the original index and staging
+  directory to preserve prior history. Power-loss durability is untested.
+
+The Unix worker uses rusqlite (MIT) with bundled SQLite (public domain) for
+local transactions and range queries, rustix (MIT or Apache-2.0) for free
+space, socket readiness and nonblocking pipe reads, and signal-hook (MIT or Apache-2.0) for
+shutdown flags. SQLite adds a native build step and local database writes.
+No database service is required.
+
+## Experimental Linux archive
+
+The optional `archive` feature keeps a Rust verification process alive per
+camera and uses FFmpeg libraries for independent fragment decoding. Build
+it on Linux with procfs, a local filesystem supporting hard links and
+SQLite WAL, and matching FFmpeg headers. On Ubuntu install
+`libavcodec-dev libavformat-dev libavutil-dev libclang-dev pkg-config`
+in addition to the tools above. Use a fresh camera directory.
+
+```sh
+cargo build --release --locked --features archive
+target/release/argus-recorder watch recordings/a1 /tmp/argus-cam1.sock --archive-fragments 30
+# In another terminal
+target/release/argus-recorder history recordings/a1 0 10000
+target/release/argus-recorder coverage recordings/a1 0 10000
+target/release/argus-recorder verify recordings/a1 0 10000
+```
+
+The source controls the keyframe spacing. A closed GOP every two seconds
+gives roughly a minute per 30-fragment file. `--segment-seconds` applies
+only to the original clip mode. Keep one source clock across reconnects.
+The supported fixtures are single-track H.264 and HEVC without B-frames.
+Use this mode for trusted synthetic media while fault testing continues.
+
+The verifier commits each successful fragment separately. A subsequent
+index failure leaves that prefix searchable. This adds SQLite writes when
+verification falls behind. New archives use 1 KiB SQLite pages to reduce
+WAL traffic. Existing indexes retain their page size. Recovery still
+requires readable media.
+
+Choose a command according to the evidence you need.
+
+| Command | What it checks | Intended use |
+| --- | --- | --- |
+| `history` | Only SQLite entries | Browse a timeline quickly. `indexed` spans can include missing or changed video. |
+| `coverage` | The bytes of each selected fragment against its stored CRC32 | Find accessible ranges before playback. |
+| `verify` | CRC32 plus independent decoding and frame timing | Scrub stored footage. Returns a failure on damage and continues past isolated bad fragments. |
+
+`history` merges touching or overlapping intervals and clips them to the
+requested window. Its output cannot establish current playback availability.
+All three commands print gaps as `unknown`. Missing footage says nothing
+about activity. Use one camera directory and its own source clock per query.
+
+For repeated archive lookups, keep one read-only session open per camera
+and command. `history`, `coverage` and `verify` accept `DIR --stdin`.
+Send one `START_MS END_MS` pair per line. Successful replies end with `done`.
+A damaged fragment produces a gap in `coverage`. A damaged scrub makes
+`verify` exit with an error before `done`, even if it printed other ranges.
+Each request rechecks the selected evidence at the chosen level. A warm
+scrub reuses the worker process and opens a fresh decoder per fragment.
+
+A request must fit in 64 bytes including its newline. End input to close
+the session. A malformed request or database error stops the command.
+Discard a partial reply if the process exits before `done`. Each request
+queries the current index. On older archives, stop the old worker and
+run `recover DIR` before querying. The first recovery or archive writer
+builds the version 1 range index in a transaction. Allow time and scratch
+space proportional to the original fragment count for this one-time step.
+
+```sh
+printf '0 2000\n2000 10000\n' | target/release/argus-recorder history recordings/a1 --stdin
+```
+
+`coverage` and `verify` print `fragment PATH INIT OFFSET LENGTH START_MS END_MS`.
+To play one independently, concatenate the first `INIT` bytes of the file
+with `LENGTH` bytes at `OFFSET`. Only the listed byte ranges are verified.
+Growing files and leftover bytes after a failed write can contain
+unverified material. Directory listings cannot establish playback coverage.
+
+Archive media checks stream bytes in 16 KiB chunks, comparing same-time
+replays byte for byte before collapsing identical copies. The decoder
+receives a complete checked fragment through a private Linux memory file.
+A failed comparison against a vanished earlier copy leaves the intact
+copy visible and fails a scrub.
+
+Queries read up to 64 index entries at a time and release
+SQLite before opening media, decoding or printing results. They stop at
+the last eligible index key seen at the start and merge contiguous ranges
+in memory. Backfilled footage can still affect later pages. Scrub
+closed windows and repeat queries that overlap
+recovery or reconnects. A broad scrub still reads all selected bytes.
+The index-only `history` command copies the matching disjoint ranges
+to a connection-local SQLite temp table before writing to stdout. Very
+fragmented replies can require temporary disk space. Checksums
+detect accidental changes and provide no authentication. `recover` and
+startup inspect pending files, preserve incomplete tails for inspection
+and recheck complete fragments. They cannot reconstruct a lost database.
+There is no automatic retention or deletion policy.
+
+## Review an exact archive interval
+
+Use the `START_MS` and `END_MS` of one fragment from `coverage` for
+`argus-recorder review DIR START_MS END_MS`. This Linux archive command
+returns private **binary video data**. Pipe it into a consumer such as
+[the home benchmark](benchmarks/home.py). It works even if preview
+sampling was off at capture time.
+
+The reader checks the stored checksums, compares same-interval replays
+byte for byte, decodes the entire fragment and verifies its timing before
+returning the adaptive selection at native resolution. Missing, damaged
+or conflicting same-time copies fail the request. Each picture must use
+the same even dimensions and 8-bit planar YUV 4:2:0. The selector runs
+again with the reader's current algorithm, so pin the same recorder build
+for an exact replay of earlier sample decisions.
+
+- Read one ASCII line `frames N WIDTH HEIGHT` with a trailing newline.
+  For each of the one or two pictures, read an unsigned little-endian
+  64-bit source timestamp in milliseconds, rounded down, followed by
+  `WIDTH * HEIGHT * 3 / 2` bytes of packed I420 in Y, U, V plane order.
+- Check the exit status for a single request. With `review DIR --stdin`,
+  use the same line requests as `verify`. Read exactly the stated payload
+  before consuming the `done` line. Discard partial replies on any error.
+  Close stdin to finish. Treat failed intervals as unknown.
+
+The software decoder requests checksum verification when the codec
+and stream support it. A clean decode cannot establish that the camera
+sent intact pixels before Argus computed the archive checksum.
+
+## Experimental preview sampling
+
+The Linux `archive` feature includes a separate, opt-in scheduler. For
+trusted fixtures, start `argus-recorder schedule PRIVATE_DIR COUNT` with
+a fresh, owner-only directory on a trusted local filesystem. After the
+`ready` line, add `--sample-socket PRIVATE_DIR/0.sock` to the first
+`watch --archive-fragments N` command, then use `1.sock` and so on.
+Treat the directory and the consumer's output as private video. Stop
+the senders before disposing of the directory. Existing socket names
+are never unlinked automatically, even after a crash.
+
+Send one byte `0x01` on the scheduler's stdin per request. Read the
+complete reply before asking again. Each reply contains three little-endian
+64-bit unsigned integers (camera number, pictures replaced in its slot
+since last service, picture timestamp rounded down to ms), then 86,400
+bytes of 320×180 I420. Close stdin to finish. See [the load test](benchmarks/sample_load.py)
+for a consumer.
+
+Choose at most one preview option per archive worker. `--sample-socket`
+selects the opening picture. `--adaptive-socket PRIVATE_DIR/0.sock` selects
+one or two pictures from each independently decoded fragment using changes
+in local brightness averages on an 80×45 grid. It compares against
+the previous picture and checks for gradual local changes since the
+opening picture. A second nearby-in-time arrival can qualify in a
+different area. Two qualifying changes displace the opener.
+A pair travels in one nonblocking datagram. Each picture still requires
+its own consumer request. The scheduler rotates among the first pictures
+of waiting fragments before rotating among second pictures. Sustained
+overload can starve second pictures.
+A newer fragment can replace either or both pending pictures. Receiver
+downtime, full buffers and unsupported formats can lose previews. On clean
+shutdown `sent` and `skipped` count fragments and `pairs` counts successful
+two-picture sends. Delivery can precede the database commit. Never use
+previews to establish coverage or decide which recordings to discard.
+
+See [Phase 4.5 home capture, replay and detection tests](benchmarks/phase45.md),
+[Phase 4.4 verification sessions and missed detections](benchmarks/phase44.md),
+[Phase 4.3 measurements and the optional FFmpeg build](benchmarks/phase43.md),
+[Phase 4.2 measurements](benchmarks/phase42.md),
+[Phase 4.1 measurements](benchmarks/phase41.md),
+[Phase 4 detector and recording experiments](benchmarks/vision.md),
+[Phase 3.8 VM results](benchmarks/continuity.md),
+[Phase 3.7 VM results](benchmarks/history.md) and the
+[original archive experiments](benchmarks/archive.md) for measurements,
+build costs, recovery assumptions and outstanding risks.
+
+## Run the checks
+
+```sh
+./scripts/check
+```
+
+The full suite needs the Linux archive build prerequisites above. Rustup
+installs the pinned compiler, rustfmt and Clippy on first use.
+[The independent CI job](docs/ci.md) also checks the lockfile against
+RustSec and runs the [vision tests](benchmarks/README.md#setup) without downloading
+model weights. The [recording tests](crates/argus-recorder/tests/recording.rs)
+require FFmpeg and FFprobe and run without a display, camera, credentials, inference, GPU
+or network service. They compare decoded pictures against an uninterrupted
+source and exercise corruption, collisions and process termination. Run
+`cargo test -p argus-recorder` or `cargo test -p argus-timeline` while iterating.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for change and review rules.
+No project license has been selected.
+
+See the [media benchmark guide](benchmarks/README.md) for the optional
+synthetic workloads, failure experiments and Phase 3 architecture review.

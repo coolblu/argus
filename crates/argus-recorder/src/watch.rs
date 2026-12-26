@@ -1,0 +1,511 @@
+//! One supervisor per camera. Backpressure is confined to that camera's socket.
+
+use crate::{catalog, media};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl, statvfs};
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    flag,
+};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, SyncSender, TrySendError},
+};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+const POLL: Duration = Duration::from_millis(100);
+const STAGE: &str = ".capture-watch";
+
+struct Settings {
+    idle: Duration,
+    reserve: u64,
+    queue: usize,
+    segment_secs: u64,
+    fragments: Option<usize>,
+    #[cfg(all(target_os = "linux", feature = "archive"))]
+    sample_socket: Option<crate::samples::Target>,
+}
+
+impl Settings {
+    fn parse(options: &[String]) -> io::Result<Self> {
+        let mut settings = Self {
+            idle: Duration::from_secs(10),
+            reserve: 512 << 20,
+            queue: 8,
+            segment_secs: 2,
+            fragments: None,
+            #[cfg(all(target_os = "linux", feature = "archive"))]
+            sample_socket: None,
+        };
+        for pair in options.chunks(2) {
+            let [key, value] = pair else {
+                return Err(io::Error::other("missing option value"));
+            };
+            #[cfg(all(target_os = "linux", feature = "archive"))]
+            if matches!(key.as_str(), "--sample-socket" | "--adaptive-socket") && !value.is_empty()
+            {
+                if settings.sample_socket.is_some() {
+                    return Err(io::Error::other("specify one sampling socket"));
+                }
+                settings.sample_socket = Some(crate::samples::Target {
+                    path: PathBuf::from(value),
+                    adaptive: key == "--adaptive-socket",
+                });
+                continue;
+            }
+            let n: u64 = value.parse().map_err(io::Error::other)?;
+            match key.as_str() {
+                #[cfg(all(target_os = "linux", feature = "archive"))]
+                "--archive-fragments" if n > 0 => {
+                    settings.fragments = Some(usize::try_from(n).map_err(io::Error::other)?);
+                }
+                "--idle-ms" if n >= 100 => settings.idle = Duration::from_millis(n),
+                "--segment-seconds" if n > 0 => settings.segment_secs = n,
+                "--reserve-mib" => {
+                    settings.reserve = n
+                        .checked_mul(1 << 20)
+                        .ok_or_else(|| io::Error::other("reserve too large"))?;
+                }
+                "--queue" if (1..=65536).contains(&n) => {
+                    settings.queue = usize::try_from(n).map_err(io::Error::other)?;
+                }
+                _ => return Err(io::Error::other(format!("invalid watch option {key}"))),
+            }
+        }
+        if settings.fragments.is_some() && options.iter().any(|s| s == "--segment-seconds") {
+            return Err(io::Error::other("archive cuts follow source keyframes"));
+        }
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        if settings.fragments.is_none() && settings.sample_socket.is_some() {
+            return Err(io::Error::other("sampling requires an archive"));
+        }
+        Ok(settings)
+    }
+
+    fn headroom(&self, stage: &Path) -> io::Result<()> {
+        let stat = statvfs(stage)?;
+        let free = stat.f_bavail.saturating_mul(stat.f_frsize);
+        if free < self.reserve {
+            return Err(io::Error::new(
+                ErrorKind::StorageFull,
+                format!(
+                    "storage pressure: {free} bytes available, preserving {} bytes",
+                    self.reserve
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn lock(dir: &Path) -> io::Result<File> {
+    let stage = dir.join(STAGE);
+    fs::create_dir_all(&stage)?;
+    let lock = File::open(stage)?;
+    lock.try_lock()
+        .map_err(|e| io::Error::other(format!("camera lock: {e}")))?;
+    Ok(lock)
+}
+
+fn validate(db: &rusqlite::Connection, dir: &Path, ready: &Path) -> io::Result<bool> {
+    match catalog::publish(db, dir, ready) {
+        Ok(()) => Ok(true),
+        Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::InvalidData) => {
+            eprintln!("rejected {}: {e}", ready.display());
+            fs::rename(ready, ready.with_extension("rejected"))?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn reconcile(db: &rusqlite::Connection, dir: &Path) -> io::Result<()> {
+    let mut rejected = 0;
+    for entry in fs::read_dir(dir.join(STAGE))? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file()
+            && path.extension().is_some_and(|ext| ext == "ready")
+            && !validate(db, dir, &path)?
+        {
+            rejected += 1;
+        }
+    }
+    eprintln!("reconciled staging, {rejected} rejected");
+    Ok(())
+}
+
+pub(super) fn recover(dir: &Path) -> io::Result<()> {
+    let _lock = lock(dir)?;
+    if dir.join("archive").try_exists()? {
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        return crate::archive::recover(dir);
+        #[cfg(not(all(target_os = "linux", feature = "archive")))]
+        return Err(io::Error::other("archive feature required"));
+    }
+    reconcile(&catalog::open(dir)?, dir)
+}
+
+pub(super) fn run(dir: &Path, socket: &Path, options: &[String]) -> io::Result<()> {
+    let cfg = Settings::parse(options)?;
+    let _lock = lock(dir)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [SIGTERM, SIGINT] {
+        flag::register(sig, Arc::clone(&stop))?;
+    }
+    let stage = dir.join(STAGE);
+    #[cfg(all(target_os = "linux", feature = "archive"))]
+    if let Some(fragments) = cfg.fragments {
+        return crate::archive::run(dir, cfg.queue, cfg.sample_socket.as_ref(), &stop, |tx| {
+            supervise(&stage, socket, &cfg, &stop, |stream| {
+                crate::archive::capture(
+                    dir,
+                    stream,
+                    tx,
+                    fragments,
+                    cfg.idle,
+                    &stop,
+                    |input, feed| pump(input, feed, &cfg, &stage, &stop, || Ok(())),
+                )
+            })
+        });
+    }
+    if dir.join("archive").try_exists()? {
+        return Err(io::Error::other(
+            "use --archive-fragments for an archive directory",
+        ));
+    }
+    let db = catalog::open(dir)?;
+    reconcile(&db, dir)?;
+    let (tx, rx) = mpsc::sync_channel::<ClosedClip>(cfg.queue);
+    thread::scope(|scope| {
+        let shutdown = Arc::clone(&stop);
+        let verifier = scope.spawn(move || {
+            let mut peak_wait = Duration::ZERO;
+            let mut peak_total = Duration::ZERO;
+            for ClosedClip { ready, closed } in rx {
+                let age = closed.elapsed();
+                peak_wait = peak_wait.max(age);
+                if age >= Duration::from_secs(2) {
+                    eprintln!("verification lag {} ms", age.as_millis());
+                }
+                if let Err(e) = validate(&db, dir, &ready) {
+                    shutdown.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+                peak_total = peak_total.max(closed.elapsed());
+            }
+            eprintln!(
+                "verification peak wait_ms={} total_ms={}",
+                peak_wait.as_millis(),
+                peak_total.as_millis()
+            );
+            Ok(())
+        });
+        let outcome = supervise(&stage, socket, &cfg, &stop, |stream| {
+            session(&stage, stream, &cfg, &tx, &stop)
+        });
+        drop(tx);
+        verifier
+            .join()
+            .map_err(|_| io::Error::other("verifier failed"))??;
+        outcome
+    })
+}
+
+// An empty reconnect must never spawn a muxer. Leave queued input untouched
+// so a simultaneous shutdown drains it through the ordinary packet pump.
+fn has_input(input: &UnixStream, idle: Duration, stop: &AtomicBool) -> io::Result<bool> {
+    let started = Instant::now();
+    let mut fds = [PollFd::new(input, PollFlags::IN)];
+    loop {
+        let remaining = idle.saturating_sub(started.elapsed());
+        if stop.load(Ordering::Relaxed) || remaining.is_zero() {
+            break;
+        }
+        let timeout = POLL.min(remaining).try_into().map_err(io::Error::other)?;
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+            Ok(_) => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(rustix::io::ioctl_fionread(input)? != 0)
+}
+
+fn supervise(
+    stage: &Path,
+    socket: &Path,
+    cfg: &Settings,
+    stop: &AtomicBool,
+    mut session: impl FnMut(UnixStream) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut delay = POLL;
+    while !stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        let connection = cfg
+            .headroom(stage)
+            .and_then(|()| UnixStream::connect(socket));
+        let connected = connection.is_ok();
+        let result = connection.and_then(|input| {
+            if has_input(&input, cfg.idle, stop)? {
+                cfg.headroom(stage)?;
+                session(input)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = &result {
+            eprintln!("session stopped: {e}");
+        }
+        if stop.load(Ordering::Relaxed) {
+            // A stop while waiting for capacity or a source has no active
+            // media to drain. Preserve any failure from an actual session.
+            return if connected { result } else { Ok(()) };
+        }
+        if started.elapsed() >= Duration::from_secs(4) && result.is_ok() {
+            delay = POLL;
+        }
+        eprintln!("reconnect in {} ms", delay.as_millis());
+        let deadline = Instant::now() + delay;
+        while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+        }
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+    Ok(())
+}
+
+struct ClosedClip {
+    ready: PathBuf,
+    closed: Instant,
+}
+
+struct Closures {
+    reader: BufReader<ChildStdout>,
+    line: Vec<u8>,
+}
+
+impl Closures {
+    fn new(mux: &mut Child) -> io::Result<Self> {
+        let pipe = mux
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing segment list"))?;
+        fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
+        Ok(Self {
+            reader: BufReader::new(pipe),
+            line: Vec::new(),
+        })
+    }
+
+    fn drain(&mut self, stage: &Path, tx: &SyncSender<ClosedClip>) -> io::Result<()> {
+        loop {
+            match self.reader.read_until(b'\n', &mut self.line) {
+                Ok(0) if !self.line.is_empty() => {
+                    return Err(io::Error::other("partial close event"));
+                }
+                Ok(0) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+            let name = std::str::from_utf8(&self.line)
+                .map_err(io::Error::other)?
+                .trim_end();
+            if Path::new(name).extension().is_none_or(|ext| ext != "part")
+                || Path::new(name).file_name().is_none_or(|s| s != name)
+            {
+                return Err(io::Error::other("unexpected segment name"));
+            }
+            let file = stage.join(name);
+            let ready = file.with_extension("ready");
+            // Only an explicit close event earns a recoverable name. An orphan
+            // FFmpeg may finish its open file after the supervisor dies.
+            fs::rename(&file, &ready)?;
+            self.line.clear();
+            match tx.try_send(ClosedClip {
+                ready,
+                closed: Instant::now(),
+            }) {
+                Ok(()) => {}
+                Err(TrySendError::Full(job)) => {
+                    eprintln!("verification queue full, applying source backpressure");
+                    tx.send(job)
+                        .map_err(|_| io::Error::other("verifier unavailable"))?;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(io::Error::other("verifier unavailable"));
+                }
+            }
+        }
+    }
+}
+
+fn pump(
+    input: &mut UnixStream,
+    feed: &mut UnixStream,
+    cfg: &Settings,
+    stage: &Path,
+    stop: &AtomicBool,
+    mut progress: impl FnMut() -> io::Result<()>,
+) -> io::Result<bool> {
+    input.set_read_timeout(Some(POLL))?;
+    feed.set_write_timeout(Some(cfg.idle))?;
+    let mut received = Instant::now();
+    let mut checked = Instant::now();
+    let mut remainder = 0;
+    let mut forwarded = false;
+    let mut buf = vec![0; 188 * 256];
+    let mut remaining = None;
+    loop {
+        // Drain just the bytes already queued when shutdown is observed.
+        // Waiting for EOF could hang forever on a live producer.
+        if remaining.is_none() && stop.load(Ordering::Relaxed) {
+            remaining = Some(
+                usize::try_from(rustix::io::ioctl_fionread(&*input)?).map_err(io::Error::other)?,
+            );
+        }
+        if remaining == Some(0) {
+            break;
+        }
+        progress()?;
+        if checked.elapsed() >= POLL {
+            cfg.headroom(stage)?;
+            checked = Instant::now();
+        }
+        let capacity = buf.len() - remainder;
+        let count = remaining.map_or(capacity, |left| capacity.min(left));
+        match input.read(&mut buf[remainder..remainder + count]) {
+            Ok(0) => break,
+            Ok(n) => {
+                // Socket reads need not end at TS boundaries. Hold at most
+                // one packet so a torn tail cannot poison the muxer's EOF.
+                if let Some(left) = &mut remaining {
+                    *left -= n;
+                }
+                let total = remainder + n;
+                remainder = total % 188;
+                let whole = total - remainder;
+                feed.write_all(&buf[..whole])?;
+                forwarded |= whole > 0;
+                buf.copy_within(whole..total, 0);
+                received = Instant::now();
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if received.elapsed() >= cfg.idle {
+                    // Closing stdin lets the muxer flush a complete final GOP.
+                    eprintln!("source idle, draining before reconnect");
+                    break;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if remainder != 0 {
+        eprintln!("partial transport packet: {remainder} trailing bytes excluded");
+    }
+    Ok(forwarded)
+}
+
+fn session(
+    stage: &Path,
+    mut input: UnixStream,
+    cfg: &Settings,
+    tx: &SyncSender<ClosedClip>,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let (mut mux, mut feed) = start_mux(stage, cfg)?;
+    let result = (|| {
+        let mut events = Closures::new(&mut mux)?;
+        let forwarded = pump(&mut input, &mut feed, cfg, stage, stop, || {
+            events.drain(stage, tx)?;
+            if mux.try_wait()?.is_some() {
+                return Err(io::Error::other("muxer exited during capture"));
+            }
+            Ok(())
+        })?;
+        drop(feed);
+        drain_mux(&mut mux, cfg.idle, stop, forwarded, || {
+            events.drain(stage, tx)
+        })
+    })();
+    if mux.try_wait()?.is_none() {
+        mux.kill()?;
+        mux.wait()?;
+    }
+    result
+}
+
+pub(super) fn drain_mux(
+    mux: &mut Child,
+    idle: Duration,
+    stop: &AtomicBool,
+    forwarded: bool,
+    mut progress: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let end = Instant::now();
+    loop {
+        progress()?;
+        if let Some(status) = mux.try_wait()? {
+            // FFmpeg rejects an idle connection closed before its first packet.
+            // Once given input, a mux failure must survive a concurrent stop.
+            if !status.success() && (forwarded || !stop.load(Ordering::Relaxed)) {
+                return Err(io::Error::other(format!("muxer exited: {status}")));
+            }
+            return progress();
+        }
+        if end.elapsed() > idle.max(Duration::from_secs(5)) {
+            mux.kill()?;
+            mux.wait()?;
+            return Err(io::Error::new(ErrorKind::TimedOut, "muxer close timeout"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn start_mux(stage: &Path, cfg: &Settings) -> io::Result<(Child, UnixStream)> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+
+    // A private socket gives the writer a deadline and closes the muxer's
+    // input on supervisor death, even if the upstream source is still live.
+    let (feed, read_end) = UnixStream::pair()?;
+    let mux = media::copy_video()
+        .current_dir(stage)
+        .args([
+            "-f",
+            "segment",
+            "-segment_time",
+            &cfg.segment_secs.to_string(),
+        ])
+        .args([
+            "-segment_format",
+            "mp4",
+            "-segment_format_options",
+            "movie_timescale=90000:video_track_timescale=90000",
+        ])
+        .args([
+            "-segment_list_type",
+            "flat",
+            "-segment_list",
+            "pipe:1",
+            "-n",
+        ])
+        .arg(format!("{nonce}-%09d.part"))
+        .stdin(Stdio::from(OwnedFd::from(read_end)))
+        .stdout(Stdio::piped())
+        .spawn()?;
+    Ok((mux, feed))
+}

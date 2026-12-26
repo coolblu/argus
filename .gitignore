@@ -1,0 +1,34 @@
+/target/
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+*.[Kk][Ee][Yy]
+*.[Pp][Ee][Mm]
+/local/
+
+# Camera media and stream descriptions at any depth
+.capture-*/
+[Rr][Ee][Cc][Oo][Rr][Dd][Ii][Nn][Gg][Ss]/
+*.[Mm][Pp]4
+*.[Mm][Kk][Vv]
+*.[Mm][Oo][Vv]
+*.[Ww][Ee][Bb][Mm]
+*.[Mm]4[Ss]
+*.[Mm]3[Uu]8
+*.[Rr][Tt][Ss][Pp]
+*.[Mm][Pp][Ee][Gg][Tt][Ss]
+*.[Ss][Dd][Pp]
+*.[Pp][Cc][Aa][Pp]*
+
+# Local databases, backups and SQLite sidecars. Keep schema sources visible.
+*.[Ss][Qq][Ll][Ii][Tt][Ee]*
+!*.sqlite.sql
+!*.sqlite.md
+*.[Dd][Bb]
+*.[Dd][Bb].*
+*.[Dd][Bb]-*
