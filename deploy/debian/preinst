@@ -4,10 +4,15 @@ set -eu
 # Reject account collisions before unpacking system-wide tmpfiles rules.
 if getent passwd argus >/dev/null; then
     uid=$(id -u argus)
+    gid=$(id -g argus)
+    # Group membership lists omit users with this primary GID.
+    users=$(getent passwd)
+    groups=$(getent group)
     if [ "$uid" -gt 0 ] && [ "$uid" -lt 1000 ] && [ "$(id -gn argus)" = argus ] &&
-       [ "$(id -G argus)" = "$(id -g argus)" ] &&
+       [ "$gid" -gt 0 ] && [ "$gid" -lt 1000 ] && [ "$(id -G argus)" = "$gid" ] &&
        [ "$(getent passwd argus | cut -d: -f6-)" = /var/lib/argus:/usr/sbin/nologin ] &&
-       [ -z "$(getent group argus | cut -d: -f4)" ]; then
+       printf '%s\n' "$users" | awk -F: -v u="$uid" -v g="$gid" '$1 != "argus" && ($3 == u || $4 == g) {exit 1}' &&
+       printf '%s\n' "$groups" | awk -F: -v g="$gid" '$3 == g && ($1 != "argus" || $4 != "") {exit 1}'; then
         exit 0
     fi
 elif ! getent group argus >/dev/null; then
