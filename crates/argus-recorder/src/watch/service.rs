@@ -2,7 +2,7 @@
 //! runtime directory, while all workers account for the same filesystem.
 use super::Settings;
 use rustix::event::{PollFd, PollFlags, poll};
-use rustix::fs::fstatvfs;
+use rustix::fs::{StatVfs, StatVfsMountFlags, fstatvfs};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -100,8 +100,10 @@ impl Config {
         File::open(volume)
     }
 
-    fn headroom(&self, volume: &File, bytes: u64, report: bool) -> io::Result<()> {
-        let stat = fstatvfs(volume)?;
+    fn headroom(&self, stat: &StatVfs, bytes: u64, report: bool) -> io::Result<()> {
+        if stat.f_flag.contains(StatVfsMountFlags::RDONLY) {
+            return Err(ErrorKind::ReadOnlyFilesystem.into());
+        }
         let free = stat.f_bavail.saturating_mul(stat.f_frsize);
         let used = stat
             .f_blocks
@@ -129,7 +131,7 @@ impl Config {
     }
 
     pub(crate) fn storage(&self, volume: &Path) -> io::Result<()> {
-        self.headroom(&self.open(volume)?, 0, true)
+        self.headroom(&fstatvfs(self.open(volume)?)?, 0, true)
     }
 
     pub(crate) fn serve(self, name: &str, volume: &Path, runtime: &Path) -> io::Result<()> {
@@ -178,7 +180,9 @@ impl Config {
             fragments: Some(self.fragments),
             monitor: Some(Monitor {
                 config: self,
-                volume: mounted,
+                // ProtectSystem=strict exposes only this per-camera mount
+                // as writable, even when the parent is on the same disk.
+                volume: File::open(&dir)?,
                 progress: Mutex::new(Progress::new()),
                 refused: AtomicU64::new(0),
             }),
@@ -281,7 +285,9 @@ impl Monitor {
     pub(crate) fn headroom(&self, bytes: u64) -> io::Result<()> {
         // Do not repeatedly reconnect when even one complete GOP cannot fit.
         let needed = bytes.max(self.refused.load(Ordering::Relaxed));
-        let result = self.config.headroom(&self.volume, needed, false);
+        let result = self
+            .config
+            .headroom(&fstatvfs(&self.volume)?, needed, false);
         if bytes != 0 {
             self.refused
                 .store(if result.is_ok() { 0 } else { needed }, Ordering::Relaxed);
@@ -436,9 +442,37 @@ fn delayed_verification_cannot_make_an_old_or_rejected_source_ready() {
 
 #[cfg(test)]
 #[test]
+fn capacity_requires_writable_blocks_and_inodes() -> io::Result<()> {
+    let config = Config {
+        volume: "test-disk".to_owned(),
+        reserve: 2 * 4096,
+        max_used: 9 * 4096,
+        idle: Duration::from_secs(10),
+        fragments: 60,
+    };
+    let mut stat = fstatvfs(File::open(std::env::temp_dir())?)?;
+    stat.f_blocks = 10;
+    stat.f_bfree = 5;
+    stat.f_bavail = 4;
+    stat.f_frsize = 4096;
+    stat.f_favail = 1024;
+    stat.f_flag = StatVfsMountFlags::empty();
+    config.headroom(&stat, 8192, false)?;
+    let check = |stat: &StatVfs, size| config.headroom(stat, size, false).map_err(|e| e.kind());
+    assert_eq!(check(&stat, 8193), Err(ErrorKind::StorageFull));
+    stat.f_favail = 1023;
+    assert_eq!(check(&stat, 0), Err(ErrorKind::StorageFull));
+    stat.f_favail = 1024;
+    stat.f_flag.insert(StatVfsMountFlags::RDONLY);
+    assert_eq!(check(&stat, 0), Err(ErrorKind::ReadOnlyFilesystem));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn retry_requires_space_for_a_complete_refused_fragment() -> io::Result<()> {
     let volume = File::open(std::env::temp_dir())?;
-    let mut monitor = Monitor {
+    let monitor = Monitor {
         volume,
         refused: AtomicU64::new(0),
         progress: Mutex::new(Progress::new()),
@@ -451,13 +485,9 @@ fn retry_requires_space_for_a_complete_refused_fragment() -> io::Result<()> {
         },
     };
     monitor.headroom(0)?;
-    let stat = fstatvfs(&monitor.volume)?;
-    let used = (stat.f_blocks - stat.f_bfree) * stat.f_frsize;
-    monitor.config.max_used = used + (32 << 20);
-    assert!(matches!(monitor.headroom(64<<20),Err(e) if e.kind()==ErrorKind::StorageFull));
-    assert!(matches!(monitor.headroom(0),Err(e) if e.kind()==ErrorKind::StorageFull));
-    monitor.config.max_used = u64::MAX;
-    monitor.headroom(0)?;
     monitor.headroom(1 << 20)?;
+    let check = |size| monitor.headroom(size).map_err(|e| e.kind());
+    assert_eq!(check(u64::MAX), Err(ErrorKind::StorageFull));
+    assert_eq!(check(0), Err(ErrorKind::StorageFull));
     Ok(())
 }

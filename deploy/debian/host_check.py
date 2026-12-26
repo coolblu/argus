@@ -16,7 +16,12 @@ def command(*args, data=None):
 
 
 def ssh_policy(effective):
-    settings = dict(line.split(maxsplit=1) for line in effective.splitlines() if " " in line)
+    rows = [line.split(maxsplit=1) for line in effective.splitlines() if " " in line]
+    ports = [value for key, value in rows if key == "port"]
+    addresses = [value for key, value in rows if key == "listenaddress"]
+    if ports != ["22"] or not addresses or any(not a.endswith(":22") for a in addresses):
+        return False
+    settings = dict(rows)
     required = {
         "permitrootlogin": "no", "passwordauthentication": "no",
         "kbdinteractiveauthentication": "no", "pubkeyauthentication": "yes",

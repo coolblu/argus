@@ -129,6 +129,7 @@ fn restored_links_cannot_redirect_the_index_or_stage_outside_the_volume() -> io:
         "archive/index.sqlite",
         "archive/index.sqlite-wal",
         "archive/index.sqlite-shm",
+        "archive/index.sqlite-journal",
     ] {
         let path = dir.join(relative);
         if relative.starts_with("archive/") {
@@ -141,6 +142,10 @@ fn restored_links_cannot_redirect_the_index_or_stage_outside_the_volume() -> io:
         assert_eq!(fs::read_dir(&run)?.count(), 0);
         fs::remove_file(path)?;
     }
+    fs::write(run.join("transient.db"), b"keep")?;
+    fs::hard_link(run.join("transient.db"), dir.join("archive/index.sqlite"))?;
+    rejected(&root, "front", 78)?;
+    assert_eq!(fs::read(run.join("transient.db"))?, b"keep");
     fs::remove_dir_all(root)
 }
 

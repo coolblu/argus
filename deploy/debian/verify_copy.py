@@ -91,6 +91,8 @@ def main():
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
     try:
+        if args.source.stat().st_dev == args.destination.stat().st_dev:
+            raise ValueError("source and destination must be on different filesystems")
         files, size = compare(args.source, args.destination)
     except (OSError, ValueError) as error:
         reason = error.strerror if isinstance(error, OSError) else str(error)

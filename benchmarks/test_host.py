@@ -1,10 +1,9 @@
 """Test commissioning decisions without consulting this machine's private state."""
 
-import contextlib
 import fcntl
-import io
 import os
 from pathlib import Path
+import subprocess as sp
 import sys
 import tempfile
 import unittest
@@ -22,12 +21,16 @@ kbdinteractiveauthentication no
 pubkeyauthentication yes
 authenticationmethods publickey
 disableforwarding yes
-port 22"""
+port 22
+listenaddress [::]:22
+listenaddress 0.0.0.0:22"""
         self.assertTrue(host.ssh_policy(policy))
-        for setting in policy.splitlines()[:-1]:
+        for setting in policy.splitlines()[:-2]:
             with self.subTest(setting=setting):
                 self.assertFalse(host.ssh_policy(policy.replace(setting, "")))
                 self.assertFalse(host.ssh_policy(policy.replace(setting, setting.split()[0] + " any")))
+        self.assertFalse(host.ssh_policy("port 2222\n" + policy))
+        self.assertFalse(host.ssh_policy(policy + "\nlistenaddress 0.0.0.0:2222"))
 
     def test_tailnet_requires_an_online_node(self):
         self.assertTrue(host.online({"BackendState": "Running", "Self": {"Online": True}}))
@@ -63,17 +66,26 @@ port 22"""
         self.assertFalse(host.drive_ok(report))
 
     def test_report_suppresses_tool_errors_and_continues_after_failures(self):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            failed = host.report({
-                "tool": lambda: host.command("false", "sensitive-data"),
-                "disk": lambda: host.drive_ok({}),
-                "ups": lambda: host.ups_ok("OB"),
-                "line": lambda: host.ups_ok("OL"),
-            })
-            passed = host.report({"charging": lambda: host.ups_ok("OL CHRG")})
-        self.assertEqual((failed, passed), (1, 0))
-        self.assertEqual(output.getvalue().splitlines(), [
+        program = """
+import host_check as host
+import sys
+def failing_tool():
+    return host.command(sys.executable, "-c",
+        "import sys; print('sensitive'); print('private', file=sys.stderr); sys.exit(1)")
+failure = host.report({
+    "tool": failing_tool,
+    "disk": lambda: host.drive_ok({}),
+    "ups": lambda: host.ups_ok("OB"),
+    "line": lambda: host.ups_ok("OL"),
+})
+success = host.report({"charging": lambda: host.ups_ok("OL CHRG")})
+sys.exit(10 * failure + success)
+"""
+        result = sp.run([sys.executable, "-c", program], cwd=Path(host.__file__).parent,
+                        capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 10)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout.splitlines(), [
             "check=tool state=unavailable", "check=disk state=unavailable",
             "check=ups state=review", "check=line state=ok", "check=charging state=ok",
         ])
@@ -143,6 +155,13 @@ class OfflineCopy(unittest.TestCase):
                     compare(self.old, self.new)
             finally:
                 os.close(fd)
+
+    def test_cli_rejects_an_unmounted_destination_even_with_a_perfect_copy(self):
+        script = Path(host.__file__).with_name("verify_copy.py")
+        result = sp.run([sys.executable, script, self.old, self.new],
+                        capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("different filesystems", result.stderr)
 
 
 if __name__ == "__main__":
