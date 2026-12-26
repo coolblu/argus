@@ -18,6 +18,11 @@ fn bad(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message)
 }
 
+fn config_text(path: &Path) -> io::Result<String> {
+    String::from_utf8(fs::read(path)?)
+        .map_err(|_| bad("expected UTF-8 recorder settings and volume ID"))
+}
+
 fn identifier(value: &str) -> bool {
     (1..=48).contains(&value.len())
         && value.bytes().enumerate().all(|(i, c)| {
@@ -35,7 +40,7 @@ pub(crate) struct Config {
 
 impl Config {
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
-        let text = fs::read_to_string(path)?;
+        let text = config_text(path)?;
         let mut fields = BTreeMap::new();
         for line in text.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
@@ -93,7 +98,7 @@ impl Config {
         let marker = volume.join(".argus-volume");
         if !fs::symlink_metadata(volume)?.is_dir()
             || !fs::symlink_metadata(&marker)?.is_file()
-            || fs::read_to_string(marker)?.trim_end() != self.volume
+            || config_text(&marker)?.trim_end() != self.volume
         {
             return Err(bad("wrong recording volume"));
         }
@@ -460,6 +465,9 @@ fn capacity_requires_writable_blocks_and_inodes() -> io::Result<()> {
     config.headroom(&stat, 8192, false)?;
     let check = |stat: &StatVfs, size| config.headroom(stat, size, false).map_err(|e| e.kind());
     assert_eq!(check(&stat, 8193), Err(ErrorKind::StorageFull));
+    stat.f_blocks = 13; // Eight used blocks leave only one below the ceiling.
+    config.headroom(&stat, 4096, false)?;
+    assert_eq!(check(&stat, 4097), Err(ErrorKind::StorageFull));
     stat.f_favail = 1023;
     assert_eq!(check(&stat, 0), Err(ErrorKind::StorageFull));
     stat.f_favail = 1024;

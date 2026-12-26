@@ -88,6 +88,8 @@ fn configuration_and_volume_errors_fail_before_opening_the_archive() -> io::Resu
         assert_eq!(output.status.code(), Some(78));
         assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value"));
     }
+    fs::write(root.join("settings"), b"#\xff\n")?;
+    assert_eq!(check()?.status.code(), Some(78));
     fs::write(root.join("settings"), CONFIG)?;
     for id in [".", "../front", "/tmp", "front/../front", "UPPER", "-front"] {
         rejected(&root, id, 78)?;
@@ -98,6 +100,8 @@ fn configuration_and_volume_errors_fail_before_opening_the_archive() -> io::Resu
     rejected(&root, "back", 78)?;
     fs::write(root.join("video/.argus-volume"), "different-disk\n")?;
     assert!(rejected(&root, "front", 78)?.contains("volume"));
+    fs::write(root.join("video/.argus-volume"), b"test-disk\xff")?;
+    rejected(&root, "front", 78)?;
     fs::remove_file(root.join("video/.argus-volume"))?;
     rejected(&root, "front", 1)?;
     assert_eq!(fs::read_dir(root.join("video/front"))?.count(), 0);

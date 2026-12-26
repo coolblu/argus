@@ -30,6 +30,7 @@ listenaddress 0.0.0.0:22"""
                 self.assertFalse(host.ssh_policy(policy.replace(setting, "")))
                 self.assertFalse(host.ssh_policy(policy.replace(setting, setting.split()[0] + " any")))
         self.assertFalse(host.ssh_policy("port 2222\n" + policy))
+        self.assertFalse(host.ssh_policy(policy.split("listenaddress", 1)[0]))
         self.assertFalse(host.ssh_policy(policy + "\nlistenaddress 0.0.0.0:2222"))
 
     def test_tailnet_requires_an_online_node(self):

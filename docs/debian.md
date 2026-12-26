@@ -146,7 +146,8 @@ The marker is an additional guard against writing to the underlying path.
 The following is an example for an initial 1 TB SSD. Use a unique opaque
 ID generated locally, for example from `/proc/sys/kernel/random/uuid`.
 Place that ID alone on one line in `/srv/argus/recordings/.argus-volume`.
-Set this file and `/etc/argus/recorder.conf` to root:argus, mode 0640.
+Use UTF-8 for both files. Set the marker and `/etc/argus/recorder.conf`
+to root:argus, mode 0640.
 Use the same ID in the configuration.
 
 ```ini
@@ -218,10 +219,11 @@ quality, actual UPS runtime, camera readiness or inference throughput.
   connection. Exit 3 means waiting, idle, verifying, rejected, pressure
   or stale. Other errors include an unreachable status socket.
   `verified` and `rejected` count this worker's decisions since boot of
-  the process. Age begins when a fragment closes. It excludes upstream
-  capture delay. Alert on failed units, stale coverage, pressure, rising
-  rejection counts and gaps. An active service alone cannot establish
-  coverage. Check sleeping sources against their expected availability.
+  the process. Age begins after the fragment's media bytes have been
+  synced. It excludes capture and media write delay. Alert on failed units,
+  stale coverage, pressure, rising rejection counts and gaps. An active
+  service alone cannot establish coverage. Check sleeping sources against
+  their expected availability.
 - Each template instance gets its own process, write path and cgroup.
   Instances share a Unix identity and disk. They are one trust domain.
   FFmpeg and the decoder stay inside that instance. The unit prioritizes

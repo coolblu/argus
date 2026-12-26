@@ -107,9 +107,11 @@ All four runs matched. Both CI jobs passed. There were zero queue-full
 reports. Staggering offsets starts by 0–1.667 s. Capture plus drain includes
 that offset and excludes setup and offline playback. Sender lag measures
 the synthetic producer's delay relative to its own pacing schedule.
-Close-to-verified timing excludes the time spent waiting for a GOP to close.
-PSS samples cover recorder process groups every 500 ms and the CI process
-group about every 200 ms. They can miss peaks and detached children.
+Close-to-verified timing starts after the media file sync. It excludes
+GOP formation and that sync, and includes queueing, decoding and index
+commit. PSS samples cover recorder process groups every 500 ms during
+feeding and the CI process group about every 200 ms, including overlap
+with offline playback. They can miss peaks and detached children.
 
 This is one pair per configuration. Workload order, host contention,
 different code revisions between pairs and filesystem caching limit

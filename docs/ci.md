@@ -31,12 +31,18 @@ target/vision-test/bin/python -m pip install --only-binary=:all: --require-hashe
 Refresh the tooling, OS security updates and advisory data for each
 release. The check after `cargo fetch` looks for yanks in the cached
 registry. Use a fresh cache and resolve any lookup warnings before
-publishing. The isolated job checks RustSec only. It rejects dirty
-checkouts and snapshots older than cargo-audit's 90-day threshold.
+publishing. The isolated job checks RustSec only. It rejects a dirty
+advisory database or a snapshot older than 90 days.
 RustSec includes some advisories for bundled C libraries. Check SQLite,
 FFmpeg, the Python wheels and the build tools against upstream advisories
 and the Debian security tracker separately. Hash pinning establishes
 the identity of each wheel.
+
+The locked installer for cargo-audit 0.23.0 reported yanked versions of
+`pin-project-lite` (0.2.17) and `serde`, `serde_core` and `serde_derive`
+(1.0.229). These belong to the build tool. The Argus lockfile passed the
+separate advisory and yank checks. Review the build tool independently
+when provisioning the VM and keep it off the recorder.
 
 ## Isolate and test
 
