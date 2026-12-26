@@ -88,7 +88,7 @@ def scrub_prefix(root, profiles, seconds, start):
 
 
 def capture(root, profiles, seconds, stagger, segment, fragments, scrub_seconds=0, sample_dir=None,
-            adaptive=False, fixtures=None, arrivals=None):
+            adaptive=False, fixtures=None, arrivals=None, service=False):
     options = ['--archive-fragments', str(fragments)] if fragments else ['--segment-seconds', str(segment)]
     inputs, positions = {}, {}
     for key in sorted(set(profiles)):
@@ -101,23 +101,38 @@ def capture(root, profiles, seconds, stagger, segment, fragments, scrub_seconds=
         sp.run(FF + ['-stream_loop', str(seconds // 4 - 1), '-i', short,
                      '-c', 'copy', '-mpegts_copyts', '1', long], check=True, timeout=60)
         inputs[key] = long
+    if service:
+        if not fragments or sample_dir:
+            raise ValueError('serve requires an archive without a sample socket')
+        (root / '.argus-volume').write_text('benchmark')
+        config = root / 'recorder.conf'
+        config.write_text(f'volume_id=benchmark\nreserve_mib=256\nmax_used_mib=1099511627776\n'
+                          f'archive_fragments={fragments}\nidle_ms=30000\n')
+        (root / 'run').mkdir()
     servers, workers, futures = [], [], []
     peak = 0
     before = cpu()
     try:
         for i in range(len(profiles)):
-            address = root / f'{i}.sock'
+            if service:
+                (root / str(i)).mkdir(mode=0o700)
+                run = root / 'run' / str(i)
+                run.mkdir(mode=0o700)
+                address = run / 'source.sock'
+                command = [RECORDER, 'serve', str(i), config, root, root / 'run']
+            else:
+                address = root / f'{i}.sock'
+                option = "--adaptive-socket" if adaptive else "--sample-socket"
+                preview = [option, sample_dir / f"{i}.sock"] if sample_dir else []
+                command = [RECORDER, 'watch', root / str(i), address,
+                           '--idle-ms', '30000', *options, *preview]
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             server.bind(str(address))
             server.listen()
             server.settimeout(30)
             servers.append(server)
-            option = "--adaptive-socket" if adaptive else "--sample-socket"
-            preview = [option, sample_dir / f"{i}.sock"] if sample_dir else []
             with (root / f'{i}.log').open('wb') as log:
-                workers.append(sp.Popen([RECORDER, 'watch', root / str(i), address,
-                    '--idle-ms', '30000', *options, *preview],
-                    stdout=log, stderr=log, process_group=0))
+                workers.append(sp.Popen(command, stdout=log, stderr=log, process_group=0))
         start = time.monotonic() + 1
         scrub = None
         live = {}
@@ -189,7 +204,7 @@ def capture(root, profiles, seconds, stagger, segment, fragments, scrub_seconds=
             raise ValueError(f'camera {i} {key}: playback differs from original')
         frames += len(actual)
     return dict(counts={key: profiles.count(key) for key in sorted(set(profiles))},
-                seconds=seconds, stagger=stagger, segment_seconds=segment,
+                seconds=seconds, stagger=stagger, service=service, segment_seconds=segment,
                 archive_fragments=fragments, clips=len(profiles)*len(names), files=files, frames=frames,
                 elapsed_with_drain_s=round(elapsed, 3), worker_cpu_s=round(used-extra_cpu, 3),
                 live_scrub_s_per_profile=scrub_seconds, scrub_cpu_s=round(extra_cpu,3),
@@ -203,6 +218,7 @@ if __name__ == '__main__':
     parser.add_argument('--seconds', type=int, default=12)
     parser.add_argument('--segment-seconds', type=int, default=2)
     parser.add_argument('--archive-fragments', type=int, default=0)
+    parser.add_argument('--service', action='store_true', help='run serve with storage guards and health')
     parser.add_argument('--scrub-seconds', type=int, default=0)
     parser.add_argument('--stagger', action='store_true', help='spread starts over a two-second GOP')
     parser.add_argument('--counts', type=int, nargs=3, default=[1, 1, 1], metavar=('SD','HD','HEVC'))
@@ -218,4 +234,5 @@ if __name__ == '__main__':
         parser.error('use nonnegative camera counts and a positive multiple of four seconds')
     cameras = [key for key,n in zip(PROFILES,args.counts,strict=True) for _ in range(n)]
     with tempfile.TemporaryDirectory(dir=ROOT / 'target') as tmp:
-        print(json.dumps(capture(Path(tmp), cameras, args.seconds, args.stagger, args.segment_seconds, args.archive_fragments, args.scrub_seconds)))
+        print(json.dumps(capture(Path(tmp), cameras, args.seconds, args.stagger, args.segment_seconds,
+                                 args.archive_fragments, args.scrub_seconds, service=args.service)))
