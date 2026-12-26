@@ -9,12 +9,12 @@ import subprocess as sp
 from media import FF
 
 
-def generate(path):
-    # Short independent slices fit one RTP datagram. Two extra pictures let the
-    # UDP client flush its parser at the requested 40-picture boundary.
+def generate(path, *, size="160x96", fps=10, duration=4.2):
+    # Short slices fit one RTP datagram. The default includes two extra
+    # pictures so the UDP client can flush at the 40-picture boundary.
     sp.run(FF + [
-        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=10:duration=4.2",
-        "-threads", "1", "-c:v", "libx264", "-bf", "0", "-g", "20",
+        "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={fps}:duration={duration}",
+        "-threads", "1", "-c:v", "libx264", "-bf", "0", "-g", str(2 * fps),
         "-sc_threshold", "0", "-force_key_frames", "0,1,3",
         "-x264-params", "repeat-headers=1:aud=1:slice-max-size=1050", path,
     ], check=True, timeout=15)
@@ -28,7 +28,7 @@ def generate(path):
     return frames
 
 
-def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, loss=None):
+def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, loss=None, fps=10):
     host = "127.0.0.1"
     # Cross both the RTP sequence and media clock wrap in a few pictures.
     seq, clock = 65525, 0xffff0000
@@ -87,7 +87,7 @@ def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, l
                               f"RTP-Info: url={url}/trackID=0;seq={seq};rtptime={clock}\r\n")
                 peer.sendall((reply + "\r\n" + body).encode())
             for i, nals in enumerate(frames):
-                timestamp = (clock + i * 9000 + (shift if i >= 5 else 0)) & 0xffffffff
+                timestamp = (clock + i * 90000 // fps + (shift if i >= 5 else 0)) & 0xffffffff
                 for n, nal in enumerate(nals):
                     marker = 128 if n == len(nals) - 1 else 0
                     packet = struct.pack("!BBHII", 128, 96 | marker, seq, timestamp, 49374) + nal

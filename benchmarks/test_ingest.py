@@ -66,7 +66,7 @@ class Ingest(unittest.TestCase):
         self.connection = self.listener.accept()[0]
         self.addCleanup(self.connection.close)
 
-    def assert_archive(self, end, expected, gaps):
+    def assert_archive(self, end, expected, gaps, *, ticks=9000):
         self.reconnect()
         self.stop()
         rows = sp.check_output([RECORDER, "verify", self.camera, "0", str(end)],
@@ -80,15 +80,33 @@ class Ingest(unittest.TestCase):
             _, name, header, pos, length, _, _ = row
             decoded = fragment_pictures(self.camera / name, int(header), int(pos), int(length),
                                         scratch, {})
-            self.assertEqual(len(decoded), (finish - start) // 100)
+            self.assertEqual(len(decoded) * ticks, (finish - start) * 90)
             for i, (pts, duration, size, crc) in enumerate(decoded):
-                self.assertEqual((int(pts), int(duration)), (start * 90 + i * 9000, 9000))
+                self.assertEqual((int(pts), int(duration)), (start * 90 + i * ticks, ticks))
                 self.assertEqual((size, crc), self.reference[index+i][2:])
+        return fragments
 
     def test_udp_clock_wrap_and_variable_keyframe_intervals(self):
         self.start()
         pull(self.frames, self.connection, transport="udp").check_returncode()
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+
+    def test_tcp_resolution_changes_within_and_across_archive_files(self):
+        low, high = self.runtime / "low.h264", self.runtime / "high.h264"
+        small = generate(low, size="640x360", fps=15, duration=1)
+        large = generate(high, size="1920x1080", fps=15, duration=1)
+        # Decode each original separately so the reference cannot silently
+        # rescale every frame to the initial stream dimensions.
+        first, second = pictures(low, {}), pictures(high, {})
+        self.assertEqual([int(r[2]) for r in first], [640 * 360 * 3 // 2] * 15)
+        self.assertEqual([int(r[2]) for r in second], [1920 * 1080 * 3 // 2] * 15)
+        self.reference = first + second + first
+        self.start()
+        pull(small + large + small, self.connection, fps=15).check_returncode()
+        rows = self.assert_archive(3000, [(0, 1000, 0), (1000, 2000, 15), (2000, 3000, 30)],
+                                   [], ticks=6000)
+        self.assertEqual(rows[0][1], rows[1][1])
+        self.assertNotEqual(rows[1][1], rows[2][1])
 
     def test_tcp_mid_gop_eof_denial_and_new_clock_origin(self):
         self.start()

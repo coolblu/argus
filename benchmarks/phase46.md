@@ -133,12 +133,20 @@ Keep `-copyts` on this relay. Omitting it produced initial timestamps
 | Case | Required evidence |
 | --- | --- |
 | UDP, variable GOP length | 40 pictures, exact boundaries 0, 1, 3 and 4 s |
+| TCP, 15 fps resolution changes | 45 pictures at 640×360, 1920×1080, then 640×360. Change at an independent picture within one archive file and again at rollover. Check native decoded sizes, CRCs and exact 6,000-tick intervals |
 | TCP cut after 14 pictures, RTSP 401, new session | 0–1.4 s and 6–10 s survive. 1.4–6 s stays unknown |
 | Loss of one UDP picture | Reject the affected 0–1 s GOP. Recover at the next independent picture |
 | Late clip | A 0–4 s clip arriving after 6–7.4 s fills only its own span. Keep 4–6 s and 7.4–8 s unknown |
 | 50 ms timestamp step | Reject 0–1.05 s and resume at the next independent picture |
 | Connected but sleeping source | Readiness stays false. All three queried seconds are unknown |
 | H.264 plus AAC input | Account for one 48 kHz AAC frame of priming. Retain the 42 video pictures at 1–5.2 s. No audio is archived |
+
+Preserve the original RTP clock. In a separate FFmpeg 7.1.5 experiment,
+assigning 15 fps to an untimed raw H.264 or HEVC file produced timestamp
+102,001 instead of 102,000 on picture 18 of the MPEG-TS output. The
+one-tick step caused the second one-second HEVC fragment to remain unknown.
+The TCP fixture uses a real 90 kHz media clock. Constructing timestamps
+from picture counts in a live adapter could hide actual loss.
 
 The fixture supplies a known session origin. A real adapter needs an
 independent clock mapping, explicit uncertainty and evidence for each
