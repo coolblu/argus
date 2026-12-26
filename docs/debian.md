@@ -42,15 +42,29 @@ metadata and contents. Set `deb` to the path of **one** approved local
 package including `./`, and `expected` to that digest.
 
 ```sh
-printf '%s  %s\n' "$expected" "$deb" | sha256sum --check -
-dpkg-deb --info "$deb"
-dpkg-deb --contents "$deb"
-sudo apt install "$deb"
-dpkg-query -W -f='${X-Argus-Revision}\n' argus-recorder
-sudo systemd-analyze verify argus-recorder@fixture.service
+(
+    set -eu
+    printf '%s  %s\n' "${expected:?missing digest}" "${deb:?missing package}" | sha256sum --check -
+    dpkg-deb --info "$deb"
+    dpkg-deb --contents "$deb"
+)
 ```
 
-Stop on any mismatch. The Debian package uses systemd-sysusers and
+Stop on any mismatch. Check the revision, dependencies and paths before
+installing. Use a directory writable only by the trusted operator. Recheck
+the digest immediately before installation.
+
+```sh
+(
+    set -eu
+    printf '%s  %s\n' "${expected:?missing digest}" "${deb:?missing package}" | sha256sum --check -
+    sudo apt install "$deb"
+    dpkg-query -W -f='${X-Argus-Revision}\n' argus-recorder
+    sudo systemd-analyze verify argus-recorder@fixture.service
+)
+```
+
+The Debian package uses systemd-sysusers and
 tmpfiles to establish the non-login `argus` account, private state under
 `/var/lib/argus`, root-managed configuration and recording roots.
 A conflicting account, group or shared local numeric identity blocks
@@ -168,7 +182,10 @@ sudo systemctl start argus-recorder@fixture.service
 sudo -u argus argus-recorder health /run/argus/fixture
 ```
 
-A disconnected fixture should report `ready=0 state=waiting` and exit 3.
+The unit can start before the status socket exists. If the first probe
+cannot connect, retry once the socket appears. Check the unit and journal
+if it stays unreachable. A disconnected fixture should report
+`ready=0 state=waiting` and exit 3.
 A trusted producer must listen on `/run/argus/fixture/source.sock`,
 accept reconnects and send 188-byte MPEG-TS packets. It owns cleanup of
 that path. The recorder owns `health.sock`. The private runtime directory
