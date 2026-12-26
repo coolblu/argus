@@ -83,7 +83,9 @@ python3 -B benchmarks/watch.py --seconds 12 --counts 1 1 1
 ```
 
 For a persistent recording, run one worker per source. A trusted local
-producer listens on a Unix stream socket and sends MPEG-TS on each connection.
+producer listens on a Unix stream socket and sends MPEG-TS on each
+connection. Prefer a single video-only program. Buffered
+audio before the first keyframe can [exhaust stream discovery](benchmarks/phase47.md#video-only-ingest).
 
 ```sh
 target/release/argus-recorder watch recordings/cam1 /tmp/argus-cam1.sock

@@ -28,7 +28,8 @@ def generate(path, *, size="160x96", fps=10, duration=4.2):
     return frames
 
 
-def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, loss=None, fps=10):
+def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, loss=None, fps=10,
+         offer_audio=False):
     host = "127.0.0.1"
     # Cross both the RTP sequence and media clock wrap in a few pictures.
     seq, clock = 65525, 0xffff0000
@@ -41,6 +42,8 @@ def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, l
         udp.bind((host, 0))
         client = pool.submit(sp.run, FF + [
             "-copyts", "-rtsp_transport", transport, "-timeout", "3000000",
+            # Output mapping runs after SETUP and stream probing.
+            "-allowed_media_types", "video",
             "-buffer_size", "1048576", "-analyzeduration", "500000", "-i", url,
             "-map", "0:v:0", "-c:v", "copy",
             *(["-t", "4"] if transport == "udp" else []),
@@ -53,7 +56,10 @@ def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, l
         with peer, peer.makefile("rb") as request:
             peer.settimeout(6)
             for method in ("OPTIONS", "DESCRIBE", "SETUP", "PLAY"):
-                if not request.readline().startswith((method + " ").encode()):
+                line = request.readline()
+                if line.startswith(b"SETUP ") and not line.startswith(f"SETUP {url}/trackID=0 ".encode()):
+                    raise ValueError("video-only client requested another track")
+                if not line.startswith((method + " ").encode()):
                     raise ValueError("unexpected RTSP request")
                 headers = {}
                 while row := request.readline().strip():
@@ -70,9 +76,12 @@ def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, l
                     reply += "Public: OPTIONS,DESCRIBE,SETUP,PLAY,TEARDOWN\r\n"
                 elif method == "DESCRIBE":
                     body = ("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Argus\r\n"
-                            "c=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\n"
-                            "a=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\n"
-                            "a=control:trackID=0\r\n")
+                            "c=IN IP4 127.0.0.1\r\nt=0 0\r\n")
+                    if offer_audio:
+                        body += ("m=audio 0 RTP/AVP 97\r\na=rtpmap:97 opus/48000/2\r\n"
+                                 "a=control:trackID=1\r\n")
+                    body += ("m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
+                             "a=fmtp:96 packetization-mode=1\r\na=control:trackID=0\r\n")
                     reply += (f"Content-Base: {url}/\r\nContent-Type: application/sdp\r\n"
                               f"Content-Length: {len(body)}\r\n")
                 elif method == "SETUP":

@@ -51,6 +51,20 @@ media capabilities.
 
 ## eufy
 
+- The [archived client](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/README.md#L4-L7)
+  points to [eufy-sdk](https://github.com/mega-yfue/eufy-sdk/blob/f590e122f3f5400c18c30b42985f653be12d1fad/README.md#L26-L53).
+  Check capabilities on each device. [Native camera RTSP](https://github.com/mega-yfue/eufy-sdk/blob/f590e122f3f5400c18c30b42985f653be12d1fad/docs/rtsp.md#L3-L15)
+  and a relay's RTSP endpoint have different dependencies.
+  A [T8170 field report](https://github.com/alaraun/homeassistant-eufy-home-security/issues/253)
+  describes third-party live view working on only one of two units.
+- Keep preview streams separate from evidence. A bridge can send a
+  [cached frame](https://github.com/mega-yfue/ha-eufy-sdk-bridge/blob/2c52da3f7cc0ab9e7d3951afeef4b205f714a1de/src/stream-primer.mjs#L1-L14)
+  or a [synthetic stand-in](https://github.com/mega-yfue/ha-eufy-sdk-bridge/blob/2c52da3f7cc0ab9e7d3951afeef4b205f714a1de/test/stream-instant-start.test.mjs#L411-L432) during wake.
+  Require a trusted current-session boundary and
+  [matching channel](https://github.com/mega-yfue/eufy-sdk/blob/f590e122f3f5400c18c30b42985f653be12d1fad/src/transport/p2p/live-stream.ts#L253-L281)
+  before forwarding video. Decode success, apparent motion and fresh
+  relay timestamps cannot establish origin. A real scene can also be
+  completely still. Leave wake delays and ambiguous intervals unknown.
 - The [client changelog](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/README.md#L231-L292) identifies T8170
   as **SoloCam S340**. Its [properties](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/http/types.ts#L7136-L7185)
   and [commands](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/http/types.ts#L10448-L10461) include battery
@@ -116,6 +130,13 @@ The [MIT Node client](https://github.com/dgreif/ring/blob/41317d7aee688cba933a71
 has [a local live capture helper](https://github.com/dgreif/ring/blob/41317d7aee688cba933a71abf269053681882779/packages/ring-client-api/ring-camera.ts#L679-L695).
 Measure the device limit separately from the helper's default duration.
 Neither client establishes access for a specific doorbell or account.
+
+A [legacy doorbell bridge report](https://github.com/koush/scrypted/issues/2120#issuecomment-7632007198)
+describes buffered audio arriving before the first video keyframe.
+Qualify signaling, track selection and startup latency at the receiver.
+The [loopback test](../benchmarks/phase47.md#video-only-ingest) covers
+RTSP negotiation. Test WebRTC separately. Keep microphone access and
+talkback off unless enabled for a specific authorized use.
 
 ## Google Nest
 

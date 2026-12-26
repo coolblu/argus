@@ -82,6 +82,33 @@ a clock. An actual provider might timestamp transmission, withhold
 timing, end a session or refuse video entirely. See the [home
 integration constraints](../docs/camera-research.md).
 
+## Video-only ingest
+
+The [RTSP fixture](rtsp_fixture.py) now asks for video at setup. Output
+mapping alone still requested the advertised Opus track before recording.
+The [regression](test_ingest.py) rejects any such request at the loopback
+peer and checks the timestamps and pixels of all 40 H.264 pictures.
+
+Prefer a **single video program with no auxiliary tracks**. An aligned
+AAC control also passed. Only video is archived.
+An independent FFmpeg 7.1.5 experiment interleaved four seconds
+of 160×96 H.264 at 10 fps with Opus silence in MPEG-TS. Feeding the pipe
+immediately, the 500 ms discovery limit allowed all 40 pictures at 0 and
+400 ms audio lead. For the tested leads of 600 ms, 3, 6, 7.2 and 12
+seconds, discovery failed before locating video dimensions. Disabling
+audio output did not help. The recorder kept those intervals unknown.
+After reconnection the isolated video from the 7.2 s case yielded
+all 40 pictures at their original timestamps.
+The [discovery budget](https://github.com/FFmpeg/FFmpeg/blob/3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587/libavformat/demux.c#L2823-L2851)
+uses media time. A socket timeout measures elapsed time.
+
+Increasing the limit to eight seconds recovered the 7.2 s case, but a
+single-program control advertising AAC without sending any audio packets
+then read all 40 video packets during discovery instead of seven. Reducing
+frame-rate probing and ending discovery after the program map could not resolve
+that missing stream. Keep the short probe and select tracks upstream.
+The recorder does not repair an already interleaved audio lead.
+
 ## Where the time went
 
 Debian 13 x86-64, AMD EPYC 9V74 virtual CPUs, a four-CPU quota and

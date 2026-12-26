@@ -468,6 +468,11 @@ class Ingest(IngestFixture):
         pull(self.frames, self.connection, transport="udp").check_returncode()
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
 
+    def test_video_only_pull_never_subscribes_to_advertised_audio(self):
+        self.start()
+        pull(self.frames[:40], self.connection, offer_audio=True).check_returncode()
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+
     def test_tcp_resolution_changes_within_and_across_archive_files(self):
         low, high = self.runtime / "low.h264", self.runtime / "high.h264"
         small = generate(low, size="640x360", fps=15, duration=1)
