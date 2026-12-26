@@ -10,6 +10,8 @@ Group=argus
 UMask=0077
 RuntimeDirectory=argus/%i
 RuntimeDirectoryMode=0700
+# The source owns source.sock and can outlive any recorder process.
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/bin/argus-recorder serve %i /etc/argus/recorder.conf /srv/argus/recordings /run/argus
 Restart=always
 RestartPreventExitStatus=78

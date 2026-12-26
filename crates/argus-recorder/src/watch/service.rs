@@ -10,7 +10,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -150,6 +150,29 @@ impl Config {
                 "expected local camera directory and private runtime directory",
             ));
         }
+        // A restored link into /run could silently put the durable index
+        // on tmpfs even when the outer camera directory is on the right disk.
+        for (path, directory) in [
+            (super::STAGE, true),
+            ("archive", true),
+            ("archive/index.sqlite", false),
+            ("archive/index.sqlite-wal", false),
+            ("archive/index.sqlite-shm", false),
+            ("archive/index.sqlite-journal", false),
+        ] {
+            match fs::symlink_metadata(dir.join(path)) {
+                Ok(m)
+                    if m.dev() == camera.dev()
+                        && (if directory {
+                            m.is_dir()
+                        } else {
+                            m.is_file() && m.nlink() == 1
+                        }) => {}
+                Ok(_) => return Err(bad("unexpected file on recording volume")),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         let settings = Settings {
             idle: self.idle,
             fragments: Some(self.fragments),
@@ -157,6 +180,7 @@ impl Config {
                 config: self,
                 volume: mounted,
                 progress: Mutex::new(Progress::new()),
+                refused: AtomicU64::new(0),
             }),
             ..Settings::default()
         };
@@ -205,6 +229,30 @@ impl Progress {
             last: None,
         }
     }
+
+    fn verdict(&mut self, closed: Instant, accepted: bool) {
+        if accepted {
+            self.verified += 1;
+            self.last = Some(closed);
+        } else {
+            self.rejected += 1;
+        }
+        // The writer joins before reconnect. A queued job from a previous
+        // connection can still complete after the next one begins.
+        if closed >= self.since
+            && matches!(
+                self.state,
+                State::Receiving | State::Recording | State::Rejected
+            )
+        {
+            self.state = if accepted {
+                State::Recording
+            } else {
+                State::Rejected
+            };
+        }
+    }
+
     fn report(&self, idle: Duration, now: Instant) -> String {
         let age = self.last.map(|i| now.saturating_duration_since(i));
         let expired = match self.state {
@@ -226,11 +274,19 @@ pub(crate) struct Monitor {
     config: Config,
     volume: File,
     progress: Mutex<Progress>,
+    refused: AtomicU64,
 }
 
 impl Monitor {
     pub(crate) fn headroom(&self, bytes: u64) -> io::Result<()> {
-        self.config.headroom(&self.volume, bytes, false)
+        // Do not repeatedly reconnect when even one complete GOP cannot fit.
+        let needed = bytes.max(self.refused.load(Ordering::Relaxed));
+        let result = self.config.headroom(&self.volume, needed, false);
+        if bytes != 0 {
+            self.refused
+                .store(if result.is_ok() { 0 } else { needed }, Ordering::Relaxed);
+        }
+        result
     }
 
     pub(super) fn transition(&self, state: State) {
@@ -251,26 +307,7 @@ impl Monitor {
             .progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if accepted {
-            p.verified += 1;
-            p.last = Some(closed);
-        } else {
-            p.rejected += 1;
-        }
-        // The writer joins before reconnect. A queued job from a previous
-        // connection can still complete after the next one begins.
-        if closed >= p.since
-            && matches!(
-                p.state,
-                State::Receiving | State::Recording | State::Rejected
-            )
-        {
-            p.state = if accepted {
-                State::Recording
-            } else {
-                State::Rejected
-            };
-        }
+        p.verdict(closed, accepted);
     }
 
     // A slow status client never owns the recorder's progress lock during I/O.
@@ -372,23 +409,55 @@ pub(crate) fn health(runtime: &Path) -> io::Result<bool> {
 #[cfg(test)]
 #[test]
 fn delayed_verification_cannot_make_an_old_or_rejected_source_ready() {
-    let start = Instant::now();
+    let previous = Instant::now();
+    let start = previous + Duration::from_secs(1);
     let idle = Duration::from_secs(10);
     let mut progress = Progress {
-        state: State::Recording,
+        state: State::Receiving,
         since: start,
-        verified: 1,
-        rejected: 0,
-        last: Some(start),
+        ..Progress::new()
     };
+    progress.verdict(previous, true);
+    assert_eq!(
+        progress.report(idle, start),
+        "ready=0 state=verifying verified=1 rejected=0 last_verified_age_ms=1000\n"
+    );
+    progress.verdict(start, true);
     assert_eq!(
         progress.report(idle, start + Duration::from_secs(11)),
-        "ready=0 state=stale verified=1 rejected=0 last_verified_age_ms=11000\n"
+        "ready=0 state=stale verified=2 rejected=0 last_verified_age_ms=11000\n"
     );
-    progress.state = State::Rejected;
-    assert!(
-        progress
-            .report(idle, start)
-            .starts_with("ready=0 state=rejected ")
+    progress.verdict(start + Duration::from_secs(12), false);
+    assert_eq!(
+        progress.report(idle, start + Duration::from_secs(12)),
+        "ready=0 state=rejected verified=2 rejected=1 last_verified_age_ms=12000\n"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn retry_requires_space_for_a_complete_refused_fragment() -> io::Result<()> {
+    let volume = File::open(std::env::temp_dir())?;
+    let mut monitor = Monitor {
+        volume,
+        refused: AtomicU64::new(0),
+        progress: Mutex::new(Progress::new()),
+        config: Config {
+            volume: "test-disk".to_owned(),
+            reserve: 1,
+            max_used: u64::MAX,
+            idle: Duration::from_secs(10),
+            fragments: 60,
+        },
+    };
+    monitor.headroom(0)?;
+    let stat = fstatvfs(&monitor.volume)?;
+    let used = (stat.f_blocks - stat.f_bfree) * stat.f_frsize;
+    monitor.config.max_used = used + (32 << 20);
+    assert!(matches!(monitor.headroom(64<<20),Err(e) if e.kind()==ErrorKind::StorageFull));
+    assert!(matches!(monitor.headroom(0),Err(e) if e.kind()==ErrorKind::StorageFull));
+    monitor.config.max_used = u64::MAX;
+    monitor.headroom(0)?;
+    monitor.headroom(1 << 20)?;
+    Ok(())
 }

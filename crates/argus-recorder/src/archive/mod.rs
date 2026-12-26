@@ -54,7 +54,7 @@ fn pair(input: &mut impl Read, first: [u8; 4], second: [u8; 4]) -> io::Result<Op
     Ok(Some(buf))
 }
 
-pub(super) struct Fragment {
+struct Fragment {
     id: u64,
     init: u64,
     offset: u64,
@@ -167,7 +167,7 @@ impl Fragment {
     }
 }
 
-pub(super) enum Job {
+enum Job {
     Verify(Fragment, Instant),
     Seal(PathBuf),
 }
@@ -292,7 +292,11 @@ pub(super) fn capture(
 }
 
 fn open(dir: &Path) -> io::Result<Connection> {
-    let mut db = Connection::open(dir.join("archive/index.sqlite")).map_err(io::Error::other)?;
+    let mut db = Connection::open_with_flags(
+        dir.join("archive/index.sqlite"),
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(io::Error::other)?;
     // New indexes write smaller WAL frames for each individual commit.
     // SQLite leaves the page size of populated databases unchanged.
     db.execute_batch("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
@@ -467,7 +471,7 @@ pub(super) fn run(
 fn reader(dir: &Path) -> io::Result<Connection> {
     Connection::open_with_flags(
         dir.join("archive/index.sqlite"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(io::Error::other)
 }

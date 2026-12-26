@@ -40,7 +40,7 @@ install -D -m 0755 "target/release/$name" "$pkg/usr/bin/$name"
 install -D -m 0644 deploy/debian/argus-recorder@.service "$pkg/usr/lib/systemd/system/argus-recorder@.service"
 install -D -m 0644 deploy/debian/argus.sysusers "$pkg/usr/lib/sysusers.d/argus.conf"
 install -D -m 0644 deploy/debian/argus.tmpfiles "$pkg/usr/lib/tmpfiles.d/argus.conf"
-install -m 0755 deploy/debian/postinst deploy/debian/prerm "$pkg/DEBIAN/"
+install -m 0755 deploy/debian/preinst deploy/debian/postinst deploy/debian/prerm "$pkg/DEBIAN/"
 printf 'Source: %s\n' "$name" > debian/control
 deps=$(dpkg-shlibdeps -O -e"$pkg/usr/bin/$name")
 cat > "$pkg/DEBIAN/control" <<EOF

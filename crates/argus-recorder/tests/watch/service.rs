@@ -1,13 +1,13 @@
 use super::{RECORDER, Worker, connect, coverage, readable, scratch, success, video};
 use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::{
     fs::{PermissionsExt, symlink},
     net::UnixListener,
 };
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, Command, Stdio};
 
 const CONFIG: &str = "volume_id=test-disk\nreserve_mib=1\nmax_used_mib=1000000000\n";
 
@@ -26,6 +26,40 @@ fn prepare(root: &Path) -> io::Result<()> {
     fs::set_permissions(root.join("run/front"), fs::Permissions::from_mode(0o700))?;
     fs::write(root.join("video/.argus-volume"), "test-disk\n")?;
     fs::write(root.join("settings"), CONFIG)
+}
+
+fn rejected(root: &Path, id: &str, code: i32) -> io::Result<String> {
+    let mut worker = Worker(serve(root, id).stderr(Stdio::piped()).spawn()?);
+    let stderr = worker
+        .0
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("no diagnostics"))?;
+    readable(&stderr)?;
+    let mut error = String::new();
+    BufReader::new(stderr).read_line(&mut error)?;
+    assert!(
+        error.starts_with(if code == 78 {
+            "event=invalid_config"
+        } else {
+            "Error:"
+        }),
+        "{id}: {error}"
+    );
+    assert_eq!(worker.0.wait()?.code(), Some(code));
+    Ok(error)
+}
+
+fn await_event(reader: &mut BufReader<ChildStderr>, event: &str) -> io::Result<()> {
+    let mut log = String::new();
+    while !log.contains(event) && log.lines().count() < 12 {
+        if reader.buffer().is_empty() {
+            readable(reader.get_ref())?;
+        }
+        assert_ne!(reader.read_line(&mut log)?, 0, "{log}");
+    }
+    assert!(log.contains(event), "{log}");
+    Ok(())
 }
 
 #[test]
@@ -56,18 +90,16 @@ fn configuration_and_volume_errors_fail_before_opening_the_archive() -> io::Resu
     }
     fs::write(root.join("settings"), CONFIG)?;
     for id in [".", "../front", "/tmp", "front/../front", "UPPER", "-front"] {
-        assert_eq!(serve(&root, id).output()?.status.code(), Some(78));
+        rejected(&root, id, 78)?;
     }
     symlink(root.join("video/front"), root.join("video/back"))?;
     fs::create_dir(root.join("run/back"))?;
     fs::set_permissions(root.join("run/back"), fs::Permissions::from_mode(0o700))?;
-    assert_eq!(serve(&root, "back").output()?.status.code(), Some(78));
+    rejected(&root, "back", 78)?;
     fs::write(root.join("video/.argus-volume"), "different-disk\n")?;
-    let mismatch = serve(&root, "front").output()?;
-    assert_eq!(mismatch.status.code(), Some(78));
-    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("volume"));
+    assert!(rejected(&root, "front", 78)?.contains("volume"));
     fs::remove_file(root.join("video/.argus-volume"))?;
-    assert!(!serve(&root, "front").output()?.status.success());
+    rejected(&root, "front", 1)?;
     assert_eq!(fs::read_dir(root.join("video/front"))?.count(), 0);
     fs::remove_dir_all(root)
 }
@@ -86,13 +118,53 @@ fn status(root: &Path, ready: bool) -> io::Result<String> {
 }
 
 #[test]
+fn restored_links_cannot_redirect_the_index_or_stage_outside_the_volume() -> io::Result<()> {
+    let root = scratch("redirect")?;
+    prepare(&root)?;
+    let dir = root.join("video/front");
+    let run = root.join("run/front");
+    for relative in [
+        "archive",
+        ".capture-watch",
+        "archive/index.sqlite",
+        "archive/index.sqlite-wal",
+        "archive/index.sqlite-shm",
+    ] {
+        let path = dir.join(relative);
+        if relative.starts_with("archive/") {
+            fs::create_dir_all(dir.join("archive"))?;
+            symlink(run.join("transient.db"), &path)?;
+        } else {
+            symlink(&run, &path)?;
+        }
+        rejected(&root, "front", 78)?;
+        assert_eq!(fs::read_dir(&run)?.count(), 0);
+        fs::remove_file(path)?;
+    }
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn readiness_is_scoped_to_verified_video_from_this_connection() -> io::Result<()> {
     let root = scratch("service")?;
     prepare(&root)?;
     let input = video("1")?;
     let socket = UnixListener::bind(root.join("run/front/source.sock"))?;
-    let mut worker = Worker(serve(&root, "front").stdout(Stdio::piped()).spawn()?);
+    let mut worker = Worker(
+        serve(&root, "front")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let mut events = BufReader::new(
+        worker
+            .0
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("no diagnostics"))?,
+    );
     let mut stream = connect(&socket)?;
+    await_event(&mut events, "state=idle")?;
     let initial = status(&root, false)?;
     assert!(
         initial.contains("state=idle") && initial.contains("verified=0 "),
@@ -114,11 +186,9 @@ fn readiness_is_scoped_to_verified_video_from_this_connection() -> io::Result<()
     assert!(coverage(&root.join("video/front"), "1000", "2000")?.starts_with("fragment "));
     drop(stream);
     let _next = connect(&socket)?;
+    await_event(&mut events, "state=idle")?;
     let idle = status(&root, false)?;
-    assert!(
-        idle.contains("state=idle") && idle.contains("verified=4 "),
-        "{idle}"
-    );
+    assert!(idle.contains("state=idle"), "{idle}");
     kill_process(Pid::from_child(&worker.0), Signal::TERM)?;
     assert!(worker.0.wait()?.success());
     assert!(!root.join("run/front/health.sock").exists());
@@ -142,19 +212,7 @@ fn shared_volume_budget_blocks_new_recording_and_preserves_existing_files() -> i
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("no log"))?;
-    let mut lines = io::BufReader::new(stderr);
-    let mut log = String::new();
-    while !log.contains("state=pressure") && log.lines().count() < 8 {
-        if lines.buffer().is_empty() {
-            readable(lines.get_ref())?;
-        }
-        assert_ne!(
-            std::io::BufRead::read_line(&mut lines, &mut log)?,
-            0,
-            "{log}"
-        );
-    }
-    assert!(log.contains("state=pressure"), "{log}");
+    await_event(&mut BufReader::new(stderr), "state=pressure")?;
     assert!(status(&root, false)?.contains("state=pressure"));
     assert!(
         !root.join("video/front/archive/index.sqlite").exists(),

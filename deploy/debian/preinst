@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+# Reject account collisions before unpacking system-wide tmpfiles rules.
+if getent passwd argus >/dev/null; then
+    uid=$(id -u argus)
+    if [ "$uid" -gt 0 ] && [ "$uid" -lt 1000 ] && [ "$(id -gn argus)" = argus ] &&
+       [ "$(id -G argus)" = "$(id -g argus)" ] &&
+       [ "$(getent passwd argus | cut -d: -f6-)" = /var/lib/argus:/usr/sbin/nologin ] &&
+       [ -z "$(getent group argus | cut -d: -f4)" ]; then
+        exit 0
+    fi
+elif ! getent group argus >/dev/null; then
+    exit 0
+fi
+echo 'Existing account or group conflicts with the Argus service identity' >&2
+exit 1
