@@ -1,8 +1,13 @@
 # Argus
 
 Argus is a local-first video intelligence project written in Rust. The recorder
-captures synthetic video, checks playback and reports gaps on a per-camera
-timeline. There is no camera adapter, inference service or web server yet.
+archives video from trusted local producers, checks playback and reports
+gaps on a per-camera timeline. Its Debian service is validated with synthetic
+feeds. There is no vendor adapter, inference service or web server yet.
+
+- [Run an isolated Debian recorder](docs/debian.md) and check its storage and readiness.
+- [Inspect the VM results](benchmarks/phase46.md) for capture, recovery and CI contention.
+- [Compare camera integration paths](docs/camera-research.md) and outstanding device tests.
 
 ## Record and play a synthetic stream
 
@@ -159,7 +164,8 @@ target/release/argus-recorder verify recordings/a1 0 10000
 The source controls the keyframe spacing. A closed GOP every two seconds
 gives roughly a minute per 30-fragment file. `--segment-seconds` applies
 only to the original clip mode. Keep one source clock across reconnects.
-The supported fixtures are single-track H.264 and HEVC without B-frames.
+The supported fixtures use H.264 and HEVC video without B-frames. A
+synthetic H.264/AAC test verifies that only the video track is archived.
 Use this mode for trusted synthetic media while fault testing continues.
 
 The verifier commits each successful fragment separately. A subsequent
@@ -291,7 +297,8 @@ shutdown `sent` and `skipped` count fragments and `pairs` counts successful
 two-picture sends. Delivery can precede the database commit. Never use
 previews to establish coverage or decide which recordings to discard.
 
-See [Phase 4.5 home capture, replay and detection tests](benchmarks/phase45.md),
+See [Phase 4.6 service and transport tests](benchmarks/phase46.md),
+[Phase 4.5 home capture, replay and detection tests](benchmarks/phase45.md),
 [Phase 4.4 verification sessions and missed detections](benchmarks/phase44.md),
 [Phase 4.3 measurements and the optional FFmpeg build](benchmarks/phase43.md),
 [Phase 4.2 measurements](benchmarks/phase42.md),
@@ -311,7 +318,8 @@ build costs, recovery assumptions and outstanding risks.
 The full suite needs the Linux archive build prerequisites above. Rustup
 installs the pinned compiler, rustfmt and Clippy on first use.
 [The independent CI job](docs/ci.md) also checks the lockfile against
-RustSec and runs the [vision tests](benchmarks/README.md#setup) without downloading
+RustSec and runs the commissioning, loopback RTSP and
+[vision tests](benchmarks/README.md#setup) without downloading
 model weights. The [recording tests](crates/argus-recorder/tests/recording.rs)
 require FFmpeg and FFprobe and run without a display, camera, credentials, inference, GPU
 or network service. They compare decoded pictures against an uninterrupted

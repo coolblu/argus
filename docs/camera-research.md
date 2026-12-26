@@ -1,0 +1,164 @@
+# Camera integration evidence
+
+Research snapshot, December 2026. These are public device families and
+pinned upstream implementations. No real camera, account, private stream
+or alarm panel was used. **Argus has no vendor adapter yet.** Public
+implementation evidence alone cannot establish firmware support, access
+rights, entitlement, or the ability to keep a stream running.
+
+## Decide which sources can supply evidence
+
+| Source | First authorized path to evaluate | Treat as unavailable until proven | Expected maintenance |
+| --- | --- | --- | --- |
+| Standards-based IP camera | Documented direct RTSP pull, preferably interleaved TCP. Use ONVIF to discover advertised profiles when available | Reliable source clock, backfill and full-resolution continuous access | Lower for documented profiles |
+| Vivint Outdoor Camera Pro Gen 2 | Inspect supported read-only capabilities. Compare authorized direct and panel-mediated video | Independent panel LAN control, native analytics, subscription-free operation | High, cloud and firmware dependent |
+| eufy SoloCam S340 | Observe events, then a bounded P2P live session and a separate clip retrieval | RTSP, always-on capture, pre-wake pictures, operation after a vendor outage | High, proprietary protocol and battery behavior |
+| Ring Wired Doorbell Plus / original Pro | Check official partner eligibility, capabilities and a finite WebRTC session | Subscription-free API entitlement, LAN operation, historical video and talkback | Medium to high, account linking and public callback requirements |
+| Nest Cam (battery) | Google Device Access and SDM traits, Pub/Sub events and short WebRTC sessions | Local discovery as a video source, paid history access, indefinite streaming | Medium, supported API with quotas, expiry and revocation |
+
+Separate **event delivery, live video, recorded clips and control**. A motion
+notification can be real even when no pictures are available. A good clip
+does not establish what happened before it. Querying history must preserve
+every gap. Report the reason when known, such as sleep, refusal, throttling
+or invalid timing. A successful login alone establishes none of these
+media capabilities.
+
+## Vivint
+
+- [vivintpy's device mapping](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/vivintpy/devices/camera.py#L26-L46)
+  names ODC350. Its [stream selection](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/vivintpy/devices/camera.py#L182-L245)
+  depends on the advertised direct capability and actual type. It distinguishes
+  high and standard definitions, local camera RTSP, panel access and external
+  endpoints that can require TLS. A private IP does not establish reachability
+  from another LAN segment. Never put a credential-bearing URL in a process
+  argument, environment dump or log.
+- The [MIT client](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/LICENSE) shows an authenticated account,
+  [PubNub device updates and panel state](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/README.md#L21-L91) and
+  [single-use refresh tokens](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/README.md#L159-L182).
+  Serialize refresh per account and persist a replacement before another
+  request. The DVR examples depend on that recorder being present.
+- [VivintOne's preview](https://github.com/mikezio/vivintone-home-assistant/blob/ff1d7e0d8cc3fb01fc3569fdcffd60d891f7aed3/README.md#L46-L84) describes panel-local
+  events. The [project boundary](https://github.com/mikezio/vivintone-home-assistant/blob/ff1d7e0d8cc3fb01fc3569fdcffd60d891f7aed3/README.md#L179-L206) is material.
+  The MIT Home Assistant adapter omits the private provisioning and protocol
+  core. Its native enrollment can change the device. It is unsuitable as a
+  dependency for a read-only feasibility test.
+- Later, compare a **naturally occurring** door event and an authorized live
+  view against the official app on separate clocks. Measure duplicate, delayed
+  and missed events, concurrent app access and actual codec/audio tracks.
+  No arming, disarming, sensor re-pairing, provisioning, alarm interruption
+  or subscription change belongs in that test. Monitoring, emergency dispatch
+  and local notifications have different operators and guarantees.
+
+## eufy
+
+- The [client changelog](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/README.md#L231-L292) identifies T8170
+  as **SoloCam S340**. Its [properties](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/http/types.ts#L7136-L7185)
+  and [commands](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/http/types.ts#L10448-L10461) include battery
+  and detection state, stream start/stop, download, talkback, pan/tilt and
+  presets. [Detection settings](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/http/device.ts#L1206-L1220)
+  distinguish human, vehicle and other motion. The device still needs to
+  return the expected events and complete each advertised operation.
+- The S340 property table lacks the RTSP switch. An example
+  [HomeBase-dependent RTSP addition](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/http/device.ts#L1730-L1749)
+  targets a different model. A generic RTSP function in the library is
+  insufficient evidence for this camera.
+- The [MIT library](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/package.json#L1-L30) implements
+  [account access](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/eufysecurity.ts#L1199-L1220) and
+  [station-controlled live sessions](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/eufysecurity.ts#L1307-L1347).
+  Its [media path](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/p2p/session.ts#L2282-L2315) handles protected
+  video. P2P does not guarantee offline enrollment or direct LAN transport.
+  Use only supported, authorized session negotiation.
+- An [independent experimental S340 installation](https://github.com/cydjohn/eufy-wildlife-follow/blob/621bcdf6157babc95d152f45bd7f1b1ebc7a16d1/README.md#L3-L59)
+  reports short event-driven streams, cloud plus P2P connectivity and
+  interference with infrared lighting when ending a stream early. Its
+  [AGPL-3.0 terms](https://github.com/cydjohn/eufy-wildlife-follow/blob/621bcdf6157babc95d152f45bd7f1b1ebc7a16d1/README.md#L153-L158)
+  merit review before reusing code. Its session lengths are application
+  choices. Avoid interrupting an existing owner session or changing aiming,
+  illumination and recording behavior.
+- Later, compare battery versus wired operation if the manufacturer permits
+  both. Measure event-to-first-picture delay, charge over day and night,
+  retrigger gaps, whether two lenses are exposed independently, clip
+  availability and timeline alignment. Record standalone or HomeBase mode
+  and repeat the same checks after an automatic update.
+
+## Ring
+
+Start with Amazon's official examples before considering an unofficial
+client. [Ring API Hello World](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/README.md#L76-L128)
+([MIT](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/LICENSE)) demonstrates capabilities and event history.
+Its [live examples](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/README.md#L154-L217) include WebRTC and
+webhooks. Event history is metadata. Check separately for rights to access
+and retain the video.
+
+[Watchtower](https://github.com/AmazonAppDev/ring-appstore-watchtower-sample/blob/b8f19f9b9f12142a3d1db3efab2f816e41c98776/README.md#L63-L68)
+([MIT-0](https://github.com/AmazonAppDev/ring-appstore-watchtower-sample/blob/b8f19f9b9f12142a3d1db3efab2f816e41c98776/LICENSE)) illustrates account linking with a deployed
+callback endpoint, signed webhook handling and user revocation. Its
+[stream and token lifecycle](https://github.com/AmazonAppDev/ring-appstore-watchtower-sample/blob/b8f19f9b9f12142a3d1db3efab2f816e41c98776/docs/how-it-works.md#L131-L171)
+shows WHEP, explicit session teardown, limits by power source, bounded
+rate-limit handling and **rotating refresh tokens**. Its
+[WebRTC offer](https://github.com/AmazonAppDev/ring-appstore-watchtower-sample/blob/b8f19f9b9f12142a3d1db3efab2f816e41c98776/frontend/src/webrtc.js#L7-L34) receives audio
+and video. It does not demonstrate returning microphone audio.
+
+A vendor callback cannot target a tailnet-only host from the public internet.
+Do not expose the recorder or forward its ports. First confirm the
+[developer program](https://developer.amazon.com/docs/ring/get-started.html),
+eligible region, account, plan, quota, consent, data retention and callback
+requirements. If an internet-facing component is required, evaluate a
+separate minimal authenticated event receiver. Reject the integration path
+if it cannot meet the security or cost constraints.
+
+[Home Assistant](https://github.com/home-assistant/home-assistant.io/blob/f13a3239a595f3f7d1695ea6dc3b482a1b4d3e29/source/_integrations/ring.markdown#L60-L76)
+documents two-way audio under specific conditions and
+[a subscription for last recording](https://github.com/home-assistant/home-assistant.io/blob/f13a3239a595f3f7d1695ea6dc3b482a1b4d3e29/source/_integrations/ring.markdown#L250-L254).
+The unofficial [Python client](https://github.com/python-ring-doorbell/python-ring-doorbell/blob/33bbd53a10238b34b4446d73017b9fbf1283ea2e/pyproject.toml#L1-L8)
+(LGPL-3.0-or-later) illustrates [refresh coordination](https://github.com/python-ring-doorbell/python-ring-doorbell/blob/33bbd53a10238b34b4446d73017b9fbf1283ea2e/ring_doorbell/auth.py#L142-L166).
+The [MIT Node client](https://github.com/dgreif/ring/blob/41317d7aee688cba933a71abf269053681882779/packages/ring-client-api/package.json#L73-L80)
+has [a local live capture helper](https://github.com/dgreif/ring/blob/41317d7aee688cba933a71abf269053681882779/packages/ring-client-api/ring-camera.ts#L679-L695).
+Measure the device limit separately from the helper's default duration.
+Neither client establishes access for a specific doorbell or account.
+
+## Google Nest
+
+[Google's SDM API description](https://github.com/googleapis/google-api-go-client/blob/e0f566e061fdf8ff5063e01b4aee31e142d91ab1/smartdevicemanagement/v1/smartdevicemanagement-api.json#L112-L135)
+exposes authenticated device commands. The [Device Access program](https://developers.google.com/nest/device-access)
+and advertised traits determine eligibility. [Home Assistant's enrollment guide](https://github.com/home-assistant/home-assistant.io/blob/f13a3239a595f3f7d1695ea6dc3b482a1b4d3e29/source/_integrations/nest.markdown#L22-L26)
+documents a US$5 registration fee. Confirm current pricing, account
+eligibility and any Google Cloud billing for event delivery before enrolling.
+Review the [OAuth testing-mode expiry](https://github.com/home-assistant/home-assistant.io/blob/f13a3239a595f3f7d1695ea6dc3b482a1b4d3e29/source/_integrations/nest.markdown#L108-L114)
+and the [Pub/Sub setup](https://github.com/home-assistant/home-assistant.io/blob/f13a3239a595f3f7d1695ea6dc3b482a1b4d3e29/source/_integrations/nest.markdown#L179-L211).
+
+The [device matrix](https://github.com/home-assistant/home-assistant.io/blob/f13a3239a595f3f7d1695ea6dc3b482a1b4d3e29/source/_integrations/nest.markdown#L311-L336)
+places the battery model on WebRTC with motion and person events.
+The [Apache-2.0 SDM client](https://github.com/allenporter/python-google-nest-sdm/blob/b4f6f79b3ce4508fff9f09fbd0f9026c277b0ca4/LICENSE) implements
+[generate](https://github.com/allenporter/python-google-nest-sdm/blob/b4f6f79b3ce4508fff9f09fbd0f9026c277b0ca4/google_nest_sdm/camera_traits.py#L264-L290),
+[expiry, extension and stop](https://github.com/allenporter/python-google-nest-sdm/blob/b4f6f79b3ce4508fff9f09fbd0f9026c277b0ca4/google_nest_sdm/camera_traits.py#L169-L201).
+Consume the returned expiry, explicitly close a session and handle refusal
+to extend. Confirm actual power, wake behavior, event payloads and clip
+rights. A direct WebRTC media path can still depend on Google signaling.
+
+## Boundary to validate next
+
+1. Keep the recorder isolated from vendor accounts. Later adapters should
+   deliver only validated media over the private Unix socket. Protect secrets
+   in a separate local identity. Treat stream descriptors and WebRTC session
+   data as secrets. No subscription changes or live enrollment in CI.
+2. Associate each session with a source identifier, media clock, uncertainty
+   and independently justified time origin. Keep device time, event time and
+   receipt time separate. Handle wrap, reboot, drift and late clips before
+   merging epochs. Quarantine ambiguous timing. An event timestamp alone
+   cannot support a claim of continuous recording.
+3. In a disposable VM, first exercise denied and exhausted sessions, duplicate
+   and late events, failed renewal, access revocation and recovery. Then
+   compare against consenting, staged observations on a separately approved
+   local test. Measure event count, first decodable picture, retained lead-in,
+   verified end, decoded picture loss, current draw and effects on the
+   manufacturer's app. Requalify on software, firmware and entitlement changes.
+4. [The current synthetic tests](../benchmarks/phase46.md) exercise a subset
+   of this boundary. They do not authenticate to providers, negotiate
+   WebRTC, establish automatic UTC mapping, or establish vendor support.
+
+No upstream implementation is bundled by this research. A source license
+and permission to use a vendor service are separate decisions. Recheck
+upstream terms and support documentation before integration. The developer
+portal links are follow-up references. This snapshot relies on the pinned
+public code and project documentation where portal access was unavailable.

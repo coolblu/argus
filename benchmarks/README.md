@@ -1,5 +1,7 @@
 # Reproduce the VM media experiments
 
+See [Phase 4.6](phase46.md) for the Debian service, RTSP ingress,
+power and storage failures, and CI sharing the recording host.
 See [Phase 4.5](phase45.md) for six paced home feeds, archive replay,
 detection under load, lighting and burst tests, and a 1 TB storage budget.
 See [Phase 4.4](phase44.md) for verification sessions, motion costs,

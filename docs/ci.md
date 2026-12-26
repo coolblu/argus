@@ -40,7 +40,12 @@ the identity of each wheel.
 
 ## Isolate and test
 
-Disconnect the guest NIC. Keep loopback enabled for synthetic transport.
+Disconnect the guest NIC. Keep loopback enabled for synthetic RTSP over
+TCP and UDP, along with private Unix sockets for the recorder. The checks
+run formatting, Clippy, Rust tests with and without the archive feature,
+documentation, commissioning and migration policy, actual decoded playback,
+and offline vision tests. The host checks use synthetic inputs in CI. They
+never consult the recorder's accounts, disks or devices.
 Set a time limit outside the job and retain the exit status and complete
 test log alongside the commit and RustSec revisions. Discard the VM.
 
@@ -48,6 +53,11 @@ test log alongside the commit and RustSec revisions. Discard the VM.
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 timeout 30m ./scripts/ci
 ```
+
+Use a host-side timeout and a scratch disk limit as well. The guest
+cannot enforce its own containment. Keep release packaging and deployment
+separate. The [load experiment](../benchmarks/phase46.md) measures
+contention and does not establish a secure isolation boundary.
 
 A self-hosted GitHub Actions runner still requires GitHub Actions. A
 recorder sharing its CPU and SSD with builds also shares their failure
@@ -77,3 +87,6 @@ but cannot authenticate a replacement. Do not install or distribute a
 binary from a pull request. Keep builds internal pending licensing review.
 Reproducible builds here require the same toolchain and system libraries.
 Different Debian updates can change both generated code and dependencies.
+Follow [the Debian runbook](debian.md) for installation and rollback.
+Repeat the guest boot and fault tests for changes to systemd units, account
+policy, package scripts, storage or shutdown handling.
