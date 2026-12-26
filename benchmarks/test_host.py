@@ -1,13 +1,17 @@
 """Test commissioning decisions without consulting this machine's private state."""
 
 import contextlib
+import fcntl
 import io
+import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy/debian"))
 import host_check as host
+from verify_copy import compare
 
 
 class HostChecks(unittest.TestCase):
@@ -73,6 +77,72 @@ port 22"""
             "check=tool state=unavailable", "check=disk state=unavailable",
             "check=ups state=review", "check=line state=ok", "check=charging state=ok",
         ])
+
+
+class OfflineCopy(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.old = Path(temp.name) / "old"
+        self.new = Path(temp.name) / "new"
+        for volume in (self.old, self.new):
+            (volume / "cam/.capture-watch").mkdir(parents=True)
+            (volume / ".argus-volume").write_bytes(b"id")
+            (volume / "cam/archive").mkdir()
+            (volume / "cam/archive/index.sqlite").write_bytes(b"idx")
+            media = volume / "cam/archive/1.mp4"
+            media.write_bytes(bytes(1 << 20) + b"end")
+            (volume / "cam/.capture-watch/1").hardlink_to(media)
+        self.media = self.new / "cam/archive/1.mp4"
+        (self.new / "lost+found").mkdir()
+
+    def test_all_bytes_including_pending_links_and_last_partial_block(self):
+        self.assertEqual(compare(self.old, self.new), (4, 2 * (1 << 20) + 11))
+        with self.media.open("r+b") as media:
+            media.seek(-1, os.SEEK_END)
+            media.write(b"!")
+        with self.assertRaisesRegex(ValueError, "file content"):
+            compare(self.old, self.new)
+
+    def test_same_bytes_cannot_replace_a_pending_hard_link(self):
+        pending = self.new / "cam/.capture-watch/1"
+        pending.unlink()
+        pending.write_bytes(self.media.read_bytes())
+        with self.assertRaisesRegex(ValueError, "link count"):
+            compare(self.old, self.new)
+
+    def test_unexpected_or_missing_files_fail(self):
+        index = self.new / "cam/archive/index.sqlite"
+        extra = self.new / "cam/recovery"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "additional"):
+            compare(self.old, self.new)
+        extra.unlink()
+        index.unlink()
+        with self.assertRaises(FileNotFoundError):
+            compare(self.old, self.new)
+
+    def test_matching_symlinks_and_changes_to_private_permissions_fail(self):
+        self.media.chmod(0o777)
+        with self.assertRaisesRegex(ValueError, "permissions"):
+            compare(self.old, self.new)
+        self.media.chmod((self.old / "cam/archive/1.mp4").stat().st_mode)
+        for volume in (self.old, self.new):
+            (volume / "cam/link").symlink_to("archive")
+        with self.assertRaisesRegex(ValueError, "symbolic"):
+            compare(self.old, self.new)
+
+    def test_active_writer_on_either_volume_or_a_self_copy_fails(self):
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            compare(self.old, self.old)
+        for volume in (self.old, self.new):
+            fd = os.open(volume / "cam/.capture-watch", os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                with self.assertRaises(BlockingIOError):
+                    compare(self.old, self.new)
+            finally:
+                os.close(fd)
 
 
 if __name__ == "__main__":
