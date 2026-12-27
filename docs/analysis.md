@@ -101,6 +101,12 @@ allows up to 1 ms for that newest offer. The poll runs without either
 database transaction. Older missing groups and the recorder never wait
 for this check. A delayed or lost offer can still cost a replay.
 
+The producer can reconnect while verification of its last group is
+still in progress. A feed can return `idle` during that interval.
+Before declaring a session complete, check that the expected groups
+appeared in the archive and have matching saved results. Poll the
+index even if a notification is late or missing.
+
 The worker looks up outstanding commitments directly in the index,
 including the last fragment when there is no later notice. It gives
 missed work a turn after a newer offer. It reads and decodes an

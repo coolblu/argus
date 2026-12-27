@@ -244,6 +244,16 @@ If the mapping is uncertain, keep the recording on an independent media
 timeline until the relationship is established. Requalify after clock
 resets, device sleep or firmware changes.
 
+When a producer knows the first picture's Unix timestamp in 90 kHz
+ticks, split it with integer division by 90. Send the quotient as the
+header's milliseconds and the remainder as the first local PTS. Add
+the original clock deltas to that PTS. For example, 14 pictures at
+15 fps span 84,000 ticks. If the first starts at local tick 1, the
+next contiguous connection begins 933 ms later in the header and at
+local tick 31. Rounding each session to milliseconds can invent gaps
+and overlaps. Recompute from the source clock on every connection.
+See the [reconnect experiment](../benchmarks/phase48.md#mapping-a-reconnecting-source).
+
 The template normally shares one configuration. For a timed camera
 named `front`, create a complete `/etc/argus/front.conf` with the same
 volume settings and permissions, and set `source_clock=unix_ms` in it.
