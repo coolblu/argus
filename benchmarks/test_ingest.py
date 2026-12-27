@@ -815,6 +815,23 @@ class Analysis(IngestFixture):
             cap = peak*1024 + len(black)//2
             resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, cap))
             self.assertEqual(inspect(), original)
+
+            # Damage only the final coded picture, after both changes.
+            # No staged picture may escape. Restore it in the same worker.
+            offsets = sp.check_output([
+                "ffprobe", "-v", "error", "-show_entries", "packet=pos", "-of", "csv=p=0", movie,
+            ], timeout=10).splitlines()
+            self.assertEqual(len(offsets), 10)
+            last = int(offsets[-1])
+            with movie.open("r+b", buffering=0) as src:
+                length = os.pread(src.fileno(), 4, last)
+                self.assertEqual(os.pwrite(src.fileno(), b"\x7f\xff\xff\xff", last), 4)
+                endpoint.sendall(b"\x03")
+                rejected, rights, flags, _ = socket.recv_fds(endpoint, 22, 1)
+                self.assertEqual((rights, flags), ([], 0))
+                self.assertEqual(struct.unpack("<QQ", rejected[:16]), (0, 0))
+                self.assertEqual(os.pwrite(src.fileno(), length, last), 4)
+
             # The second change displaces the opener without using a third slot.
             pair = 12 + 2*(8 + len(black))
             resource.prlimit(child.pid, resource.RLIMIT_FSIZE, (pair, pair))
