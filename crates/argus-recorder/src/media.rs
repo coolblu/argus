@@ -153,11 +153,15 @@ pub(super) struct FrameClock {
     end: u64,
 }
 
+pub(super) fn supported_step(duration: u64) -> bool {
+    matches!(duration, 9000 | 6006 | 6000 | 3600 | 3003 | 3000)
+}
+
 impl FrameClock {
     pub(super) fn observe(&mut self, pts: u64, duration: u64) -> io::Result<()> {
         // Require an exact supported cadence. A lengthened sample may
         // conceal lost pictures, even if the next timestamp is contiguous.
-        if !matches!(duration, 9000 | 6006 | 6000 | 3600 | 3003 | 3000)
+        if !supported_step(duration)
             || *self.frame_ticks.get_or_insert(duration) != duration
             || (self.first.is_some() && pts != self.end)
         {

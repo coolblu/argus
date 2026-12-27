@@ -165,7 +165,8 @@ archive_fragments=60
 | `max_used_mib` | Required positive high-water mark for **the entire filesystem**, including the OS and other applications. The example is about 750 GB decimal. |
 | `idle_ms` | Optional, 100–60,000. The default is 10,000. Set above normal GOP spacing and expected source stalls. |
 | `archive_fragments` | Optional, 1–3,600, default 60. A file with 60 two-second GOPs holds about two minutes. |
-| `source_clock` | Optional, `media` by default. Use `unix_ms` only for the framed input below, in a new camera directory. |
+| `source_clock` | Optional, `media` by default. Use `unix_ms` for a trusted [UTC mapping](#source-clocks) in a new camera directory. |
+| `source_format` | Optional, `mpegts` by default. A producer with original picture or packet boundaries can use [`h264`, `hevc` or `rtp_h264`](#picture-and-packet-inputs). |
 
 Capture requires both space checks and 1,024 available inodes. The guard
 also checks the byte count of each encoded fragment before writing it.
@@ -189,14 +190,15 @@ cannot connect, retry once the socket appears. Check the unit and journal
 if it stays unreachable. A disconnected fixture should report
 `ready=0 state=waiting` and exit 3.
 A trusted producer must listen on `/run/argus/fixture/source.sock`,
-accept reconnects and send 188-byte MPEG-TS packets. It owns cleanup of
+accept reconnects and send the configured format. It owns cleanup of
 that path. The recorder owns `health.sock` and the optional local
 [`analysis.sock`](analysis.md). The private runtime directory
 survives a service restart, then disappears on reboot. Coordinate lifetimes
 and remove a stale producer socket only when no producer owns it.
 The [media contract](../README.md#experimental-linux-archive) requires a
 stable time origin, supported cadence and decodable independent GOPs.
-Use a single picture per PES on a stable video PID. Include the
+For the default 188-byte MPEG-TS packets, use a single picture per PES
+on a stable video PID. Include the
 length where possible. Keep the six-byte prefix in the first packet and
 the span within 357 transport packets, including tables and padding.
 Then an interrupted picture can be held back without losing its predecessor.
@@ -237,16 +239,100 @@ pixels. Missing utilities or unavailable hardware require review.
 It cannot establish firewall reachability, conditional SSH policy, backup
 quality, actual UPS runtime, camera readiness or inference throughput.
 
+## Picture and packet inputs
+
+`serve` accepts one video track per connection. Select the format in
+that camera's configuration. The [instance override](#source-clocks)
+lets cameras share storage settings while using different inputs.
+The recorder has no access to the camera network. A trusted local producer
+must establish the source identity, obtain authorized video and supply
+timing before it writes to `source.sock`. Keep preview frames, synthesized
+slates, audio, other cameras and credentials off this socket.
+
+For all three new formats, send the optional clock header described below
+first. Then send a little-endian 32-bit picture duration in 90 kHz ticks
+once per connection. Supported steps are 9000, 6006, 6000, 3600, 3003 and
+3000. Require a fixed cadence, no B pictures, a single active set of
+decoder parameters and regular independent pictures. Argus refreshes
+the MP4 initialization on an observed parameter change and resumes at
+independent video. Multiple simultaneous parameter sets are unsupported.
+Never round a jittery source, number
+received frames consecutively to hide losses or assign receipt time as
+capture time. Reconnect on a source restart or profile change.
+
+### Complete pictures
+
+Use `h264` or `hevc` when the source already identifies complete compressed
+pictures. For each picture send a nonnegative, unwrapped local PTS in
+90 kHz ticks (64 bits, up to signed 64-bit range), then the original
+byte length (32 bits), then exactly one Annex B access unit. Both integers
+are little-endian. The picture limit including headers is 4 MiB.
+Supply in-band SPS and PPS at the first usable IDR, plus VPS for HEVC.
+HEVC clean random access pictures also work in the no-reordering profile.
+
+In Python, the on-wire representation after the optional clock header is
+
+```python
+sock.sendall(struct.pack("<I", step))
+for pts, declared_size, picture in source:
+    if len(picture) != declared_size:
+        raise ValueError("incomplete source picture")
+    sock.sendall(struct.pack("<QI", pts, declared_size))
+    sock.sendall(picture)
+```
+
+Obtain the length from the original trusted boundary. If a producer has
+already emitted a length and cannot finish that picture, close the
+connection immediately. If it discovers damage before sending, omit the
+whole picture and preserve the next picture's original PTS. Measuring
+bytes after a relay has silently truncated a picture cannot detect the cut.
+
+### Ordered H.264 RTP
+
+Use `rtp_h264` for one negotiated 90 kHz video track **before**
+depacketization. The receiver owns authentication, decryption, jitter
+buffering, retransmission repair and removal of non-media tracks. Keep the
+original media sequence numbers and marker bits. Send the session fields
+once, immediately after the step, with no alignment padding. Then use
+[RFC 4571](https://www.rfc-editor.org/rfc/rfc4571#section-2) lengths.
+
+```python
+sock.sendall(struct.pack("<IIIBHQ", step, ssrc, base_rtp_timestamp,
+                         payload_type, expected_first_sequence, local_pts_at_base))
+for packet in ordered_video:
+    sock.sendall(struct.pack("!H", len(packet)) + packet)
+```
+
+The base is a 32-bit RTP timestamp mapped to a nonnegative 64-bit local
+PTS in ticks. Supply the expected first 16-bit media sequence number
+from the trusted receiver. Anchoring blindly to the first surviving
+packet can conceal startup loss. Use dynamic payload types 96–127 and
+[RFC 6184](https://www.rfc-editor.org/rfc/rfc6184#section-5) single NAL,
+STAP-A or FU-A packets in decoding order. Exclude RTSP interleaving
+headers, RTCP, SRTP, RTX and FEC. A change of track requires a new
+connection. This input expects in-band configuration. If parameter
+sets exist only in session metadata, the producer must validate and
+assemble complete pictures with the matching headers. Use `h264` for
+that case.
+
+The recorder logs `rtp_loss`, `source_gap`, `source_wait` and
+`source_resume` as applicable. It closes the usable prefix before a gap
+and waits for independent video. Missing packets can make an entire
+prediction chain unusable. A partial final picture or RTP record ends the
+session with an error after draining the prefix. Query the archive for
+actual coverage. Neither an empty queue nor a healthy connection proves
+that video existed before the receiver. See the [loss tests](../benchmarks/phase49.md).
+
 ## Source clocks
 
-Use one clock per camera directory. With `media` the producer sends raw
-188-byte MPEG-TS packets on every connection. It must maintain one time
+Use one clock per camera directory. With `media` the producer starts with
+the configured media format on every connection. It must maintain one time
 origin across reconnects. The recorder has no UTC mapping for this input.
 
 With `unix_ms` the producer starts **each** connection with exactly 16
 bytes. Send ASCII `ARGUS01` and a newline, followed by eight bytes
 representing a positive little-endian unsigned Unix millisecond value.
-Then send TS packets. For example, a synthetic producer can write
+Then send the configured format. For MPEG-TS a synthetic producer can write
 `b"ARGUS01\n" + struct.pack("<Q", epoch_ms) + transport`. A new origin
 requires a new connection. Send the complete header within `idle_ms`.
 

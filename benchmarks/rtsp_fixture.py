@@ -9,13 +9,13 @@ import subprocess as sp
 from media import FF
 
 
-def generate(path, *, size="160x96", fps=10, duration=4.2):
+def generate(path, *, size="160x96", fps=10, duration=4.2, crf=23):
     # Short slices fit one RTP datagram. The default includes two extra
     # pictures so the UDP client can flush at the 40-picture boundary.
     sp.run(FF + [
         "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={fps}:duration={duration}",
         "-threads", "1", "-c:v", "libx264", "-bf", "0", "-g", str(round(2 * fps)),
-        "-sc_threshold", "0", "-force_key_frames", "0,1,3",
+        "-sc_threshold", "0", "-force_key_frames", "0,1,3", "-crf", str(crf),
         "-x264-params", "repeat-headers=1:aud=1:slice-max-size=1050", path,
     ], check=True, timeout=15)
     frames = []

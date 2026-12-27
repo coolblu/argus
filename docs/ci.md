@@ -50,7 +50,10 @@ Disconnect the guest NIC. Keep loopback enabled for synthetic RTSP over
 TCP and UDP, along with private Unix sockets for the recorder. The checks
 run formatting, Clippy, Rust tests with and without the archive feature,
 documentation, commissioning and migration policy, actual decoded playback,
-and offline vision tests. The host checks use synthetic inputs in CI. They
+and offline vision tests. The [source tests](../benchmarks/test_source.py)
+exercise intact and interrupted H.264, HEVC and H.264 RTP through the
+private socket, archive and independent playback checks.
+The host checks use synthetic inputs in CI. They
 never consult the recorder's accounts, disks or devices.
 The [session suite](../benchmarks/sessions.md) also uses a synthetic
 HTTP lease server on loopback. [Retention tests](../benchmarks/evidence.md)

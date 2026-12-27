@@ -157,6 +157,19 @@ Consume the returned expiry, explicitly close a session and handle refusal
 to extend. Confirm actual power, wake behavior, event payloads and clip
 rights. A direct WebRTC media path can still depend on Google signaling.
 
+## Where to connect the home sources
+
+The [VM trials](../benchmarks/phase49.md) cover two points at which
+an authorized adapter can [hand off original video](debian.md#picture-and-packet-inputs).
+These are media contracts. The camera integrations still need to prove
+that the account, firmware and particular session supply each input.
+
+| Source | If available | Measure before calling it coverage |
+| --- | --- | --- |
+| Vivint outdoor pair | Select only the documented video track on an authorized direct or panel session. For compatible RTSP/TCP, preserve the negotiated H.264 RTP stream. | Time to first decodable picture, simultaneous app access, freezes and whether either path regenerates clocks or conceals loss. |
+| eufy T8170 pair | For a confirmed current P2P session or clip, preserve the producer's complete H.264 or HEVC access units and original times. | Gap from motion to first genuine picture, same-channel clip overlap, battery impact and any cached preview. Keep uncertain lead-in unknown. |
+| Ring wired doorbell and Nest battery | If authorized WebRTC offers the supported track, forward ordered original video RTP after session decryption and repair. | Actual media availability, first packet, sender clock, renewal gaps, entitlement and end of each lease. Leave outages unknown unless independent footage is available. |
+
 ## Boundary to validate next
 
 1. Keep the recorder isolated from vendor accounts. Later adapters should

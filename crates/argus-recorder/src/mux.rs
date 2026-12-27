@@ -1,7 +1,9 @@
 //! Copy the first video track without the `FFmpeg` CLI's discontinuity
 //! correction. Even with `-copyts` it can move a picture to the predicted
 //! next DTS at rollover, hiding a loss and shifting every later picture.
+mod rtp;
 mod transport;
+mod units;
 use av::format::context::{Output, StreamIo};
 use av::{Packet, Rational, codec, format};
 use ffmpeg_next as av;
@@ -12,6 +14,7 @@ use std::time::SystemTime;
 pub(super) const CLIP: &str = "stream.part";
 const CLOCK: Rational = Rational(1, 90_000);
 const WRAP: i64 = 1 << 33;
+const MAX_PICTURE: usize = 4 * 1024 * 1024;
 
 pub(super) fn payload(packet: &[u8; 188]) -> Option<&[u8]> {
     match packet[3] >> 4 {
@@ -96,11 +99,14 @@ fn file(name: &str) -> io::Result<Output> {
     Ok(format::output_to_stream(io, Some(name), Some("mp4"))?)
 }
 
-fn output(video: &format::stream::Stream<'_>, target: &Target, n: u64) -> io::Result<Movie> {
-    let id = video.parameters().id();
-    if video.time_base() != CLOCK || !matches!(id, codec::Id::H264 | codec::Id::HEVC) {
-        return Err(invalid("expected 90 kHz H.264 or HEVC video"));
-    }
+fn output(
+    params: codec::Parameters,
+    rate: Rational,
+    avg: Rational,
+    target: &Target,
+    n: u64,
+) -> io::Result<Movie> {
+    let id = params.id();
     let (mut out, segment) = match target {
         Target::Archive => (format::output_as("pipe:1", "mp4")?, None),
         Target::Clip => (file(CLIP)?, None),
@@ -111,15 +117,15 @@ fn output(video: &format::stream::Stream<'_>, target: &Target, n: u64) -> io::Re
     };
     // A TS codec tag is invalid in MP4. Use the codec option to clear
     // it when copying the headers. No packets go through this context.
-    let ctx = codec::context::Context::from_parameters(video.parameters())?;
+    let ctx = codec::context::Context::from_parameters(params)?;
     let mut options = av::Dictionary::new();
     options.set("codec_tag", "0");
     options.set("threads", "1");
     let opened = ctx.decoder().open_as_with(av::decoder::find(id), options)?;
     let mut track = out.add_stream_with(&opened)?;
     track.set_time_base(CLOCK);
-    track.set_avg_frame_rate(video.avg_frame_rate());
-    track.set_rate(video.rate());
+    track.set_avg_frame_rate(avg);
+    track.set_rate(rate);
 
     let mut options = av::Dictionary::new();
     options.set("movie_timescale", "90000");
@@ -177,7 +183,17 @@ impl Clock {
     }
 }
 
+fn epoch(ms: &str) -> io::Result<i64> {
+    ms.parse::<i64>()
+        .ok()
+        .filter(|ms| *ms >= 0)
+        .and_then(|ms| ms.checked_mul(90))
+        .ok_or_else(|| invalid("invalid source clock"))
+}
+
 pub(super) fn run(args: &[String]) -> io::Result<()> {
+    av::init()?;
+    av::log::set_level(av::log::Level::Error);
     let (target, offset) = match args {
         [mode] if mode == "clip" => (Target::Clip, 0),
         [mode, seconds] if mode == "segments" => {
@@ -193,15 +209,8 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
                 .as_nanos();
             (Target::Segments { interval, prefix }, 0)
         }
-        [epoch_ms] => {
-            let offset = epoch_ms
-                .parse::<i64>()
-                .ok()
-                .filter(|ms| *ms >= 0)
-                .and_then(|ms| ms.checked_mul(90))
-                .ok_or_else(|| invalid("invalid source clock"))?;
-            (Target::Archive, offset)
-        }
+        [ms] => (Target::Archive, epoch(ms)?),
+        [ms, format] => return units::record(format, epoch(ms)?),
         _ => return Err(invalid("invalid mux worker arguments")),
     };
     copy(&target, offset)
@@ -212,8 +221,6 @@ fn copy(target: &Target, offset: i64) -> io::Result<()> {
         offset,
         previous: None,
     };
-    av::init()?;
-    av::log::set_level(av::log::Level::Error);
     let mut transport = transport::Tracker::default();
     let mut input = transport.open()?;
     let video = input
@@ -221,6 +228,11 @@ fn copy(target: &Target, offset: i64) -> io::Result<()> {
         .find(|s| s.parameters().medium() == av::media::Type::Video)
         .ok_or_else(|| invalid("missing video"))?;
     let index = video.index();
+    if video.time_base() != CLOCK
+        || !matches!(video.parameters().id(), codec::Id::H264 | codec::Id::HEVC)
+    {
+        return Err(invalid("expected 90 kHz H.264 or HEVC video"));
+    }
     let pid = u16::try_from(video.id())
         .ok()
         .filter(|id| *id < 8191)
@@ -272,7 +284,13 @@ fn copy(target: &Target, offset: i64) -> io::Result<()> {
             let stream = input
                 .stream(index)
                 .ok_or_else(|| invalid("missing video"))?;
-            movie = Some(output(&stream, target, number)?);
+            movie = Some(output(
+                stream.parameters(),
+                stream.rate(),
+                stream.avg_frame_rate(),
+                target,
+                number,
+            )?);
             number += 1;
         }
         let Some(current) = &mut movie else {

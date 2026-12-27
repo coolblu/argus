@@ -22,6 +22,7 @@ python=${PYTHON:-target/vision-test/bin/python}
 cargo build --locked -p argus-recorder --features archive
 export ARGUS_RECORDER="${CARGO_TARGET_DIR:-target}/debug/argus-recorder"
 "$python" -B benchmarks/test_ingest.py -v
+"$python" -B benchmarks/test_source.py -v
 "$python" -B benchmarks/test_feed.py -v
 "$python" -B benchmarks/test_sessions.py -v
 "$python" -B benchmarks/test_evidence.py -v

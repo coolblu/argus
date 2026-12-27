@@ -1,5 +1,6 @@
 # Reproduce the VM media experiments
 
+See [Phase 4.9](phase49.md) for picture boundaries and packet loss before recording.
 See [Phase 4.8](phase48.md) for exact timestamps, recovery per camera
 and sharing verification pictures with local analysis.
 See [Phase 4.7](phase47.md) for source clocks, integrity and retention.

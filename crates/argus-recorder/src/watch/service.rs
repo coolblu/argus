@@ -61,6 +61,7 @@ pub(crate) struct Config {
     idle: Duration,
     fragments: usize,
     clock: SourceClock,
+    source_format: Option<&'static str>,
 }
 
 impl Config {
@@ -112,6 +113,13 @@ impl Config {
             None | Some("media") => SourceClock::Media,
             _ => return Err(bad("invalid source_clock")),
         };
+        let source_format = match fields.remove("source_format") {
+            None | Some("mpegts") => None,
+            Some("h264") => Some("h264"),
+            Some("hevc") => Some("hevc"),
+            Some("rtp_h264") => Some("rtp_h264"),
+            _ => return Err(bad("invalid source_format")),
+        };
         if !fields.is_empty() {
             return Err(bad("unknown recorder setting"));
         }
@@ -122,6 +130,7 @@ impl Config {
             idle: Duration::from_millis(idle),
             fragments,
             clock,
+            source_format,
         })
     }
 
@@ -220,6 +229,7 @@ impl Config {
         }
         let settings = Settings {
             idle: self.idle,
+            source_format: self.source_format,
             fragments: Some(self.fragments),
             monitor: Some(Monitor {
                 lost,
@@ -647,6 +657,7 @@ fn capacity_requires_writable_blocks_and_inodes() -> io::Result<()> {
         idle: Duration::from_secs(10),
         fragments: 60,
         clock: SourceClock::Media,
+        source_format: None,
     };
     let mut stat = fstatvfs(File::open(std::env::temp_dir())?)?;
     stat.f_blocks = 10;
@@ -685,6 +696,7 @@ fn retry_requires_space_for_a_complete_refused_fragment() -> io::Result<()> {
             idle: Duration::from_secs(10),
             fragments: 60,
             clock: SourceClock::Media,
+            source_format: None,
         },
     };
     monitor.headroom(0)?;

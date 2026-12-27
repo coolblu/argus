@@ -29,6 +29,7 @@ const STAGE: &str = ".capture-watch";
 
 struct Settings {
     idle: Duration,
+    source_format: Option<&'static str>,
     reserve: u64,
     queue: usize,
     segment_secs: u64,
@@ -43,6 +44,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             idle: Duration::from_secs(10),
+            source_format: None,
             reserve: 512 << 20,
             queue: 8,
             segment_secs: 2,
@@ -234,6 +236,7 @@ fn run_configured(dir: &Path, socket: &Path, cfg: &Settings) -> io::Result<()> {
                             stream,
                             fragments,
                             cfg.idle,
+                            cfg.source_format,
                             &stop,
                             |input, feed, mux| {
                                 pump(input, feed, cfg, &stage, &stop, mux, || Ok(()))
@@ -549,6 +552,14 @@ fn pump(
             Ok(n) => {
                 if let Some(left) = &mut remaining {
                     *left -= n;
+                }
+                if cfg.source_format.is_some() {
+                    // The mux worker admits only complete pictures. Do not
+                    // apply TS alignment to length-delimited records.
+                    feed.write_all(&buf[..n])?;
+                    forwarded = true;
+                    received = Instant::now();
+                    continue;
                 }
                 let total = remainder + n;
                 let (packets, _) = buf[..total].as_chunks::<188>();

@@ -398,7 +398,7 @@ pub(crate) enum SourceClock {
     UnixMs,
 }
 
-// A timed producer maps the zero of a connection's local TS clock to
+// A timed producer maps the zero of a connection's local media clock to
 // Unix milliseconds. Apply this offset on MP4 output, after the 33-bit
 // transport clock. Never guess from receipt time or scan media for a header.
 fn origin(input: &mut UnixStream, idle: Duration, stop: &AtomicBool) -> io::Result<u64> {
@@ -437,6 +437,7 @@ pub(super) fn capture(
     mut input: UnixStream,
     limit: usize,
     idle: Duration,
+    source_format: Option<&str>,
     stop: &AtomicBool,
     pump: impl FnOnce(&mut UnixStream, &mut MuxInput<'_>, &mut Child) -> io::Result<bool>,
 ) -> io::Result<()> {
@@ -454,6 +455,7 @@ pub(super) fn capture(
     let mut mux = Command::new(std::env::current_exe()?)
         .arg("mux-worker90k")
         .arg(epoch_ms.to_string())
+        .args(source_format)
         .stdin(Stdio::from(OwnedFd::from(peer)))
         .stdout(Stdio::piped())
         .spawn()?;

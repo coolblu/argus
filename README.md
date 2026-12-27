@@ -7,7 +7,7 @@ feeds. There is no vendor adapter, inference service or web server yet.
 
 - [Run an isolated Debian recorder](docs/debian.md) and check its storage and readiness.
 - [Consume verified pictures](docs/analysis.md) and resume unfinished analysis per camera.
-- [Inspect the VM results](benchmarks/phase48.md) for timing, recovery and decode reuse.
+- [Choose a source format](docs/debian.md#picture-and-packet-inputs) and [inspect the VM loss tests](benchmarks/phase49.md).
 - [Compare camera integration paths](docs/camera-research.md) and outstanding device tests.
 
 ## Record and play a synthetic stream
@@ -395,7 +395,8 @@ It reuses the verification decode from `serve` and reconciles incomplete
 work against the camera's own archive. Keep the model's outputs separate
 from recorder coverage.
 
-See [Phase 4.8 exact timing and per-camera recovery](benchmarks/phase48.md),
+See [Phase 4.9 home video ingest](benchmarks/phase49.md),
+[Phase 4.8 exact timing and per-camera recovery](benchmarks/phase48.md),
 [Phase 4.7 clocks, integrity and retention](benchmarks/phase47.md),
 [Phase 4.6 service and transport tests](benchmarks/phase46.md),
 [Phase 4.5 home capture, replay and detection tests](benchmarks/phase45.md),
