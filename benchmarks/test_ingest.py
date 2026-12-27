@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import resource
 import select
+import signal
 import socket
 import sqlite3
 import struct
@@ -17,6 +18,7 @@ import time
 import unittest
 import zlib
 
+from archive_faults import child_muxers
 from media import FF, ROOT, fixture, pictures
 from rtsp_fixture import generate, pull
 from watch import fragment_pictures
@@ -53,11 +55,11 @@ class IngestFixture(unittest.TestCase):
         self.listener.bind(str(self.runtime / "source.sock"))
         self.listener.listen()
 
-    def start(self, idle=10000, settings="", *, env=None, stdout=sp.DEVNULL, stderr=sp.PIPE):
+    def start(self, idle=10000, settings="", *, stdout=sp.DEVNULL, stderr=sp.PIPE):
         self.config.write_text("volume_id=fixture\nreserve_mib=1\nmax_used_mib=1099511627776\n"
                                f"archive_fragments=2\nidle_ms={idle}\n{settings}")
         self.worker = sp.Popen([RECORDER, "serve", "alpha", self.config, self.camera.parent,
-                                self.runtime.parent], stdout=stdout, stderr=stderr, env=env)
+                                self.runtime.parent], stdout=stdout, stderr=stderr)
         self.addCleanup(self.stop)
         self.connection = self.listener.accept()[0]
         self.addCleanup(self.connection.close)
@@ -168,11 +170,24 @@ class Ingest(IngestFixture):
                 self.assertEqual(query.returncode, 1, query.stderr)
                 self.assertEqual(query.stdout, b"unknown 0..2000 ms\n" if mode == "verify" else b"")
 
-    def test_muxer_exit_during_a_pause_reconnects_before_source_timeout(self):
-        (self.runtime / "ffmpeg").symlink_to("/bin/false")
-        self.start(idle=10000, env=dict(os.environ, PATH=str(self.runtime)))
+    def kill_muxer(self):
+        self.start()
         self.connection.settimeout(3)
         self.connection.sendall(b"\x47" + bytes(187))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            for child in child_muxers(self.worker.pid):
+                with os.fdopen(os.pidfd_open(child), "rb") as handle:
+                    proc = Path(f"/proc/{child}")
+                    self.assertTrue((proc / "exe").samefile(RECORDER))
+                    self.assertIn(f"PPid:\t{self.worker.pid}\n", (proc / "status").read_text())
+                    signal.pidfd_send_signal(handle.fileno(), signal.SIGKILL)
+                    self.assertTrue(select.select([handle], [], [], 3)[0])
+                    return
+        self.fail("muxer did not start")
+
+    def test_muxer_exit_during_a_pause_reconnects_before_source_timeout(self):
+        self.kill_muxer()
         self.assertEqual(self.connection.recv(1), b"")
         self.reconnect()
         self.assert_no_commit()
@@ -256,9 +271,7 @@ class Ingest(IngestFixture):
 
     def test_dead_muxer_must_release_the_source_without_waiting_for_idle(self):
         # Keep sending past socket capacity after the child closes stdin.
-        (self.runtime / "ffmpeg").symlink_to("/bin/false")
-        self.start(idle=10000, env=dict(os.environ, PATH=str(self.runtime)))
-        self.connection.settimeout(3)
+        self.kill_muxer()
         with self.assertRaises((ConnectionResetError, BrokenPipeError)):
             self.connection.sendall((b"\x47" + bytes(187)) * 10000)
         self.reconnect()
@@ -273,6 +286,55 @@ class Ingest(IngestFixture):
         a = epoch + 95_442_000
         self.assert_archive(a+4000, [(a, a+1000, 0), (a+1000, a+3000, 10),
                                      (a+3000, a+4000, 30)], [f"unknown 0..{a} ms"])
+
+    def test_wrap_during_stream_discovery_preserves_the_first_group(self):
+        # Early rollover can clear the demuxer's DTS on the next three
+        # pictures even though their presentation timestamps are intact.
+        start = 95_443_318
+        self.start()
+        pull(self.frames[:40], self.connection, start_ms=start).check_returncode()
+        self.assert_archive(start+4000, [(start, start+1000, 0), (start+1000, start+3000, 10),
+                                         (start+3000, start+4000, 30)],
+                            [f"unknown 0..{start} ms"])
+
+    def test_out_of_range_mov_jump_cannot_be_rewritten_as_one_tick(self):
+        # The MP4 muxer can move a last, single-picture group to the
+        # previous DTS plus one tick if the gap reaches INT_MAX.
+        clip = sp.check_output(FF + [
+            "-framerate", "10", "-i", self.video, "-frames:v", "11", "-c:v", "copy",
+            "-bsf:v", "setts=ts='N*9000+eq(N,10)*(2147483647-9000)':time_base=1/90000:duration=9000",
+            "-mpegts_copyts", "1", "-f", "mpegts", "-",
+        ], timeout=10)
+        pts = json.loads(sp.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "packet=pts", "-of", "json", "-",
+        ], input=clip, timeout=10))["packets"]
+        self.assertEqual([p["pts"] for p in pts], [i*9000 for i in range(10)] + [81000+2147483647])
+        self.start()
+        self.connection.sendall(clip)
+        self.assert_archive(2147573647, [(0, 90000, 0)],
+                            ["unknown 90000..2147573647 ticks90k"], exact=True)
+
+    def test_local_pts_wrap_keeps_a_missing_picture_unknown(self):
+        # The last P picture is missing before an IDR at wire tick 28.
+        # Guessing one interval across the wrap moves all later pictures early.
+        first_ms = 95_440_718
+        frames = self.frames[:40]
+        frames[29] = []
+        clip = pull(frames, sp.PIPE, start_ms=first_ms)
+        clip.check_returncode()
+        packets = json.loads(sp.check_output([
+            "ffprobe", "-v", "error", "-correct_ts_overflow", "0", "-show_entries", "packet=pts",
+            "-of", "json", "-f", "mpegts", "-",
+        ], input=clip.stdout, timeout=10))["packets"]
+        self.assertEqual([p["pts"] for p in packets],
+                         [((first_ms + i*100)*90) % (1 << 33) for i in range(40) if i != 29])
+        epoch = 1_750_000_000_000
+        self.start(settings=UNIX)
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch) + clip.stdout)
+        a = (epoch + first_ms)*90
+        self.assert_archive(a+360000, [(a, a+90000, 0), (a+270000, a+360000, 30)],
+                            [f"unknown 0..{a} ticks90k", f"unknown {a+90000}..{a+270000} ticks90k"],
+                            exact=True)
 
     def test_timed_reconnect_preserves_the_residual_tick_and_one_missing_picture(self):
         source = self.runtime / "restart.h264"
@@ -439,13 +501,7 @@ class Ingest(IngestFixture):
             self.assertEqual((tables[:3], tables[188:191]), (b"\x47\x40\x00", b"\x47\x50\x00"))
             self.assertGreater(int(packets[n+1]["pos"]) - pos, 188)
             stream[pos-376:pos+188] = data[pos:pos+188] + tables
-        # Playback cannot tell us if the muxer also got the other PIDs.
-        relay = self.runtime / "ffmpeg"
-        relay.write_text('#!/bin/sh\nPATH="$ORIGINAL_PATH"\ntee -a "$MUX_INPUT" | ffmpeg "$@"\n')
-        relay.chmod(0o700)
-        saved = self.runtime / "mux-input.ts"
-        self.start(env=dict(os.environ, PATH=str(self.runtime), ORIGINAL_PATH=os.environ["PATH"],
-                            MUX_INPUT=str(saved)))
+        self.start()
         cut = int(packets[30]["pos"])
         # An adaptation-only packet keeps the video's continuity counter.
         header = (0x47, data[cut+1] & 31, data[cut+2], 0x20 | (data[cut+3] & 15))
@@ -453,9 +509,31 @@ class Ingest(IngestFixture):
         # Enough null payload to falsely complete the picture if counted.
         count = (int(packets[31]["pos"]) - cut)//188
         stuffing = (b"\x47\x1f\xff\x10" + b"\xff"*184)*count
-        self.connection.sendall(stream[:cut+188] + padding + stuffing)
+        wire = stream[:cut+188] + padding + stuffing
+        self.connection.sendall(wire)
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10)], ["unknown 3000..4000 ms"])
         self.assertIn(b"incomplete video PES", self.errors)
+        # Playback cannot expose other PIDs. Run the same input through
+        # the shared packet pump with a tap on the standalone muxer.
+        relay = self.runtime / "ffmpeg"
+        relay.write_text('#!/bin/sh\nPATH="$ORIGINAL_PATH"\ntee -a "$MUX_INPUT" | ffmpeg "$@"\n')
+        relay.chmod(0o700)
+        saved = self.runtime / "mux-input.ts"
+        env = dict(os.environ, PATH=str(self.runtime), ORIGINAL_PATH=os.environ["PATH"],
+                   MUX_INPUT=str(saved))
+        cmd = [RECORDER, "watch", self.runtime / "clips", self.runtime / "source.sock"]
+        with sp.Popen(cmd, env=env, stdout=sp.DEVNULL, stderr=sp.PIPE) as tap:
+            try:
+                with self.listener.accept()[0] as connection:
+                    connection.sendall(wire)
+                with self.listener.accept()[0]:
+                    tap.terminate()
+                    _, errors = tap.communicate(timeout=10)
+                self.assertEqual(tap.returncode, 0, errors)
+                self.assertIn(b"incomplete video PES", errors)
+            finally:
+                if tap.poll() is None:
+                    tap.kill()
         self.assertEqual(saved.read_bytes(), stream[:cut-376] + data[cut-376:cut] + stuffing)
 
     def test_partial_hevc_picture_preserves_the_exact_59_picture_prefix(self):

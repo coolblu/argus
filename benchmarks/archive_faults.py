@@ -132,11 +132,13 @@ def slow_index(root):
 def child_muxers(parent):
     for status in Path('/proc').glob('[0-9]*/status'):
         try:
-            fields = dict(row.split(':',1) for row in status.read_text().splitlines())
+            if f'PPid:\t{parent}\n' not in status.read_text():
+                continue
+            command = (status.parent/'cmdline').read_bytes().split(b'\0')
+            if command[1:2] == [b'mux-worker90k']:
+                yield int(status.parent.name)
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
-        if int(fields['PPid']) == parent and fields['Name'].strip() == 'ffmpeg':
-            yield int(status.parent.name)
 
 
 def stalled_mux(root):

@@ -1,10 +1,10 @@
-//! Append-only fragmented MP4. The muxer owns codec and timestamp details.
+//! Append-only fragmented MP4.
 //! Only complete, independently decoded moof/mdat pairs enter coverage.
 mod analysis;
 mod decoder;
 mod feed;
 mod index;
-use super::media;
+mod mux;
 use crate::watch::service::Monitor;
 pub(crate) use analysis::Offer;
 pub(crate) use decoder::{Decoded, Pictures, worker};
@@ -12,6 +12,7 @@ use decoder::{Decoder, Request, Verdict};
 pub(crate) use feed::feed;
 pub(crate) use index::migrate;
 use index::open;
+pub(crate) use mux::mux;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::collections::VecDeque;
@@ -22,7 +23,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
@@ -350,7 +351,7 @@ fn origin(input: &mut UnixStream, idle: Duration, stop: &AtomicBool) -> io::Resu
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&header[8..]);
     let ms = u64::from_le_bytes(bytes);
-    // FFmpeg parses duration options in signed microseconds.
+    // The source clock must also fit the signed microsecond time base.
     if &header[..8] != b"ARGUS01\n" || ms == 0 || ms > i64::MAX.unsigned_abs() / 1000 {
         return Err(invalid("invalid source clock"));
     }
@@ -368,32 +369,18 @@ pub(super) fn capture(
     let timed = writer
         .monitor
         .is_some_and(|m| m.clock() == SourceClock::UnixMs);
-    let mut command = media::copy_video();
-    if timed {
-        let ms = origin(&mut input, idle, stop)?;
-        command.args(["-output_ts_offset", &format!("{ms}ms")]);
-    }
+    let epoch_ms = if timed {
+        origin(&mut input, idle, stop)?
+    } else {
+        0
+    };
     let (mut feed, peer) = UnixStream::pair()?;
-    let mut mux = command
-        .args([
-            "-movie_timescale",
-            "90000",
-            "-video_track_timescale",
-            "90000",
-            "-movflags",
-            "+frag_keyframe+delay_moov+default_base_moof+skip_trailer",
-            "-flush_packets",
-            "1",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ])
+    let mut mux = Command::new(std::env::current_exe()?)
+        .arg("mux-worker90k")
+        .arg(epoch_ms.to_string())
         .stdin(Stdio::from(OwnedFd::from(peer)))
         .stdout(Stdio::piped())
         .spawn()?;
-    // Command retains its copy of stdin. A dead muxer must wake the
-    // packet pump immediately, even with a long source idle timeout.
-    drop(command);
     let out = mux
         .stdout
         .take()
