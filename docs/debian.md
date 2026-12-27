@@ -196,13 +196,29 @@ survives a service restart, then disappears on reboot. Coordinate lifetimes
 and remove a stale producer socket only when no producer owns it.
 The [media contract](../README.md#experimental-linux-archive) requires a
 stable time origin, supported cadence and decodable independent GOPs.
-Where the producer permits it, use a single picture per PES and include
-the payload length. Keep the six-byte prefix in the first packet and
+Use a single picture per PES on a stable video PID. Include the
+length where possible. Keep the six-byte prefix in the first packet and
 the span within 357 transport packets, including tables and padding.
 Then an interrupted picture can be held back without losing its predecessor.
 Check packet continuity before remuxing. Changing the encoded frame rate
 to cover upstream losses can make missing footage appear continuous.
 Only the first video track is copied. Camera enrollment is separate.
+
+For FFmpeg producers, [`-omit_video_pes_length 0`](https://github.com/FFmpeg/FFmpeg/blob/n7.1.5/doc/muxers.texi#L3101-L3106)
+asks for explicit lengths. [The muxer still writes zero](https://github.com/FFmpeg/FFmpeg/blob/n7.1.5/libavformat/mpegtsenc.c#L1667-L1679)
+when the picture and headers exceed the 16-bit field. Check complete
+pictures before forwarding them, especially large keyframes. Verify a
+test interruption at the producer and at the local socket separately.
+A new length attached to previously damaged bytes cannot reveal the loss.
+
+If the journal reports a transport error, check the affected interval
+with `argus-recorder verify DIR --ticks90k START END`. Use [the camera's
+own clock](#source-clocks) for both endpoints.
+The service can start a separate file at a later clean keyframe on the
+same clock. It can report the earlier damage again when the connection
+closes. With no reliable earlier timestamp, reconnect using a trusted
+origin. A healthy service tells you that it can receive new footage.
+It cannot establish continuity of the preceding recording.
 
 ```sh
 sudo systemctl status argus-recorder@fixture.service
@@ -387,6 +403,14 @@ health check even when logs look quiet.
   exact interval around the outage. Keep model jobs and CI outside the
   recorder units. Reserve CPU, memory and storage headroom for capture
   and recovery across all cameras before increasing analysis load.
+- `verification queue full` means that camera has paused reads. A live
+  source may discard video while blocked. If a mux write times out during
+  this pause, the archive recorder waits up to 30 more seconds for a
+  writable socket, then retries only the unsent bytes. That write has
+  its own `idle_ms` allowance. A close overlapping a full queue also
+  gets 30 seconds beyond `idle_ms`. These are separate waits. Neither
+  extends the systemd stop deadline. If pressure recurs, reduce competing
+  load and check storage latency before restarting the recorder.
 - Enable only tested instances with `systemctl enable --now`. Drain the
   source, then `systemctl stop` each instance. SIGTERM goes to the
   supervisor first. Its drain is bounded by the service's 90-second

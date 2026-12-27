@@ -103,8 +103,9 @@ target/release/argus-recorder recover recordings/cam1
   that restarts its clock, `serve` also supports [explicit UTC origins](docs/debian.md#source-clocks)
   supplied by a trusted producer on each connection. The recorder cannot
   infer a camera's clock or compensate for its drift.
-  The fixtures use 188-byte packets, closed GOPs,
-  no B-frames and H.264 at 10 fps or HEVC at 15 fps. Both recording modes
+  Send 188-byte packets, one picture per video PES, a stable video PID
+  and closed GOPs without B-frames. The fixtures use square pixels,
+  H.264 at 10 fps or HEVC at 15 fps. Both recording modes
   accept constant 10, 15, 25 or 30 fps. Standalone clips require
   whole-millisecond boundaries. The Linux fragmented archive also accepts
   15000/1001 and 30000/1001 fps at exactly 6,006 and 3,003 ticks per
@@ -128,11 +129,17 @@ target/release/argus-recorder recover recordings/cam1
   file at risk in a crash. Keep the two-second default for short recovery windows.
 - The worker retries disconnected or idle sources with a delay of 100 ms to
   5 s. The default idle threshold is `--idle-ms 10000`. On idle timeout,
-  EOF or graceful stop, it drains the valid prefix. Loss of packet sync
-  ends the connection. An empty reconnect starts no muxer.
-- When producing TS, use one picture per video PES and declare its size
-  when possible (FFmpeg `-omit_video_pes_length 0`). The pump holds one
-  unfinished, explicitly sized video PES for up to 357 transport packets.
+  EOF or graceful stop, it attempts a bounded drain of the valid prefix.
+  Loss of packet sync ends the connection. An empty reconnect starts no muxer.
+- A transport error on the selected video stream can end a movie
+  without ending the connection. With an established clock the worker
+  can resume in a new file at a clean keyframe. Check verified coverage.
+  A damaged start, an ambiguous counter jump or a displaced parser
+  warning can also exclude intact pictures. Finite `record` fails
+  when it detects a transport error on the selected video.
+- Declare the PES size when possible (FFmpeg `-omit_video_pes_length 0`).
+  The pump holds one unfinished, explicitly sized video PES for up to
+  357 transport packets.
   Interleaved tables, stuffing, adaptation-only packets and other streams
   count toward this limit without contributing video bytes. The complete
   span goes to the muxer in order as soon as the picture is complete.
@@ -147,8 +154,10 @@ target/release/argus-recorder recover recordings/cam1
   logs a warning and blocks reads for that source. Producers that cannot
   pause may lose video. The worker logs verification delays of at least
   two seconds. Send SIGINT or SIGTERM to the supervisor alone. It samples
-  the number of bytes queued on the input socket once, drains that many
-  bytes, closes the muxer's input and waits for queued verification.
+  the number of bytes queued on the input socket once, attempts to
+  forward that many bytes, closes the muxer's input and waits for
+  queued verification. A write or close timeout can lose the unsaved
+  tail. Inspect the exit status and verify the final interval.
   A sender can keep running without extending the drain. Bytes arriving
   later, a signal to the entire process group, SIGKILL or power loss can
   still leave an unknown tail. An idle connection may have no video.

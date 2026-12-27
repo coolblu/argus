@@ -68,8 +68,11 @@ private footage and discard a truncated batch.
    camera, epoch, commit and PTS. An older result may arrive after a newer one.
 2. Send `ack EPOCH COMMIT PTS` or `ack EPOCH COMMIT PTS1 PTS2` with the
    exact archive epoch and each decimal timestamp in the original order.
-   Use single spaces and LF. Read `saved` before
-   requesting another batch. Close stdin between batches to stop.
+   Use single spaces and LF. Reply on the same feed that delivered the
+   pictures. Two pipelines processing the same batch can have identical
+   acknowledgment lines. Keep their pipes and receipt directories separate.
+   Read `saved` before requesting another batch. Close stdin between
+   batches to stop.
 3. If the pipe fails or the result is uncertain, restart with the same state.
    A crash between storing results and saving the receipt can repeat the batch.
    An incomplete or mismatched acknowledgment cannot retire it. The recorder
@@ -87,9 +90,14 @@ The recorder owns a nonblocking local socket. It allows up to three
 unacknowledged transport messages per camera. Each references a sealed
 Linux memory file. Receiving a file frees transport credit. Only the
 worker's complete acknowledgment advances the separate `receipts.sqlite`.
-A stalled or disconnected process cannot hold a recorder database
-transaction or block a producer send. An idle feed can still hold the
-picture it is processing. Three queued pairs plus one in progress can
+The feed releases its recording index snapshot before reading the
+receipt database. Waiting for a consumer to read pictures, run its
+models or acknowledge a result holds no database transaction. A stall
+inside the recording index scan itself can still delay that camera's
+checkpoint. Monitor free space and the size of its write-ahead log.
+
+An idle feed can still hold the picture it is processing.
+Three queued pairs plus one in progress can
 occupy roughly 95 MiB at 3840×2160. Budget separately for decoding,
 staging, replay and model memory. The transport bound assumes a
 cooperative peer that releases its files. Process PSS can miss unmapped
