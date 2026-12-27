@@ -6,6 +6,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use rustix::process::geteuid;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -148,34 +149,42 @@ impl Ledger {
         record.confirmed(Commit::after(&self.db, RECEIPTS, record.seq - 1)?)
     }
 
-    // Walk both primary keys together, releasing the two WAL snapshots at
-    // least every 256 records. Removed footage can leave extra receipts.
+    // Finish the archive read before touching the analysis disk. A stalled
+    // receipt lookup must not hold the recorder's WAL open.
     fn scan(&mut self, db: &Connection) -> io::Result<Option<Commit>> {
         let mut archive = db.prepare_cached(ARCHIVE).map_err(io::Error::other)?;
         let mut done = self.db.prepare_cached(RECEIPTS).map_err(io::Error::other)?;
-        let mut after = self.cursor;
-        'page: loop {
-            let mut commits = archive
-                .query_map([after], Commit::from_row)
-                .map_err(io::Error::other)?;
+        let mut page = VecDeque::new();
+        // Usually the very next commit needs work. Batch longer catch-ups.
+        let mut limit = 1;
+        loop {
+            if page.is_empty() {
+                let commits = archive
+                    .query_map([self.cursor], Commit::from_row)
+                    .map_err(io::Error::other)?;
+                for row in commits.take(limit) {
+                    page.push_back(row.map_err(io::Error::other)?);
+                }
+                limit = 256;
+            }
+            let Some(first) = page.front() else {
+                return Ok(None);
+            };
             let mut receipts = done
-                .query_map([after], Commit::from_row)
+                .query_map([first.seq - 1], Commit::from_row)
                 .map_err(io::Error::other)?;
-            for _ in 0..256 {
-                let Some(commit) = commits.next().transpose().map_err(io::Error::other)? else {
-                    return Ok(None);
-                };
+            while let Some(commit) = page.pop_front() {
                 let receipt = receipts.next().transpose().map_err(io::Error::other)?;
                 if receipt.as_ref().is_some_and(|r| r.seq < commit.seq) {
-                    after = commit.seq - 1;
-                    continue 'page;
+                    // Seek past receipts for retired footage on the next pass.
+                    page.push_front(commit);
+                    break;
                 }
                 if !commit.confirmed(receipt)? {
                     return Ok(Some(commit));
                 }
                 self.cursor = commit.seq;
             }
-            after = self.cursor;
         }
     }
 
@@ -434,5 +443,55 @@ pub(crate) fn feed(dir: &Path, state: &Path, runtime: Option<&Path>) -> io::Resu
         ledger.save(&record, &times, source, first == Some(record.seq))?;
         writeln!(out, "saved")?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn stalled_receipt_read_releases_the_recording_wal() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let root = std::env::temp_dir().join(format!("argus-wal-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    fs::create_dir(root.join("archive"))?;
+    fs::create_dir(root.join(".capture-watch"))?;
+    let writer = index::open(&root, None)?;
+    writer.busy_timeout(std::time::Duration::ZERO)?;
+    let first = Fragment::new(1, b"init", 4, b"body")?;
+    index::admit(&writer, &first, 0, 90)?;
+    let (db, _, epoch, edits) = reader(&root)?;
+    let mut ledger = Ledger::open(&root, &epoch, edits)?;
+
+    // Make SQLite pause only when stepping the receipt query. Use a
+    // separate locked table so both real databases remain in WAL mode.
+    let path = root.join("gate");
+    let gate = Connection::open(&path)?;
+    gate.execute_batch("CREATE TABLE hold(ok); INSERT INTO hold VALUES(1)")?;
+    ledger.db.execute(
+        "ATTACH ? AS gate",
+        [path.to_str().ok_or("invalid temp path")?],
+    )?;
+    ledger.db.execute_batch(
+        "CREATE TEMP VIEW completed AS
+         SELECT c.* FROM main.completed c CROSS JOIN gate.hold WHERE ok=1",
+    )?;
+    assert!(Commit::after(&ledger.db, RECEIPTS, 0)?.is_none());
+    let second = Fragment::new(2, b"init", 4, b"next")?;
+    let (seen, probe) = std::sync::mpsc::channel();
+    gate.execute_batch("BEGIN EXCLUSIVE")?;
+    ledger.db.busy_handler(Some(move |n| {
+        let checkpoint = || -> io::Result<i64> {
+            index::admit(&writer, &second, 90, 180)?;
+            writer
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(io::Error::other)
+        };
+        n == 0 && seen.send(checkpoint()).is_ok() && gate.execute_batch("ROLLBACK").is_ok()
+    }))?;
+    assert_eq!(ledger.scan(&db)?.map(|c| c.seq), Some(1));
+    let busy = probe.try_recv()??;
+    drop((db, ledger));
+    fs::remove_dir_all(root)?;
+    assert_eq!(busy, 0, "waiting on receipts pinned the recording WAL");
     Ok(())
 }
