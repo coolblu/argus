@@ -624,6 +624,49 @@ class Ingest(IngestFixture):
                                    (6000, 7000, 0), (7000, 7400, 10)],
                             ["unknown 4000..6000 ms", "unknown 7400..8000 ms"])
 
+    def test_paged_media_queries_keep_both_gaps_during_recovery(self):
+        archive = self.camera / "archive"
+        archive.mkdir()
+        pending = self.camera / ".capture-watch/1.pending"
+
+        def recover():
+            sp.run([RECORDER, "recover", self.camera], check=True, timeout=15, capture_output=True)
+
+        recover()
+        sp.run(FF + ["-f", "lavfi", "-i", "color=size=160x96:rate=30", "-frames:v", "171",
+                     "-c:v", "libx264", "-threads", "1", "-g", "1", "-bf", "0",
+                     "-movie_timescale", "90000", "-video_track_timescale", "90000",
+                     "-movflags", "+frag_keyframe+delay_moov+default_base_moof+skip_trailer",
+                     "-f", "mp4", pending], check=True, timeout=10)
+        recover()
+        times = [(i*3000, (i+1)*3000) for i in range(171)]
+        holes = [times[1], times[160]]
+        with closing(sqlite3.connect(archive / "index.sqlite")) as db:
+            for mode in ("coverage", "verify"):
+                db.execute("DELETE FROM fragments WHERE start90 IN (?,?)", [a for a, _ in holes])
+                db.commit()
+                pending.hardlink_to(archive / "1.mp4")
+                # A bounded output queue lets the reader start but cannot fit
+                # the first two pages. Recovery fills the earlier gap first.
+                cmd = [RECORDER, mode, self.camera, "--ticks90k", "0", "513000"]
+                sink, writer = socket.socketpair()
+                writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024)
+                with sp.Popen(cmd, stdout=writer) as query, sink, writer:
+                    writer.close()
+                    sink.settimeout(15)
+                    self.assertTrue(sink.recv(1, socket.MSG_PEEK))
+                    recover()
+                    self.assertEqual(db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+                    with sink.makefile("rb") as output:
+                        first = output.read().splitlines()
+                    self.assertEqual(query.wait(timeout=5), 0)
+                second = sp.check_output(cmd, timeout=15).splitlines()
+                with self.subTest(mode=mode):
+                    self.assertEqual([tuple(map(int, line.split()[-2:])) for line in second], times)
+                    self.assertEqual(first[-2:], [f"unknown {a}..{b} ticks90k".encode() for a, b in holes])
+                    self.assertEqual([tuple(map(int, line.split()[-2:])) for line in first[:-2]],
+                                     [span for span in times if span not in holes])
+
     def test_variable_cadence_is_unknown_until_next_independent_picture(self):
         self.start()
         pull(self.frames[:40], self.connection, shift=4500).check_returncode()

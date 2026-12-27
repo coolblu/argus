@@ -838,17 +838,20 @@ fn indexed(db: &Connection, window: Range<u64>, units: Units) -> io::Result<()> 
 
 // Release the SQLite read transaction before touching any media or pipe.
 // The complete order key keeps same-time replays across page boundaries.
+// A reconnect can append behind that key. Only include commits visible
+// when this request read its upper bound.
 fn page(
     db: &Connection,
     lo: u64,
     after: [u64; 4],
     until: [u64; 4],
+    through: u64,
 ) -> io::Result<Vec<(Fragment, Range<u64>)>> {
     let mut stmt = db
         .prepare_cached(
             "SELECT id,init,pos,len,crc,start90,end90 FROM fragments
          WHERE (start90,end90,id,pos) > (?1,?2,?3,?4)
-         AND (start90,end90,id,pos) <= (?5,?6,?7,?8) AND end90 > ?9
+         AND (start90,end90,id,pos) <= (?5,?6,?7,?8) AND end90 > ?9 AND commit_id <= ?10
          ORDER BY start90,end90,id,pos LIMIT 64",
         )
         .map_err(io::Error::other)?;
@@ -857,7 +860,7 @@ fn page(
     let rows = stmt
         .query_map(
             [
-                start, end, id, pos, last_start, last_end, last_id, last_pos, lo,
+                start, end, id, pos, last_start, last_end, last_id, last_pos, lo, through,
             ],
             |row| Ok((Fragment::from_row(row)?, row.get(5)?..row.get(6)?)),
         )
@@ -870,14 +873,15 @@ fn page(
 // copy before emitting pixels. A matching CRC alone cannot prove equality.
 fn review(dir: &Path, db: &Connection, window: &Range<u64>, units: Units) -> io::Result<()> {
     let Range { start, end } = *window;
-    let until = db
+    let (until, through): (_, u64) = db
         .prepare_cached(
-            "SELECT id,pos FROM fragments WHERE start90=? AND end90=?
+            "SELECT id,pos,(SELECT max(commit_id) FROM fragments)
+         FROM fragments WHERE start90=? AND end90=?
          ORDER BY id DESC,pos DESC LIMIT 1",
         )
         .map_err(io::Error::other)?
         .query_row([start, end], |row| {
-            Ok([start, end, row.get(0)?, row.get(1)?])
+            Ok(([start, end, row.get(0)?, row.get(1)?], row.get(2)?))
         })
         .optional()
         .map_err(io::Error::other)?
@@ -886,7 +890,7 @@ fn review(dir: &Path, db: &Connection, window: &Range<u64>, units: Units) -> io:
     let mut first = None;
     let mut after = [start, end, 0, 0];
     while after < until {
-        let rows = page(db, start, after, until)?;
+        let rows = page(db, start, after, until, through)?;
         if rows.is_empty() {
             return Err(invalid("incomplete review interval"));
         }
@@ -919,9 +923,10 @@ fn media_window(
     // A live recorder can append faster than a scrub decodes. Freeze its
     // upper key and maximum lookback together, before reading any media.
     let lo = window.start;
-    let (until, longest): ([u64; 4], u64) = db
+    let (until, longest, through): ([u64; 4], u64, u64) = db
         .prepare_cached(
-            "SELECT start90,end90,id,pos,(SELECT max(end90-start90) FROM fragments)
+            "SELECT start90,end90,id,pos,(SELECT max(end90-start90) FROM fragments),
+               (SELECT max(commit_id) FROM fragments)
          FROM fragments WHERE start90 < ?1 ORDER BY start90 DESC,end90 DESC,id DESC,pos DESC LIMIT 1",
         )
         .map_err(io::Error::other)?
@@ -929,11 +934,12 @@ fn media_window(
             Ok((
                 [row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?],
                 row.get(4)?,
+                row.get(5)?,
             ))
         })
         .optional()
         .map_err(io::Error::other)?
-        .unwrap_or(([0; 4], 0));
+        .unwrap_or(([0; 4], 0, 0));
     let mut after = [lo.saturating_sub(longest), 0, 0, 0];
     let mut spans: Vec<Range<u64>> = Vec::new();
     let mut damaged = false;
@@ -942,7 +948,7 @@ fn media_window(
     let mut interval = 0..0;
     let mut copies = VecDeque::new();
     while after < until {
-        let rows = page(db, lo, after, until)?;
+        let rows = page(db, lo, after, until, through)?;
         if rows.is_empty() {
             break;
         }

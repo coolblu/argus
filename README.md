@@ -278,12 +278,13 @@ receives a complete checked fragment through a private Linux memory file.
 A failed comparison against a vanished earlier copy leaves the intact
 copy visible and fails a scrub.
 
-Queries read up to 64 index entries at a time and release
-SQLite before opening media, decoding or printing results. They stop at
-the last eligible index key seen at the start and merge contiguous ranges
-in memory. Backfilled footage can still affect later pages. Scrub
-closed windows and repeat queries that overlap
-recovery or reconnects. A broad scrub still reads all selected bytes.
+Media queries read up to 64 index entries at a time and release
+SQLite before opening media, decoding or printing results. Each request
+takes its upper time key and latest commit ID together. Footage committed
+after that point, including earlier footage restored during recovery,
+becomes eligible on the next request. This fixes the set of entries for
+an append-only archive. Files can still change or disappear during reads.
+A broad scrub still reads all selected bytes.
 The index-only `history` command copies the matching disjoint ranges
 to a connection-local SQLite temp table before writing to stdout. Very
 fragmented replies can require temporary disk space. Checksums
