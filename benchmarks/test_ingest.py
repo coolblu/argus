@@ -274,6 +274,29 @@ class Ingest(IngestFixture):
         self.assert_archive(a+4000, [(a, a+1000, 0), (a+1000, a+3000, 10),
                                      (a+3000, a+4000, 30)], [f"unknown 0..{a} ms"])
 
+    def test_timed_reconnect_preserves_the_residual_tick_and_one_missing_picture(self):
+        source = self.runtime / "restart.h264"
+        generate(source, fps=15, duration=1)
+        self.reference = pictures(source, {})
+        epoch = 1_750_000_000_000
+        base = epoch * 90
+        self.start(settings=UNIX)
+        # FFmpeg rounds 11 and 344 us to 1 and 31 ticks. The first two
+        # connections touch exactly. One picture is missing before the third.
+        for i, (ms, us) in enumerate(((0, 11), (933, 344), (1933, 344))):
+            if i:
+                self.reconnect()
+            self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch + ms))
+            sp.run(FF + ["-framerate", "15", "-i", source, "-frames:v", "14", "-c:v", "copy",
+                         "-mpegts_copyts", "1", "-output_ts_offset", f"{us}us", "-f", "mpegts", "-"],
+                   stdout=self.connection, check=True, timeout=10)
+        self.assert_archive(
+            base+258001,
+            [(base+1, base+84001, 0), (base+84001, base+168001, 0), (base+174001, base+258001, 0)],
+            [f"unknown 0..{base+1} ticks90k", f"unknown {base+168001}..{base+174001} ticks90k"],
+            ticks=6000, exact=True,
+        )
+
     def test_new_clock_requires_a_new_connection_even_on_packet_boundary(self):
         epoch = 1_750_000_000_000
         parts = []
