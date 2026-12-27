@@ -12,10 +12,11 @@ feeds. There is no vendor adapter, inference service or web server yet.
 
 ## Record and play a synthetic stream
 
-Install [rustup](https://rustup.rs/), a C compiler, a linker and FFmpeg with the
-`libx264` encoder. On Ubuntu, install `build-essential` and `ffmpeg`. Run
-these commands from the repository root on Linux, macOS or WSL using a new
-output directory for each demo.
+Install [rustup](https://rustup.rs/) and FFmpeg with the `libx264` encoder.
+The recorder uses FFmpeg libraries even in the default build. On Debian 13
+install `build-essential ffmpeg pkg-config libclang-dev libavcodec-dev
+libavformat-dev libavutil-dev`. Run these commands from the repository root
+with a new output directory for each demo.
 
 ```sh
 cargo run --locked -p argus-recorder -- demo recordings
@@ -58,8 +59,9 @@ ffmpeg -v error -re -f lavfi -i testsrc2=size=640x360:rate=10:duration=4 \
 target/debug/argus-recorder verify recordings/second-camera 0 4000
 ```
 
-Rust supervises the processes. FFmpeg copies the encoded video into MP4
-without re-encoding. At EOF the recorder decodes the result and checks for
+An isolated Rust worker uses libavformat to copy compressed video into MP4.
+It counts 33-bit timestamp wraps before writing packets, including wraps
+before the first keyframe. At EOF the recorder runs FFmpeg to check for
 continuous frame timing. It publishes a verified clip with a hard link on the
 same filesystem, refusing to overwrite an existing clip. A crash can leave a
 hidden `.capture-*` directory that contributes no coverage. A later invocation
@@ -110,8 +112,15 @@ target/release/argus-recorder recover recordings/cam1
   builds. Older readers can reject these rates even with the same index
   version. Preserve original timing and gaps at the source. A producer
   that drops pictures and rewrites the clock can hide upstream losses.
-- FFmpeg copies the first video stream, targeting two seconds per cut at
-  keyframes. Each closed clip must decode independently with contiguous
+  Supply a PTS on every picture and matching DTS when present. Each
+  connection counts its own 33-bit wraps. [Start a new clock mapping](docs/debian.md#source-clocks)
+  on resets or long jumps.
+- The worker copies the first video stream, targeting two seconds per cut
+  at keyframes. Standalone `watch` can wait two more keyframes for a whole
+  millisecond boundary at 15 or 30 fps. Choose regularly spaced closed
+  keyframes and whole-millisecond starts and ends for this format. A
+  standalone clip with a fractional boundary stays unindexed. Use the
+  archive for exact ticks. Each closed clip must decode independently with contiguous
   timestamps. The verifier passes decoded frames by reference inside FFmpeg
   using `wrapped_avframe`. The benchmark separately compares pixel checksums.
   Set `--segment-seconds 8` to experiment with fewer files and decoder starts.
@@ -171,11 +180,9 @@ No database service is required.
 ## Experimental Linux archive
 
 The optional `archive` feature keeps a Rust verification process alive per
-camera and uses FFmpeg libraries for independent fragment decoding. Build
-it on Linux with procfs, a local filesystem supporting hard links and
-SQLite WAL, and matching FFmpeg headers. On Ubuntu install
-`libavcodec-dev libavformat-dev libavutil-dev libclang-dev pkg-config`
-in addition to the tools above. Use a fresh camera directory.
+camera and uses FFmpeg libraries for independent fragment decoding. Use
+Linux with procfs, a local filesystem supporting hard links and SQLite WAL,
+and a fresh camera directory.
 
 ```sh
 cargo build --release --locked --features archive

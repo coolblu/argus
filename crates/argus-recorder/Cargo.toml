@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 argus-timeline = { path = "../argus-timeline" }
+ffmpeg-next = { version = "=9.1.0", default-features = false, features = ["format"] }
 
 [lints]
 workspace = true
@@ -19,8 +20,7 @@ signal-hook = "0.3"
 rustix = { version = "1", features = ["process"] }
 
 [features]
-archive = ["dep:ffmpeg-next", "dep:crc32fast", "rustix/process", "rustix/stdio"]
+archive = ["dep:crc32fast", "rustix/process", "rustix/stdio"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ffmpeg-next = { version = "=9.1.0", optional = true, default-features = false, features = ["format"] }
 crc32fast = { version = "1.5", optional = true }

@@ -18,7 +18,7 @@ RestartPreventExitStatus=78
 RestartSec=2s
 RestartSteps=5
 RestartMaxDelaySec=1min
-# The supervisor closes FFmpeg's input and waits for the writer and verifier.
+# The supervisor closes the mux worker's input and waits for the writer and verifier.
 KillMode=mixed
 TimeoutStopSec=90s
 OOMPolicy=kill

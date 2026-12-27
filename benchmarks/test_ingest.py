@@ -292,7 +292,7 @@ class Ingest(IngestFixture):
         # pictures even though their presentation timestamps are intact.
         start = 95_443_318
         self.start()
-        pull(self.frames[:40], self.connection, start_ms=start).check_returncode()
+        self.connection.sendall(self.rollover_stream(start))
         self.assert_archive(start+4000, [(start, start+1000, 0), (start+1000, start+3000, 10),
                                          (start+3000, start+4000, 30)],
                             [f"unknown 0..{start} ms"])
@@ -314,12 +314,10 @@ class Ingest(IngestFixture):
         self.assert_archive(2147573647, [(0, 90000, 0)],
                             ["unknown 90000..2147573647 ticks90k"], exact=True)
 
-    def test_local_pts_wrap_keeps_a_missing_picture_unknown(self):
-        # The last P picture is missing before an IDR at wire tick 28.
-        # Guessing one interval across the wrap moves all later pictures early.
-        first_ms = 95_440_718
+    def rollover_stream(self, first_ms, absent=None):
         frames = self.frames[:40]
-        frames[29] = []
+        if absent is not None:
+            frames[absent] = []
         clip = pull(frames, sp.PIPE, start_ms=first_ms)
         clip.check_returncode()
         packets = json.loads(sp.check_output([
@@ -327,14 +325,104 @@ class Ingest(IngestFixture):
             "-of", "json", "-f", "mpegts", "-",
         ], input=clip.stdout, timeout=10))["packets"]
         self.assertEqual([p["pts"] for p in packets],
-                         [((first_ms + i*100)*90) % (1 << 33) for i in range(40) if i != 29])
+                         [((first_ms + i*100)*90) % (1 << 33) for i in range(40) if i != absent])
+        return clip.stdout
+
+    def test_local_pts_wrap_keeps_a_missing_picture_unknown(self):
+        # The last P picture is missing before an IDR at wire tick 28.
+        # Guessing one interval across the wrap moves all later pictures early.
+        first_ms = 95_440_718
+        wire = self.rollover_stream(first_ms, 29)
         epoch = 1_750_000_000_000
         self.start(settings=UNIX)
-        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch) + clip.stdout)
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch) + wire)
         a = (epoch + first_ms)*90
         self.assert_archive(a+360000, [(a, a+90000, 0), (a+270000, a+360000, 30)],
                             [f"unknown 0..{a} ticks90k", f"unknown {a+90000}..{a+270000} ticks90k"],
                             exact=True)
+
+    def watch_clips(self, wire, spans, gaps):
+        root = self.camera / "watch"
+        self.worker = sp.Popen([RECORDER, "watch", root, self.runtime / "source.sock"],
+                               stdout=sp.PIPE, stderr=sp.PIPE)
+        self.addCleanup(self.stop)
+        with self.listener.accept()[0] as conn:
+            conn.sendall(wire)
+        with self.listener.accept()[0]:
+            self.stop()
+        files = [root / f"hour-{a//3_600_000:06}/{a}-{b}.mp4" for a, b in spans]
+        self.assertEqual(sp.check_output(
+            [RECORDER, "coverage", root, str(spans[0][0]), str(spans[-1][1])],
+            text=True, timeout=10).splitlines(),
+            [f"clip {f.relative_to(root)}" for f in files] + gaps)
+        return [frame for path in files for frame in pictures(path, {})]
+
+    def check_standalone(self, start, absent=None):
+        wire = self.rollover_stream(start, absent)
+        expected = [(i, (start+i*100)*90) for i in range(40) if i != absent]
+
+        def check_frames(frames):
+            self.assertEqual(len(frames), len(expected))
+            for (pts, dt, size, crc), (i, tick) in zip(frames, expected, strict=True):
+                self.assertEqual((int(pts), int(dt)), (tick, 9000))
+                self.assertEqual((size, crc), self.reference[i][2:])
+
+        with self.subTest(mode="record"):
+            root = self.camera / "record"
+            result = sp.run([RECORDER, "record", root], input=wire, capture_output=True, timeout=15)
+            if absent is None:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                check_frames(pictures(root / f"{start}-{start+4000}.mp4", {}))
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"expected contiguous fixed-rate video", result.stderr)
+                self.assertEqual(list(root.iterdir()), [])
+
+        with self.subTest(mode="watch"):
+            # The two-second target lands at the next keyframe, at 3 s.
+            end = start + (2900 if absent is not None else 3000)
+            gaps = [] if absent is None else [f"unknown {end}..{start+3000} ms"]
+            check_frames(self.watch_clips(wire, [(start, end), (start+3000, start+4000)], gaps))
+
+    def test_standalone_rollover_keeps_a_gap_at_the_cut(self):
+        self.check_standalone(95_440_718, 29)
+
+    def test_standalone_early_rollover_preserves_every_picture(self):
+        self.check_standalone(95_443_318)
+
+    def check_schedule(self, gop, gap_ticks, spans, gaps, count=90):
+        path = self.runtime / "outage.ts"
+        sp.run(FF + [
+            "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=15:duration=6",
+            "-frames:v", str(count), "-c:v", "libx264", "-threads", "1", "-g", str(gop),
+            "-bf", "0", "-sc_threshold", "0", "-bsf:v",
+            f"setts=ts='N*6000+gte(N,30)*{gap_ticks}':time_base=1/90000:duration=6000",
+            "-mpegts_copyts", "1", "-omit_video_pes_length", "0", path,
+        ], check=True, timeout=10)
+        source = pictures(path, {})
+        self.assertEqual([int(t) for t, *_ in source],
+                         [i*6000 + (gap_ticks if i >= 30 else 0) for i in range(count)])
+        return self.watch_clips(path.read_bytes(), spans, gaps), source
+
+    def test_standalone_skips_elapsed_cuts_after_an_outage(self):
+        self.assertEqual(*self.check_schedule(5, 900000, [(0, 2000), (12000, 14000),
+                                                          (14000, 16000)], ["unknown 2000..12000 ms"]))
+
+    def test_standalone_waits_for_whole_milliseconds_after_a_short_outage(self):
+        # The first key past four seconds is at 4066 2/3 ms.
+        self.assertEqual(*self.check_schedule(5, 36000, [(0, 2000), (2400, 4400),
+                                                         (4400, 6400)], ["unknown 2000..2400 ms"]))
+
+    def test_standalone_fractional_gops_can_form_whole_clips(self):
+        # Only every third key has an integral millisecond timestamp.
+        self.assertEqual(*self.check_schedule(16, 0, [(0, 3200), (3200, 6000)], []))
+
+    def test_standalone_does_not_join_a_valid_prefix_to_a_fractional_restart(self):
+        # The IDR immediately after the loss cannot begin a whole-ms clip.
+        # The next key starts at 2400 ms and the last picture ends at 6 s.
+        actual, source = self.check_schedule(5, 6000, [(0, 2000), (2400, 4400), (4400, 6000)],
+                                             ["unknown 2000..2400 ms"], count=89)
+        self.assertEqual(actual, source[:30] + source[35:])
 
     def test_timed_reconnect_preserves_the_residual_tick_and_one_missing_picture(self):
         source = self.runtime / "restart.h264"
@@ -513,28 +601,6 @@ class Ingest(IngestFixture):
         self.connection.sendall(wire)
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10)], ["unknown 3000..4000 ms"])
         self.assertIn(b"incomplete video PES", self.errors)
-        # Playback cannot expose other PIDs. Run the same input through
-        # the shared packet pump with a tap on the standalone muxer.
-        relay = self.runtime / "ffmpeg"
-        relay.write_text('#!/bin/sh\nPATH="$ORIGINAL_PATH"\ntee -a "$MUX_INPUT" | ffmpeg "$@"\n')
-        relay.chmod(0o700)
-        saved = self.runtime / "mux-input.ts"
-        env = dict(os.environ, PATH=str(self.runtime), ORIGINAL_PATH=os.environ["PATH"],
-                   MUX_INPUT=str(saved))
-        cmd = [RECORDER, "watch", self.runtime / "clips", self.runtime / "source.sock"]
-        with sp.Popen(cmd, env=env, stdout=sp.DEVNULL, stderr=sp.PIPE) as tap:
-            try:
-                with self.listener.accept()[0] as connection:
-                    connection.sendall(wire)
-                with self.listener.accept()[0]:
-                    tap.terminate()
-                    _, errors = tap.communicate(timeout=10)
-                self.assertEqual(tap.returncode, 0, errors)
-                self.assertIn(b"incomplete video PES", errors)
-            finally:
-                if tap.poll() is None:
-                    tap.kill()
-        self.assertEqual(saved.read_bytes(), stream[:cut-376] + data[cut-376:cut] + stuffing)
 
     def test_partial_hevc_picture_preserves_the_exact_59_picture_prefix(self):
         path = self.runtime / "sized.ts"

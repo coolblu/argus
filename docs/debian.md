@@ -244,6 +244,15 @@ If the mapping is uncertain, keep the recording on an independent media
 timeline until the relationship is established. Requalify after clock
 resets, device sleep or firmware changes.
 
+Supply one presentation timestamp per picture. The supported streams
+have no reordering. A supplied decode timestamp must agree. The worker
+counts 33-bit wraps within a connection, including before the first keyframe.
+It rejects a repeated timestamp or a forward step of 2,147,483,647 ticks
+or more (about 6 h 38 min). The MP4 writer could otherwise rewrite a long
+jump as one tick. A reset near a wrap can look like forward progress.
+Reconnect with a fresh, trusted origin on a reset or extended pause.
+Raw media time cannot recover the number of wraps before a connection.
+
 When a producer knows the first picture's Unix timestamp in 90 kHz
 ticks, split it with integer division by 90. Send the quotient as the
 header's milliseconds and the remainder as the first local PTS. Add
@@ -370,6 +379,14 @@ health check even when logs look quiet.
   CPU and I/O, uses a 512 MiB memory high threshold and a 768 MiB cap.
   An OOM or crash can lose uncommitted video. A malformed configuration
   exits 78 and suppresses automatic restart. Inspect errors before restarting.
+- Scheduling weights cannot guarantee a decoder will run in time. A
+  verifier waits up to 15 seconds for a reply and can retry the same
+  checked bytes once in a fresh process. Two stalled decoders can take
+  down that camera's service. Check the instance journal for decoder
+  retries and restarts, then reconcile the pending media and check the
+  exact interval around the outage. Keep model jobs and CI outside the
+  recorder units. Reserve CPU, memory and storage headroom for capture
+  and recovery across all cameras before increasing analysis load.
 - Enable only tested instances with `systemctl enable --now`. Drain the
   source, then `systemctl stop` each instance. SIGTERM goes to the
   supervisor first. Its drain is bounded by the service's 90-second

@@ -3,7 +3,7 @@
 #[cfg(all(target_os = "linux", feature = "archive"))]
 pub(super) mod service;
 
-use crate::{catalog, media};
+use crate::catalog;
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl, statvfs};
 use signal_hook::{
@@ -15,14 +15,14 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, SyncSender, TrySendError},
 };
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 pub(super) const POLL: Duration = Duration::from_millis(100);
 const STAGE: &str = ".capture-watch";
@@ -436,8 +436,8 @@ impl Closures {
             }
             let file = stage.join(name);
             let ready = file.with_extension("ready");
-            // Only an explicit close event earns a recoverable name. An orphan
-            // FFmpeg may finish its open file after the supervisor dies.
+            // Only an explicit close event earns a recoverable name. A mux
+            // worker can finish its open file after the supervisor dies.
             fs::rename(&file, &ready)?;
             self.line.clear();
             match tx.try_send(ClosedClip {
@@ -666,7 +666,7 @@ pub(super) fn drain_mux(
             // Drain its final close records before returning the source error.
             let closed = progress();
             let forwarded = sent?;
-            // FFmpeg rejects an idle connection closed before its first packet.
+            // The muxer rejects an idle connection closed before its first packet.
             // Once given input, a mux failure must survive a concurrent stop.
             if !status.success() && (forwarded || !stop.load(Ordering::Relaxed)) {
                 return Err(io::Error::other(format!("muxer exited: {status}")));
@@ -683,38 +683,65 @@ pub(super) fn drain_mux(
 }
 
 fn start_mux(stage: &Path, cfg: &Settings) -> io::Result<(Child, UnixStream)> {
-    let nonce = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-
     // A private socket gives the writer a deadline and closes the muxer's
     // input on supervisor death, even if the upstream source is still live.
     let (feed, read_end) = UnixStream::pair()?;
-    let mux = media::copy_video()
+    let mux = Command::new(std::env::current_exe()?)
         .current_dir(stage)
-        .args([
-            "-f",
-            "segment",
-            "-segment_time",
-            &cfg.segment_secs.to_string(),
-        ])
-        .args([
-            "-segment_format",
-            "mp4",
-            "-segment_format_options",
-            "movie_timescale=90000:video_track_timescale=90000",
-        ])
-        .args([
-            "-segment_list_type",
-            "flat",
-            "-segment_list",
-            "pipe:1",
-            "-n",
-        ])
-        .arg(format!("{nonce}-%09d.part"))
+        .args(["mux-worker90k", "segments"])
+        .arg(cfg.segment_secs.to_string())
         .stdin(Stdio::from(OwnedFd::from(read_end)))
         .stdout(Stdio::piped())
         .spawn()?;
     Ok((mux, feed))
+}
+
+#[cfg(test)]
+#[test]
+fn cutoff_keeps_the_complete_video_and_interleaved_packets_in_wire_order() -> io::Result<()> {
+    let packet = |prefix: &[u8]| {
+        let mut bytes = [0xff; 188];
+        bytes[..prefix.len()].copy_from_slice(prefix);
+        bytes
+    };
+    // Each video PES needs two 184-byte payloads (6-byte prefix + 362).
+    let first = packet(&[0x47, 0x41, 0, 0x10, 0, 0, 1, 0xe0, 1, 0x6a, 0x80, 0, 0]);
+    let last = packet(&[0x47, 1, 0, 0x11]);
+    let mut cut = first;
+    cut[3] = 0x12;
+    let adaptation = packet(&[0x47, 1, 0, 0x22, 183, 0]);
+    let pat = packet(&[0x47, 0x40, 0, 0x10, 0, 0]);
+    let pmt = packet(&[0x47, 0x50, 0, 0x10, 0, 2]);
+    let null = packet(&[0x47, 0x1f, 0xff, 0x10]);
+    let (mut source, mut input) = UnixStream::pair()?;
+    source.write_all([first, null, last, cut, pat, adaptation, pmt, null].as_flattened())?;
+    drop(source);
+
+    // Video playback alone cannot reveal a lost or reordered table.
+    let (mut feed, read_end) = UnixStream::pair()?;
+    let mut sink = Command::new("cat")
+        .stdin(Stdio::from(OwnedFd::from(read_end)))
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = pump(
+        &mut input,
+        &mut feed,
+        &Settings {
+            reserve: 0,
+            ..Settings::default()
+        },
+        Path::new("."),
+        &AtomicBool::new(false),
+        &mut sink,
+        || Ok(()),
+    );
+    drop(feed);
+    let sent = sink.wait_with_output()?;
+    assert!(sent.status.success());
+    assert_eq!(
+        sent.stdout,
+        [first, null, last, pat, pmt, null].as_flattened()
+    );
+    assert!(result.is_err_and(|e| e.kind() == ErrorKind::InvalidData));
+    Ok(())
 }

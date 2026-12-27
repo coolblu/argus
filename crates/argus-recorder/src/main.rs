@@ -6,6 +6,7 @@ mod catalog;
 mod watch;
 
 mod media;
+mod mux;
 
 #[cfg(all(target_os = "linux", feature = "archive"))]
 mod archive;
@@ -44,10 +45,7 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
-        #[cfg(all(target_os = "linux", feature = "archive"))]
-        [action, epoch] if action == "mux-worker90k" => {
-            archive::mux(epoch.parse().map_err(io::Error::other)?)
-        }
+        [action, args @ ..] if action == "mux-worker90k" => mux::run(args),
         #[cfg(all(target_os = "linux", feature = "archive"))]
         [action, args @ ..] if action == "decode-worker90k" && args.len() <= 1 => {
             archive::worker(args.first().map(Path::new), false)

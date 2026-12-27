@@ -1,0 +1,256 @@
+//! Copy the first video track without the `FFmpeg` CLI's discontinuity
+//! correction. Even with `-copyts` it can move a picture to the predicted
+//! next DTS at rollover, hiding a loss and shifting every later picture.
+use av::format::context::{Output, StreamIo};
+use av::{Packet, Rational, codec, format};
+use ffmpeg_next as av;
+use std::fs::File;
+use std::io::{self, Write};
+use std::time::SystemTime;
+
+pub(super) const CLIP: &str = "stream.part";
+const CLOCK: Rational = Rational(1, 90_000);
+const WRAP: i64 = 1 << 33;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+enum Target {
+    Archive,
+    Clip,
+    Segments { interval: i64, prefix: u128 },
+}
+
+struct Movie {
+    out: Output,
+    segment: Option<String>,
+}
+
+#[derive(Default)]
+struct Cuts {
+    expected: Option<i64>,
+    target: Option<i64>,
+    deferred: u8,
+}
+
+impl Cuts {
+    fn start(&mut self, time: i64, packet: &Packet, interval: i64) -> bool {
+        // Never bridge an outage to wait for a better cut. The MP4 writer
+        // would extend the last sample across the gap, losing a valid clip.
+        if self.expected.is_some_and(|next| next != time) {
+            self.target = None;
+        }
+        self.expected = time
+            .checked_add(packet.duration())
+            .filter(|&end| end > time);
+        if !packet.is_key() || self.target.is_some_and(|cut| time < cut) {
+            return false;
+        }
+        // At 15 and 30 fps a fixed GOP with any whole-ms keys has one
+        // in every three. Bound the wait even for incompatible streams.
+        if self.target.is_some() && time % 90 != 0 && self.deferred < 2 {
+            self.deferred += 1;
+            return false;
+        }
+        self.deferred = 0;
+        let late = time - self.target.unwrap_or(time);
+        self.target = time
+            .checked_add(interval - late % interval)
+            .filter(|_| time % 90 == 0);
+        true
+    }
+}
+
+impl Movie {
+    fn close(mut self) -> io::Result<()> {
+        self.out.write_trailer()?;
+        drop(self.out);
+        if let Some(name) = self.segment {
+            // Only a closed segment may be marked ready by the supervisor.
+            writeln!(io::stdout().lock(), "{name}")?;
+        }
+        Ok(())
+    }
+}
+
+fn file(name: &str) -> io::Result<Output> {
+    let io = StreamIo::from_write_seek(File::create_new(name)?)?;
+    Ok(format::output_to_stream(io, Some(name), Some("mp4"))?)
+}
+
+fn output(video: &format::stream::Stream<'_>, target: &Target, n: u64) -> io::Result<Movie> {
+    let id = video.parameters().id();
+    if video.time_base() != CLOCK || !matches!(id, codec::Id::H264 | codec::Id::HEVC) {
+        return Err(invalid("expected 90 kHz H.264 or HEVC video"));
+    }
+    let (mut out, segment) = match target {
+        Target::Archive => (format::output_as("pipe:1", "mp4")?, None),
+        Target::Clip => (file(CLIP)?, None),
+        Target::Segments { prefix, .. } => {
+            let name = format!("{prefix}-{n:09}.part");
+            (file(&name)?, Some(name))
+        }
+    };
+    // A TS codec tag is invalid in MP4. Use the codec option to clear
+    // it when copying the headers. No packets go through this context.
+    let ctx = codec::context::Context::from_parameters(video.parameters())?;
+    let mut options = av::Dictionary::new();
+    options.set("codec_tag", "0");
+    options.set("threads", "1");
+    let opened = ctx.decoder().open_as_with(av::decoder::find(id), options)?;
+    let mut track = out.add_stream_with(&opened)?;
+    track.set_time_base(CLOCK);
+    track.set_avg_frame_rate(video.avg_frame_rate());
+    track.set_rate(video.rate());
+
+    let mut options = av::Dictionary::new();
+    options.set("movie_timescale", "90000");
+    options.set("video_track_timescale", "90000");
+    match target {
+        Target::Archive => options.set(
+            "movflags",
+            "+frag_keyframe+delay_moov+default_base_moof+skip_trailer",
+        ),
+        Target::Clip => options.set("movflags", "+faststart"),
+        Target::Segments { .. } => {}
+    }
+    options.set("flush_packets", "1");
+    if out.write_header_with(options)?.iter().next().is_some()
+        || out.stream(0).is_none_or(|s| s.time_base() != CLOCK)
+    {
+        return Err(invalid("unsupported MP4 settings"));
+    }
+    Ok(Movie { out, segment })
+}
+
+struct Clock {
+    offset: i64,
+    previous: Option<i64>,
+}
+
+impl Clock {
+    fn advance(&mut self, packet: &Packet) -> io::Result<i64> {
+        let raw = packet
+            .pts()
+            .ok_or_else(|| invalid("missing video timestamp"))?;
+        // The demuxer can clear DTS on an early rollover. This profile
+        // has no reordering, so a supplied DTS must agree with the PTS.
+        if packet.dts().is_some_and(|dts| dts != raw) || !(0..WRAP).contains(&raw) {
+            return Err(invalid("invalid or reordered video timestamp"));
+        }
+        // Count wraps even before the first keyframe. The MOV writer
+        // silently replaces a delta of INT_MAX or larger with one tick.
+        if let Some(last) = self.previous {
+            let step = (raw - last).rem_euclid(WRAP);
+            if !(1..i64::from(i32::MAX)).contains(&step) {
+                return Err(invalid("invalid or out-of-range video timestamp jump"));
+            }
+            if raw < last {
+                self.offset = self
+                    .offset
+                    .checked_add(WRAP)
+                    .ok_or_else(|| invalid("clock overflow"))?;
+            }
+        }
+        self.previous = Some(raw);
+        self.offset
+            .checked_add(raw)
+            .ok_or_else(|| invalid("clock overflow"))
+    }
+}
+
+pub(super) fn run(args: &[String]) -> io::Result<()> {
+    let (target, offset) = match args {
+        [mode] if mode == "clip" => (Target::Clip, 0),
+        [mode, seconds] if mode == "segments" => {
+            let interval = seconds
+                .parse::<i64>()
+                .ok()
+                .filter(|s| *s > 0)
+                .and_then(|s| s.checked_mul(90_000))
+                .ok_or_else(|| invalid("invalid segment duration"))?;
+            let prefix = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_nanos();
+            (Target::Segments { interval, prefix }, 0)
+        }
+        [epoch_ms] => {
+            let offset = epoch_ms
+                .parse::<i64>()
+                .ok()
+                .filter(|ms| *ms >= 0)
+                .and_then(|ms| ms.checked_mul(90))
+                .ok_or_else(|| invalid("invalid source clock"))?;
+            (Target::Archive, offset)
+        }
+        _ => return Err(invalid("invalid mux worker arguments")),
+    };
+    let mut clock = Clock {
+        offset,
+        previous: None,
+    };
+    av::init()?;
+    av::log::set_level(av::log::Level::Error);
+    let mut options = av::Dictionary::new();
+    options.set("protocol_whitelist", "pipe");
+    options.set("format_whitelist", "mpegts");
+    options.set("correct_ts_overflow", "0");
+    options.set("analyzeduration", "500000");
+    let mut input = format::input_with_dictionary("pipe:0", options)?;
+    let video = input
+        .streams()
+        .find(|s| s.parameters().medium() == av::media::Type::Video)
+        .ok_or_else(|| invalid("missing video"))?;
+    let index = video.index();
+    let mut movie: Option<Movie> = None;
+    let mut cuts = Cuts::default();
+    let mut number = 0;
+    let result = loop {
+        let mut packet = Packet::empty();
+        match packet.read(&mut input) {
+            Err(av::Error::Eof) => break Ok(()),
+            Err(e) => break Err(e.into()),
+            Ok(()) => {}
+        }
+        if packet.stream() != index {
+            continue;
+        }
+        if packet.is_corrupt() {
+            break Err(invalid("corrupt video packet"));
+        }
+        let time = match clock.advance(&packet) {
+            Ok(time) => time,
+            Err(e) => break Err(e),
+        };
+        let start = match target {
+            Target::Segments { interval, .. } => cuts.start(time, &packet, interval),
+            Target::Archive | Target::Clip => packet.is_key() && movie.is_none(),
+        };
+        if start {
+            if let Some(prior) = movie.take() {
+                prior.close()?;
+            }
+            let stream = input
+                .stream(index)
+                .ok_or_else(|| invalid("missing video"))?;
+            movie = Some(output(&stream, &target, number)?);
+            number += 1;
+        }
+        let Some(current) = &mut movie else {
+            continue;
+        };
+        packet.set_pts(Some(time));
+        packet.set_dts(Some(time));
+        packet.set_position(-1);
+        packet.set_stream(0);
+        packet.write_interleaved(&mut current.out)?;
+    };
+    // Flush the complete prefix on an input failure. The independent
+    // verifier decides which of those groups can be indexed.
+    if let Some(current) = movie {
+        current.close()?;
+    }
+    result
+}

@@ -28,9 +28,9 @@ pub(super) fn record(dir: &Path, input: impl Read) -> io::Result<()> {
         .as_nanos();
     let staging = dir.join(format!(".capture-{}-{nonce}", process::id()));
     fs::create_dir(&staging)?;
-    let partial = staging.join("stream.part");
+    let partial = staging.join(crate::mux::CLIP);
     let result = (|| {
-        remux(input, &partial)?;
+        remux(input, &staging)?;
         let clip = decode(&partial)?;
         let name = filename(&clip);
         fs::hard_link(&partial, dir.join(&name))?;
@@ -40,47 +40,10 @@ pub(super) fn record(dir: &Path, input: impl Read) -> io::Result<()> {
     result.and(cleanup)
 }
 
-pub(super) fn copy_video() -> Command {
-    let mut cmd = ffmpeg();
-    cmd.args(["-protocol_whitelist", "pipe"]).args([
-        "-analyzeduration",
-        "500000",
-        // A local TS clock can start just below 2^33. Interpreting it
-        // as negative loses the epoch and millisecond alignment.
-        "-correct_ts_overflow",
-        "0",
-        "-copyts",
-        "-f",
-        "mpegts",
-        "-i",
-        "pipe:0",
-        "-map",
-        "0:v:0",
-        "-c:v",
-        "copy",
-    ]);
-    cmd
-}
-
-fn remux(mut input: impl Read, path: &Path) -> io::Result<()> {
-    let mut mux = copy_video()
-        .args([
-            "-movie_timescale",
-            "90000",
-            "-video_track_timescale",
-            "90000",
-        ])
-        .args([
-            "-flush_packets",
-            "1",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-            "-n",
-        ])
-        .args(["-protocol_whitelist", "file"])
-        .arg(path)
+fn remux(mut input: impl Read, staging: &Path) -> io::Result<()> {
+    let mut mux = Command::new(std::env::current_exe()?)
+        .current_dir(staging)
+        .args(["mux-worker90k", "clip"])
         .stdin(Stdio::piped())
         .spawn()?;
     let copied = {

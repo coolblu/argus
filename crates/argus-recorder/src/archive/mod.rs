@@ -4,7 +4,6 @@ mod analysis;
 mod decoder;
 mod feed;
 mod index;
-mod mux;
 use crate::watch::service::Monitor;
 pub(crate) use analysis::Offer;
 pub(crate) use decoder::{Decoded, Pictures, worker};
@@ -12,7 +11,6 @@ use decoder::{Decoder, Request, Verdict};
 pub(crate) use feed::feed;
 pub(crate) use index::migrate;
 use index::open;
-pub(crate) use mux::mux;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::collections::VecDeque;
@@ -36,7 +34,7 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg.to_owned())
 }
 
-// Only accept the narrow layout produced by our single-track FFmpeg command.
+// Only accept the narrow layout produced by the single-track mux worker.
 // An EOF between boxes is clean only at a fragment boundary.
 fn pair(input: &mut impl Read, first: [u8; 4], second: [u8; 4]) -> io::Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
