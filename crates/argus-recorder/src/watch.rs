@@ -511,7 +511,7 @@ fn pending_video(packet: &[u8; 188], pending: Option<VideoPes>) -> Option<VideoP
 
 fn pump(
     input: &mut UnixStream,
-    feed: &mut UnixStream,
+    feed: &mut impl Write,
     cfg: &Settings,
     stage: &Path,
     stop: &AtomicBool,
@@ -519,7 +519,6 @@ fn pump(
     mut progress: impl FnMut() -> io::Result<()>,
 ) -> io::Result<bool> {
     input.set_read_timeout(Some(POLL))?;
-    feed.set_write_timeout(Some(cfg.idle))?;
     let mut received = Instant::now();
     let mut checked = Instant::now();
     let mut remainder = 0;
@@ -631,12 +630,19 @@ fn session(
 ) -> io::Result<()> {
     let (mut mux, mut feed) = start_mux(stage, cfg)?;
     let result = (|| {
+        feed.set_write_timeout(Some(cfg.idle))?;
         let mut events = Closures::new(&mut mux)?;
         let sent = pump(&mut input, &mut feed, cfg, stage, stop, &mut mux, || {
             events.drain(stage, tx)
         });
         drop(feed);
-        drain_mux(&mut mux, cfg.idle, stop, sent, || events.drain(stage, tx))
+        drain_mux(
+            &mut mux,
+            || cfg.idle,
+            stop,
+            sent,
+            || events.drain(stage, tx),
+        )
     })();
     if mux.try_wait()?.is_none() {
         mux.kill()?;
@@ -647,7 +653,7 @@ fn session(
 
 pub(super) fn drain_mux(
     mux: &mut Child,
-    idle: Duration,
+    timeout: impl Fn() -> Duration,
     stop: &AtomicBool,
     sent: io::Result<bool>,
     mut progress: impl FnMut() -> io::Result<()>,
@@ -667,7 +673,7 @@ pub(super) fn drain_mux(
             }
             return closed;
         }
-        if end.elapsed() > idle.max(Duration::from_secs(5)) {
+        if end.elapsed() > timeout().max(Duration::from_secs(5)) {
             mux.kill()?;
             mux.wait()?;
             return Err(io::Error::new(ErrorKind::TimedOut, "muxer close timeout"));

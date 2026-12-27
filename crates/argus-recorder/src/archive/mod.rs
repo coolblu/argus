@@ -12,6 +12,7 @@ pub(crate) use feed::feed;
 pub(crate) use index::migrate;
 use index::open;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -22,7 +23,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -256,26 +257,72 @@ pub(crate) struct Metrics {
     pub(crate) index: Duration,
 }
 
-fn send(tx: &SyncSender<Job>, job: Job) -> io::Result<()> {
-    match tx.try_send(job) {
-        Ok(()) => Ok(()),
-        Err(TrySendError::Full(job)) => {
-            eprintln!("verification queue full, applying source backpressure");
-            tx.send(job)
-                .map_err(|_| io::Error::other("verifier exited"))
-        }
-        Err(TrySendError::Disconnected(_)) => Err(io::Error::other("verifier exited")),
-    }
-}
-
 pub(super) struct Writer<'a> {
     dir: &'a Path,
     tx: &'a SyncSender<Job>,
     monitor: Option<&'a Monitor>,
+    pressure: AtomicUsize,
+}
+
+// A full queue can block the muxer's output until a decoder times out
+// and its replacement answers. Only extend a wait that overlaps pressure.
+const VERIFY_GRACE: Duration = decoder::REPLY_TIMEOUT.saturating_mul(2);
+
+impl Writer<'_> {
+    fn send(&self, job: Job) -> io::Result<()> {
+        match self.tx.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(job)) => {
+                self.pressure.fetch_add(1, Ordering::Relaxed);
+                eprintln!("verification queue full, applying source backpressure");
+                let result = self.tx.send(job);
+                self.pressure.fetch_add(1, Ordering::Relaxed);
+                result.map_err(|_| io::Error::other("verifier exited"))
+            }
+            Err(TrySendError::Disconnected(_)) => Err(io::Error::other("verifier exited")),
+        }
+    }
+
+    fn delayed_since(&self, before: usize) -> bool {
+        // A single writer increments on entry and exit. An odd start
+        // or a change also covers a queue that just became writable.
+        before & 1 != 0 || self.pressure.load(Ordering::Relaxed) != before
+    }
+}
+
+pub(super) struct MuxInput<'a> {
+    socket: UnixStream,
+    writer: &'a Writer<'a>,
+}
+
+impl Write for MuxInput<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let before = self.writer.pressure.load(Ordering::Relaxed);
+        match self.socket.write(data) {
+            Err(e)
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                    && self.writer.delayed_since(before) =>
+            {
+                // write_all advances past every short write. Only this
+                // unsent suffix may be retried after the queue drains.
+                let timeout = VERIFY_GRACE.try_into().map_err(io::Error::other)?;
+                let mut fds = [PollFd::new(&self.socket, PollFlags::OUT)];
+                if poll(&mut fds, Some(&timeout))? == 0 {
+                    return Err(e);
+                }
+                self.socket.write(data)
+            }
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
 }
 
 fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::Result<()> {
-    let Writer { dir, tx, monitor } = *writer;
+    let Writer { dir, monitor, .. } = *writer;
     let Some(first) = pair(&mut input)? else {
         return Ok(());
     };
@@ -316,10 +363,7 @@ fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::
             file.sync_data()?;
             let closed = Instant::now();
             offset += frag.len;
-            send(
-                tx,
-                Job::Verify(frag, closed, closed.duration_since(written)),
-            )?;
+            writer.send(Job::Verify(frag, closed, closed.duration_since(written)))?;
             if i == limit {
                 break;
             }
@@ -338,12 +382,12 @@ fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::
             if let Some(guard) = monitor
                 && let Err(e) = guard.headroom(next.len() as u64)
             {
-                send(tx, Job::Seal(pending))?;
+                writer.send(Job::Seal(pending))?;
                 return Err(e);
             }
             body = next;
         }
-        send(tx, Job::Seal(pending))?;
+        writer.send(Job::Seal(pending))?;
     }
     Ok(())
 }
@@ -394,7 +438,7 @@ pub(super) fn capture(
     limit: usize,
     idle: Duration,
     stop: &AtomicBool,
-    pump: impl FnOnce(&mut UnixStream, &mut UnixStream, &mut Child) -> io::Result<bool>,
+    pump: impl FnOnce(&mut UnixStream, &mut MuxInput<'_>, &mut Child) -> io::Result<bool>,
 ) -> io::Result<()> {
     let timed = writer
         .monitor
@@ -404,7 +448,9 @@ pub(super) fn capture(
     } else {
         0
     };
-    let (mut feed, peer) = UnixStream::pair()?;
+    let (socket, peer) = UnixStream::pair()?;
+    socket.set_write_timeout(Some(idle))?;
+    let mut feed = MuxInput { socket, writer };
     let mut mux = Command::new(std::env::current_exe()?)
         .arg("mux-worker90k")
         .arg(epoch_ms.to_string())
@@ -416,11 +462,19 @@ pub(super) fn capture(
         .take()
         .ok_or_else(|| io::Error::other("missing mux output"))?;
     thread::scope(|scope| {
-        let writer = scope.spawn(move || write_stream(writer, out, limit));
+        let output = scope.spawn(move || write_stream(writer, out, limit));
         let sent = pump(&mut input, &mut feed, &mut mux);
+        let before = writer.pressure.load(Ordering::Relaxed);
         drop(feed);
-        let drained = crate::watch::drain_mux(&mut mux, idle, stop, sent, || Ok(()));
-        let saved = writer
+        let deadline = || {
+            if writer.delayed_since(before) {
+                idle.saturating_add(VERIFY_GRACE)
+            } else {
+                idle
+            }
+        };
+        let drained = crate::watch::drain_mux(&mut mux, deadline, stop, sent, || Ok(()));
+        let saved = output
             .join()
             .map_err(|_| io::Error::other("archive writer failed"))?;
         if let Err(e) = saved {
@@ -685,6 +739,7 @@ pub(super) fn run(
             dir,
             tx: &tx,
             monitor,
+            pressure: AtomicUsize::new(0),
         });
         drop(tx);
         verifier

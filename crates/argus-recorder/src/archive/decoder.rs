@@ -20,6 +20,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+pub(super) const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+
 // Private decoder reply: two 90 kHz bounds, the preview delivery count
 // and a picture classification with a process-local comparison value.
 const REPLY: usize = 22;
@@ -452,7 +454,7 @@ impl Process {
             None,
         )?;
         for direction in [Timeout::Recv, Timeout::Send] {
-            sockopt::set_socket_timeout(&socket, direction, Some(Duration::from_secs(15)))?;
+            sockopt::set_socket_timeout(&socket, direction, Some(REPLY_TIMEOUT))?;
         }
         let channel = File::from(socket);
         let view = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;

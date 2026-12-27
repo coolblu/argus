@@ -106,6 +106,9 @@ class IngestFixture(unittest.TestCase):
     def assert_archive(self, end, expected, gaps, *, ticks=9000, exact=False):
         self.reconnect()
         self.stop()
+        return self.assert_playback(end, expected, gaps, ticks=ticks, exact=exact)
+
+    def assert_playback(self, end, expected, gaps, *, ticks=9000, exact=False):
         units = ["--ticks90k"] if exact else []
         scale = 1 if exact else 90
         rows = sp.check_output([RECORDER, "verify", self.camera, *units, "0", str(end)],
@@ -174,6 +177,11 @@ class Ingest(IngestFixture):
                 self.assertEqual(query.returncode, 1, query.stderr)
                 self.assertEqual(query.stdout, b"unknown 0..2000 ms\n" if mode == "verify" else b"")
 
+    def assert_recorder_child(self, pid):
+        proc = Path(f"/proc/{pid}")
+        self.assertTrue((proc / "exe").samefile(RECORDER))
+        self.assertIn(f"PPid:\t{self.worker.pid}\n", (proc / "status").read_text())
+
     def kill_muxer(self):
         self.start()
         self.connection.settimeout(3)
@@ -183,9 +191,7 @@ class Ingest(IngestFixture):
         while time.monotonic() < deadline:
             for child in child_muxers(self.worker.pid):
                 with os.fdopen(os.pidfd_open(child), "rb") as handle:
-                    proc = Path(f"/proc/{child}")
-                    self.assertTrue((proc / "exe").samefile(RECORDER))
-                    self.assertIn(f"PPid:\t{self.worker.pid}\n", (proc / "status").read_text())
+                    self.assert_recorder_child(child)
                     signal.pidfd_send_signal(handle.fileno(), signal.SIGKILL)
                     self.assertTrue(select.select([handle], [], [], 3)[0])
                     return
@@ -869,21 +875,62 @@ class Ingest(IngestFixture):
         self.connection.sendall(data[end:])
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
 
+    def wait_for_log(self, prefix):
+        deadline = time.monotonic() + 5
+        output = b""
+        while True:
+            left = deadline - time.monotonic()
+            self.assertGreater(left, 0, output)
+            self.assertTrue(select.select([self.worker.stderr], [], [], left)[0], (prefix, output))
+            chunk = os.read(self.worker.stderr.fileno(), 4096)
+            self.assertTrue(chunk, output)
+            output += chunk
+            for line in output.split(b"\n")[:-1]:
+                if line.startswith(prefix):
+                    return line
+
+    def first_decoder(self, data, packets):
+        split = int(packets[12]["pos"])
+        self.connection.sendall(data[:split])
+        self.assertEqual(self.health(1)["media_end_ms"], "1000")
+        pid = int(self.wait_for_log(b"decoder pid ").split()[-1])
+        return pid, data[split:]
+
     def test_decoder_open_failure_cannot_retire_intact_pictures(self):
         data, packets = self.sized_transport()
-        split = int(packets[12]["pos"])
-        with tempfile.TemporaryFile() as log:
-            self.start(idle=20000, stderr=log)
-            self.connection.sendall(data[:split])
-            self.assertEqual(self.health(1)["media_end_ms"], "1000")
-            lines = os.pread(log.fileno(), 4096, 0).splitlines()
-            pid, = [int(s.split()[-1]) for s in lines if s.startswith(b"decoder pid ")]
-            self.assertIn(f"PPid:\t{self.worker.pid}\n", Path(f"/proc/{pid}/status").read_text())
-            # Prevent opening the next checked memory file in this child only.
-            resource.prlimit(pid, resource.RLIMIT_NOFILE, (3, 3))
-            self.connection.sendall(data[split:])
-            self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
-            self.assertIn(b"decoder unavailable", os.pread(log.fileno(), 4096, 0))
+        self.start(idle=20000)
+        pid, rest = self.first_decoder(data, packets)
+        self.assert_recorder_child(pid)
+        # Prevent opening the next checked memory file in this child only.
+        resource.prlimit(pid, resource.RLIMIT_NOFILE, (3, 3))
+        self.connection.sendall(rest)
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+        self.assertIn(b"decoder unavailable", self.errors)
+
+    def test_shutdown_preserves_queued_video_during_a_decoder_timeout(self):
+        # Keep the source open and the decoder stopped until its retry.
+        repeats = 8
+        data, packets = self.sized_transport(frames=self.frames[:40] * repeats)
+        self.reference = self.reference[:40] * repeats
+        self.start(idle=2500)
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, len(data))
+        self.connection.settimeout(5)
+        pid, rest = self.first_decoder(data, packets)
+        with os.fdopen(os.pidfd_open(pid), "rb") as child:
+            self.assert_recorder_child(pid)
+            signal.pidfd_send_signal(child.fileno(), signal.SIGSTOP)
+            try:
+                self.connection.sendall(rest)
+                self.wait_for_log(b"verification queue full")
+                self.stop()
+            finally:
+                with suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(child.fileno(), signal.SIGCONT)
+        self.assertIn(b"decoder unavailable", self.errors)
+        self.assertNotIn(b"session stopped:", self.errors)
+        expected = [(a+4_000*i, b+4_000*i, offset+40*i) for i in range(repeats)
+                    for a, b, offset in ((0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30))]
+        self.assert_playback(repeats*4000, expected, [])
 
     def test_repeated_pictures_are_reported_without_discarding_quiet_video(self):
         # Three independent still GOPs followed by a different still frame.
