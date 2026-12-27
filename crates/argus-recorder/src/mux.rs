@@ -1,6 +1,7 @@
 //! Copy the first video track without the `FFmpeg` CLI's discontinuity
 //! correction. Even with `-copyts` it can move a picture to the predicted
 //! next DTS at rollover, hiding a loss and shifting every later picture.
+mod transport;
 use av::format::context::{Output, StreamIo};
 use av::{Packet, Rational, codec, format};
 use ffmpeg_next as av;
@@ -11,6 +12,22 @@ use std::time::SystemTime;
 pub(super) const CLIP: &str = "stream.part";
 const CLOCK: Rational = Rational(1, 90_000);
 const WRAP: i64 = 1 << 33;
+
+pub(super) fn payload(packet: &[u8; 188]) -> Option<&[u8]> {
+    match packet[3] >> 4 {
+        1 => Some(&packet[4..]),
+        2 if packet[1] & 0x40 == 0 && packet[4] == 183 => Some(&[]),
+        3 if packet[4] < 183 => Some(&packet[5 + usize::from(packet[4])..]),
+        _ => None,
+    }
+}
+
+pub(super) fn video_length(payload: &[u8]) -> Option<u16> {
+    match payload {
+        [0, 0, 1, 0xe0..=0xef, hi, lo, ..] => Some(u16::from_be_bytes([*hi, *lo])),
+        _ => None,
+    }
+}
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -187,26 +204,31 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
         }
         _ => return Err(invalid("invalid mux worker arguments")),
     };
+    copy(&target, offset)
+}
+
+fn copy(target: &Target, offset: i64) -> io::Result<()> {
     let mut clock = Clock {
         offset,
         previous: None,
     };
     av::init()?;
     av::log::set_level(av::log::Level::Error);
-    let mut options = av::Dictionary::new();
-    options.set("protocol_whitelist", "pipe");
-    options.set("format_whitelist", "mpegts");
-    options.set("correct_ts_overflow", "0");
-    options.set("analyzeduration", "500000");
-    let mut input = format::input_with_dictionary("pipe:0", options)?;
+    let mut transport = transport::Tracker::default();
+    let mut input = transport.open()?;
     let video = input
         .streams()
         .find(|s| s.parameters().medium() == av::media::Type::Video)
         .ok_or_else(|| invalid("missing video"))?;
     let index = video.index();
+    let pid = u16::try_from(video.id())
+        .ok()
+        .filter(|id| *id < 8191)
+        .ok_or_else(|| invalid("bad PID"))?;
     let mut movie: Option<Movie> = None;
     let mut cuts = Cuts::default();
     let mut number = 0;
+    let mut damaged = false;
     let result = loop {
         let mut packet = Packet::empty();
         match packet.read(&mut input) {
@@ -217,15 +239,30 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
         if packet.stream() != index {
             continue;
         }
-        if packet.is_corrupt() {
-            break Err(invalid("corrupt video packet"));
+        let action = match transport.check(pid, &packet) {
+            Ok(action) => action,
+            Err(e) => break Err(e),
+        };
+        if !matches!(action, transport::Action::Copy) {
+            if matches!(target, Target::Clip) || clock.previous.is_none() {
+                break Err(invalid("unrecoverable transport error"));
+            }
+            if let Some(prior) = movie.take() {
+                prior.close()?;
+                eprintln!("transport error, waiting for a clean video keyframe");
+                cuts = Cuts::default();
+            }
+            damaged = true;
+            if matches!(action, transport::Action::Discard) {
+                continue;
+            }
         }
         let time = match clock.advance(&packet) {
             Ok(time) => time,
             Err(e) => break Err(e),
         };
         let start = match target {
-            Target::Segments { interval, .. } => cuts.start(time, &packet, interval),
+            Target::Segments { interval, .. } => cuts.start(time, &packet, *interval),
             Target::Archive | Target::Clip => packet.is_key() && movie.is_none(),
         };
         if start {
@@ -235,7 +272,7 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
             let stream = input
                 .stream(index)
                 .ok_or_else(|| invalid("missing video"))?;
-            movie = Some(output(&stream, &target, number)?);
+            movie = Some(output(&stream, target, number)?);
             number += 1;
         }
         let Some(current) = &mut movie else {
@@ -252,5 +289,9 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
     if let Some(current) = movie {
         current.close()?;
     }
-    result
+    result?;
+    if damaged || transport.pending(pid)? {
+        return Err(invalid("transport errors in video"));
+    }
+    Ok(())
 }

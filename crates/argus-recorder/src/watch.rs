@@ -480,15 +480,9 @@ fn pending_video(packet: &[u8; 188], pending: Option<VideoPes>) -> Option<VideoP
     if !start && pending.is_none() {
         return None;
     }
-    let payload = match packet[3] >> 4 {
-        1 => &packet[4..],
-        2 if !start && packet[4] == 183 => &[][..],
-        3 if packet[4] < 183 => &packet[5 + usize::from(packet[4])..],
-        _ => return None,
-    };
+    let payload = crate::mux::payload(packet)?;
     let pid = ts_pid(packet);
-    let mut video = if start && let [0, 0, 1, 0xe0..=0xef, hi, lo, ..] = payload {
-        let len = u16::from_be_bytes([*hi, *lo]);
+    let mut video = if start && let Some(len) = crate::mux::video_length(payload) {
         if len == 0 {
             return None;
         }

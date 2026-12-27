@@ -34,19 +34,25 @@ fn invalid(msg: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg.to_owned())
 }
 
-// Only accept the narrow layout produced by the single-track mux worker.
+enum Part {
+    Init(Vec<u8>),
+    Media(Vec<u8>),
+}
+
 // An EOF between boxes is clean only at a fragment boundary.
-fn pair(input: &mut impl Read, first: [u8; 4], second: [u8; 4]) -> io::Result<Option<Vec<u8>>> {
+fn pair(input: &mut impl Read) -> io::Result<Option<Part>> {
     let mut buf = Vec::new();
-    for tag in [first, second] {
+    let mut tail = [0; 4];
+    for i in 0..2 {
         let mut size = [0; 4];
-        if input.read(&mut size[..1])? == 0 {
-            if buf.is_empty() {
+        if i == 0 {
+            if input.read(&mut size[..1])? == 0 {
                 return Ok(None);
             }
-            return Err(ErrorKind::UnexpectedEof.into());
+            input.read_exact(&mut size[1..])?;
+        } else {
+            input.read_exact(&mut size)?;
         }
-        input.read_exact(&mut size[1..])?;
         let n = u32::from_be_bytes(size) as usize;
         if n < 8 || n as u64 + buf.len() as u64 > MAX_BYTES {
             return Err(invalid("invalid MP4 box size"));
@@ -55,11 +61,18 @@ fn pair(input: &mut impl Read, first: [u8; 4], second: [u8; 4]) -> io::Result<Op
         buf.extend_from_slice(&size);
         buf.resize(start + n, 0);
         input.read_exact(&mut buf[start + 4..])?;
-        if buf[start + 4..start + 8] != tag {
-            return Err(invalid("unexpected MP4 box"));
+        match (i, &buf[start + 4..start + 8]) {
+            (0, b"ftyp") => tail = *b"moov",
+            (0, b"moof") => tail = *b"mdat",
+            (1, tag) if tag == tail => {}
+            _ => return Err(invalid("unexpected MP4 box")),
         }
     }
-    Ok(Some(buf))
+    Ok(Some(if tail == *b"moov" {
+        Part::Init(buf)
+    } else {
+        Part::Media(buf)
+    }))
 }
 
 #[derive(PartialEq, Eq)]
@@ -263,10 +276,20 @@ pub(super) struct Writer<'a> {
 
 fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::Result<()> {
     let Writer { dir, tx, monitor } = *writer;
-    let Some(init) = pair(&mut input, *b"ftyp", *b"moov")? else {
+    let Some(first) = pair(&mut input)? else {
         return Ok(());
     };
-    while let Some(mut body) = pair(&mut input, *b"moof", *b"mdat")? {
+    let Part::Init(mut init) = first else {
+        return Err(invalid("missing initialization"));
+    };
+    while let Some(part) = pair(&mut input)? {
+        let mut body = match part {
+            Part::Init(header) => {
+                init = header;
+                continue;
+            }
+            Part::Media(chunk) => chunk,
+        };
         if let Some(guard) = monitor {
             guard.headroom((init.len() + body.len()) as u64)?;
         }
@@ -300,8 +323,17 @@ fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::
             if i == limit {
                 break;
             }
-            let Some(next) = pair(&mut input, *b"moof", *b"mdat")? else {
+            let Some(part) = pair(&mut input)? else {
                 break;
+            };
+            // A new independent movie after a transport error must
+            // start a new physical file, even before normal rotation.
+            let next = match part {
+                Part::Init(header) => {
+                    init = header;
+                    break;
+                }
+                Part::Media(chunk) => chunk,
             };
             if let Some(guard) = monitor
                 && let Err(e) = guard.headroom(next.len() as u64)
@@ -528,11 +560,15 @@ fn reconcile(dir: &Path, db: &Connection) -> io::Result<()> {
         file.sync_data()?;
         let pending = Pending::new(id, path, &file)?;
         let mut scan = || -> io::Result<()> {
-            let init = pair(&mut file, *b"ftyp", *b"moov")?
-                .ok_or_else(|| invalid("missing initialization"))?;
+            let Some(Part::Init(init)) = pair(&mut file)? else {
+                return Err(invalid("missing initialization"));
+            };
             pending.retain(dir)?;
             let mut offset = init.len() as u64;
-            while let Some(body) = pair(&mut file, *b"moof", *b"mdat")? {
+            while let Some(part) = pair(&mut file)? {
+                let Part::Media(body) = part else {
+                    return Err(invalid("unexpected second initialization"));
+                };
                 let f = Fragment::new(id, &init, offset, &body)?;
                 drop(body);
                 offset += f.len;

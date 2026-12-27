@@ -28,6 +28,10 @@ RECORDER = Path(os.environ.get("ARGUS_RECORDER", ROOT / "target/debug/argus-reco
 UNIX = "source_clock=unix_ms\n"
 
 
+def ts_pid(data, pos):
+    return int.from_bytes(data[pos+1:pos+3], "big") & 8191
+
+
 class IngestFixture(unittest.TestCase):
     expected_exit = 0
 
@@ -173,7 +177,8 @@ class Ingest(IngestFixture):
     def kill_muxer(self):
         self.start()
         self.connection.settimeout(3)
-        self.connection.sendall(b"\x47" + bytes(187))
+        # The muxer must still be waiting for input when we kill it.
+        self.connection.sendall(b"\x47\x1f\xff\x10" + b"\xff"*184)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             for child in child_muxers(self.worker.pid):
@@ -557,16 +562,158 @@ class Ingest(IngestFixture):
         self.assertEqual(status["unchanged_ms"], "0")
         self.assert_archive(4000, [(t*1000, t*1000+1000, t*10) for t in range(4)], [])
 
-    def sized_transport(self):
-        with (self.runtime / "source.ts").open("w+b") as out:
-            pull(self.frames[:40], out).check_returncode()
-            out.seek(0)
-            data = out.read()
+    def sized_transport(self, start_ms=0):
+        clip = pull(self.frames[:40], sp.PIPE, start_ms=start_ms)
+        clip.check_returncode()
+        data = bytearray(clip.stdout)
         packets = json.loads(sp.check_output([
             "ffprobe", "-v", "error", "-show_entries", "packet=pos,pts",
             "-of", "json", "-",
         ], input=data, timeout=10))["packets"]
         return data, packets
+
+    def video_length_field(self, data, pos):
+        self.assertEqual(data[pos+1] & 0xc0, 0x40)
+        pes = pos + 4 + (1+data[pos+4] if data[pos+3] & 0x20 else 0)
+        self.assertEqual(data[pes:pes+4], b"\0\0\1\xe0")
+        return slice(pes+4, pes+6)
+
+    def test_transport_error_before_wrap_preserves_the_next_clean_group(self):
+        start = 95_440_718
+        data, packets = self.sized_transport(start)
+        pos = int(packets[26]["pos"])
+        self.assertTrue(data[pos+1] & 0x40)
+        data[pos+1] |= 0x80
+        # The error bit can disappear at a PES start during demux.
+        result = sp.run([RECORDER, "record", self.runtime / "clip"], input=data,
+                        capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list((self.runtime / "clip").iterdir()), [])
+        self.start()
+        self.connection.sendall(data)
+        self.assert_archive(start+4000, [(start, start+1000, 0), (start+1000, start+2600, 10),
+                                         (start+3000, start+4000, 30)],
+                            [f"unknown 0..{start} ms", f"unknown {start+2600}..{start+3000} ms"])
+        self.assertIn(b"transport error", self.errors)
+
+    def test_two_marks_on_an_unsized_keyframe_cannot_taint_the_next_one(self):
+        data, packets = self.sized_transport()
+        for entry in packets:
+            data[self.video_length_field(data, int(entry["pos"]))] = b"\0\0"
+        key = int(packets[10]["pos"])
+        self.assertLess(key+188, int(packets[11]["pos"]))
+        self.assertEqual(ts_pid(data, key+188), ts_pid(data, key))
+        self.assertTrue(data[key+188+3] & 0x10)
+        data[key+1] |= 0x80
+        data[key+189] |= 0x80
+        self.start()
+        self.connection.sendall(data)
+        # The parser flags two preceding pictures on this unsized stream.
+        self.assert_archive(4000, [(0, 800, 0), (3000, 4000, 30)], ["unknown 800..3000 ms"])
+
+    def counter_jump(self, reset, *, extra=0, damaged=False):
+        data, packets = self.sized_transport()
+        if extra:
+            pos = int(packets[9]["pos"])
+            field = self.video_length_field(data, pos)
+            length = int.from_bytes(data[field], "big")
+            self.assertGreater(length, 0)
+            data[field] = (length+extra).to_bytes(2, "big")
+            if damaged:
+                data[pos+1] |= 0x80
+        key = int(packets[10]["pos"])
+        self.assertTrue(data[key+3] & 0x20 and data[key+4])
+        self.assertFalse(data[key+5] & 0x80)
+        if reset:
+            data[key+5] |= 0x80
+        for i in range(key, len(data), 188):
+            if ts_pid(data, i) == ts_pid(data, key):
+                data[i+3] ^= 8
+        self.start()
+        self.connection.sendall(data)
+
+    def test_counter_jump_at_a_keyframe_requires_a_new_clean_key(self):
+        self.counter_jump(False)
+        self.assert_archive(4000, [(0, 1000, 0), (3000, 4000, 30)], ["unknown 1000..3000 ms"])
+
+    def test_signalled_counter_reset_keeps_the_whole_stream(self):
+        self.counter_jump(True)
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+
+    def test_errored_length_cannot_explain_a_counter_jump(self):
+        self.counter_jump(False, extra=40, damaged=True)
+        self.assert_archive(4000, [(0, 800, 0), (3000, 4000, 30)], ["unknown 800..3000 ms"])
+
+    def test_one_missing_byte_cannot_explain_eight_payloads(self):
+        self.counter_jump(False, extra=1)
+        self.assert_archive(4000, [(0, 800, 0), (3000, 4000, 30)], ["unknown 800..3000 ms"])
+
+    def test_bad_auxiliary_pid_during_discovery_cannot_stop_video(self):
+        data, packets = self.sized_transport()
+        pos = int(packets[0]["pos"])
+        self.assertNotEqual(ts_pid(data, pos), 257)
+        self.start()
+        self.connection.sendall(data[:pos] + b"\x47\x01\x01\x00" + bytes(184) + data[pos:])
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+
+    def test_scrambled_flag_on_video_cannot_be_ignored(self):
+        data, packets = self.sized_transport()
+        # Keep the pixels decodable so the video decoder alone would accept them.
+        data[int(packets[26]["pos"])+3] |= 0x80
+        self.start()
+        self.connection.sendall(data)
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 2600, 10), (3000, 4000, 30)],
+                            ["unknown 2600..3000 ms"])
+
+    def test_whole_pes_loss_does_not_discard_the_next_clean_key(self):
+        data, packets = self.sized_transport()
+        first, key = (int(packets[i]["pos"]) for i in (29, 30))
+        # Lose the previous picture in transit, preserving the counter
+        # step, timing, tables and every byte of the following keyframe.
+        keep = bytearray()
+        for pos in range(first, key, 188):
+            if ts_pid(data, pos) != ts_pid(data, first):
+                keep.extend(data[pos:pos+188])
+        self.assertNotEqual((key-first-len(keep))//188 % 16, 0)
+        self.start()
+        self.connection.sendall(data[:first] + keep + data[key:])
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 2900, 10), (3000, 4000, 30)],
+                            ["unknown 2900..3000 ms"])
+
+    def test_last_lost_payload_belongs_to_the_short_declared_picture(self):
+        data, packets = self.sized_transport()
+        first, key = (int(packets[i]["pos"]) for i in (29, 30))
+        final = max(i for i in range(first, key, 188) if ts_pid(data, i) == ts_pid(data, first))
+        self.assertGreater(final, first)
+        self.assertTrue(data[final+3] & 0x10)
+        self.start()
+        self.connection.sendall(data[:final] + data[final+188:])
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 2800, 10), (3000, 4000, 30)],
+                            ["unknown 2800..3000 ms"])
+
+    def test_a_second_header_on_disk_must_not_restart_pending_recovery(self):
+        self.start()
+        pull(self.frames[:40], self.connection).check_returncode()
+        rows = self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+        first, last = (self.camera / rows[i][1] for i in (0, 2))
+        self.assertNotEqual(first, last)
+        camera = self.runtime / "torn"
+        (camera / "archive").mkdir(parents=True)
+        sp.run([RECORDER, "recover", camera], check=True, timeout=10)
+        pending = camera / ".capture-watch/1.pending"
+        combined = first.read_bytes() + last.read_bytes()
+        pending.write_bytes(combined)
+        # The live worker can send a new movie. One pending file must
+        # still contain a single initialization and an intact prefix.
+        sp.run([RECORDER, "recover", camera], check=True, timeout=10)
+        rejected = pending.with_suffix(".rejected")
+        self.assertTrue(rejected.is_file(), "malformed file was sealed instead of quarantined")
+        self.assertEqual(rejected.read_bytes(), combined)
+        result = sp.check_output([RECORDER, "verify", camera, "0", "4000"], timeout=10,
+                                 text=True).splitlines()
+        self.assertEqual([r for r in result if r.startswith("unknown")], ["unknown 3000..4000 ms"])
+        self.assertEqual([r.split()[-2:] for r in result if r.startswith("fragment ")],
+                         [["0", "1000"], ["1000", "3000"]])
 
     def test_cut_in_sized_picture_preserves_the_previous_picture(self):
         data, packets = self.sized_transport()
