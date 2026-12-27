@@ -123,7 +123,7 @@ impl Settings {
     }
 }
 
-fn lock(dir: &Path) -> io::Result<File> {
+pub(super) fn lock(dir: &Path) -> io::Result<File> {
     let stage = dir.join(STAGE);
     fs::create_dir_all(&stage)?;
     let lock = File::open(stage)?;
@@ -177,9 +177,27 @@ fn reconcile(db: &rusqlite::Connection, dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// A partial restore can leave only the staging directory. Creating an
+// unrelated clip catalog would prevent a later archive restart.
+fn is_archive(dir: &Path) -> io::Result<bool> {
+    if dir.join("archive").try_exists()? {
+        return Ok(true);
+    }
+    for entry in fs::read_dir(dir.join(STAGE))? {
+        if entry?
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "pending")
+        {
+            return Err(io::Error::other("missing archive for pending media"));
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn recover(dir: &Path) -> io::Result<()> {
     let _lock = lock(dir)?;
-    if dir.join("archive").try_exists()? {
+    if is_archive(dir)? {
         #[cfg(all(target_os = "linux", feature = "archive"))]
         return crate::archive::recover(dir);
         #[cfg(not(all(target_os = "linux", feature = "archive")))]
@@ -204,6 +222,7 @@ fn run_configured(dir: &Path, socket: &Path, cfg: &Settings) -> io::Result<()> {
         let record = || {
             crate::archive::run(
                 dir,
+                socket,
                 cfg.queue,
                 cfg.sample_socket.as_ref(),
                 &stop,
@@ -229,7 +248,7 @@ fn run_configured(dir: &Path, socket: &Path, cfg: &Settings) -> io::Result<()> {
             None => record(),
         };
     }
-    if dir.join("archive").try_exists()? {
+    if is_archive(dir)? {
         return Err(io::Error::other(
             "use --archive-fragments for an archive directory",
         ));
@@ -439,6 +458,51 @@ impl Closures {
     }
 }
 
+// A packetized elementary stream declares up to 65,535 bytes after its
+// six-byte prefix. With ordinary 184-byte TS payloads this is 357 packets.
+const PES_PACKETS: usize = (u16::MAX as usize + 6).div_ceil(184);
+
+// A truncated PES can make FFmpeg mark the preceding picture corrupt.
+// Track only a contiguous, explicitly sized video PES. Unsized or
+// interleaved streams keep the normal demuxer path.
+struct VideoPes {
+    pid: [u8; 2],
+    remaining: usize,
+    packets: usize,
+}
+
+fn pending_video(packet: &[u8; 188], pending: Option<VideoPes>) -> Option<VideoPes> {
+    let start = packet[1] & 0x40 != 0;
+    if !start && pending.is_none() {
+        return None;
+    }
+    let payload = match packet[3] >> 4 {
+        1 => &packet[4..],
+        3 if packet[4] < 183 => &packet[5 + usize::from(packet[4])..],
+        _ => return None,
+    };
+    let pid = [packet[1] & 0x1f, packet[2]];
+    let mut video = if start {
+        let [0, 0, 1, 0xe0..=0xef, hi, lo, ..] = payload else {
+            return None;
+        };
+        let len = u16::from_be_bytes([*hi, *lo]);
+        if len == 0 {
+            return None;
+        }
+        VideoPes {
+            pid,
+            remaining: usize::from(len) + 6,
+            packets: 0,
+        }
+    } else {
+        pending.filter(|p| p.pid == pid && p.packets < PES_PACKETS)?
+    };
+    video.remaining = video.remaining.checked_sub(payload.len())?;
+    video.packets += 1;
+    (video.remaining != 0).then_some(video)
+}
+
 fn pump(
     input: &mut UnixStream,
     feed: &mut UnixStream,
@@ -454,7 +518,8 @@ fn pump(
     let mut checked = Instant::now();
     let mut remainder = 0;
     let mut forwarded = false;
-    let mut buf = vec![0; 188 * 256];
+    let mut buf = vec![0; 188 * (PES_PACKETS + 1)];
+    let mut pending = None;
     let mut remaining = None;
     loop {
         // Drain just the bytes already queued when shutdown is observed.
@@ -477,31 +542,36 @@ fn pump(
         match input.read(&mut buf[remainder..remainder + count]) {
             Ok(0) => break,
             Ok(n) => {
-                // Socket reads need not end at TS boundaries. Hold at most
-                // one packet so a torn tail cannot poison the muxer's EOF.
                 if let Some(left) = &mut remaining {
                     *left -= n;
                 }
                 let total = remainder + n;
-                remainder = total % 188;
-                let whole = total - remainder;
-                // FFmpeg can resynchronize past an unexpected clock header
-                // and publish subsequent video on the wrong timeline.
-                if let Some(i) = buf[..whole]
-                    .as_chunks::<188>()
-                    .0
-                    .iter()
-                    .position(|packet| packet[0] != 0x47)
-                {
-                    feed.write_all(&buf[..i * 188])?;
+                let (packets, _) = buf[..total].as_chunks::<188>();
+                // Never allow the muxer to resynchronize past an unexpected
+                // source clock header and publish on the wrong timeline.
+                let mut valid = remainder / 188;
+                for packet in &packets[valid..] {
+                    if packet[0] != 0x47 {
+                        break;
+                    }
+                    pending = pending_video(packet, pending);
+                    valid += 1;
+                }
+                let sync = valid == packets.len();
+                let held = pending.as_ref().map_or(0, |p| p.packets);
+                let whole = 188 * (valid - held);
+                if whole != 0 {
+                    feed.write_all(&buf[..whole])?;
+                    buf.copy_within(whole..total, 0);
+                    forwarded = true;
+                }
+                if !sync {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "lost MPEG-TS sync at packet boundary",
                     ));
                 }
-                feed.write_all(&buf[..whole])?;
-                forwarded |= whole > 0;
-                buf.copy_within(whole..total, 0);
+                remainder = total - whole;
                 received = Instant::now();
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -519,6 +589,12 @@ fn pump(
             }
             Err(e) => return Err(e),
         }
+    }
+    if pending.is_some() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "incomplete video PES",
+        ));
     }
     if remainder != 0 {
         eprintln!("partial transport packet: {remainder} trailing bytes excluded");

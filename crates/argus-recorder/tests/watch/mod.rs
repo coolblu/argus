@@ -337,6 +337,21 @@ fn intact_packet_timing_cannot_certify_a_damaged_picture() -> io::Result<()> {
 }
 
 #[test]
+fn recovery_without_the_archive_must_not_create_a_clip_database() -> io::Result<()> {
+    let dir = scratch("orphaned-stage")?;
+    let stage = dir.join(".capture-watch");
+    fs::create_dir(&stage)?;
+    let pending = stage.join("7.pending");
+    fs::write(&pending, b"partial restore")?;
+    let result = Command::new(RECORDER).arg("recover").arg(&dir).output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("missing archive"));
+    assert!(!dir.join("coverage.sqlite").try_exists()?);
+    assert_eq!(fs::read(pending)?, b"partial restore");
+    fs::remove_dir_all(dir)
+}
+
+#[test]
 fn recovery_indexes_only_confirmed_closures_and_handles_a_preexisting_link() -> io::Result<()> {
     let dir = scratch("resume-index")?;
     let stage = dir.join(".capture-watch");

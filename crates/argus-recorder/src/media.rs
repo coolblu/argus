@@ -210,12 +210,16 @@ impl FrameClock {
         Ok(())
     }
 
-    pub(super) fn bounds(self) -> io::Result<Range<Duration>> {
-        const TICKS_PER_MS: u64 = 90;
-        let end = self.end;
+    pub(super) fn ticks(self) -> io::Result<Range<u64>> {
         let start = self
             .first
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "no decoded frames"))?;
+        Ok(start..self.end)
+    }
+
+    pub(super) fn bounds(self) -> io::Result<Range<Duration>> {
+        const TICKS_PER_MS: u64 = 90;
+        let Range { start, end } = self.ticks()?;
         if !start.is_multiple_of(TICKS_PER_MS) || !end.is_multiple_of(TICKS_PER_MS) {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,

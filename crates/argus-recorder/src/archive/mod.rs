@@ -1,16 +1,25 @@
 //! Append-only fragmented MP4. The muxer owns codec and timestamp details.
 //! Only complete, independently decoded moof/mdat pairs enter coverage.
+mod analysis;
 mod decoder;
+mod feed;
+mod index;
 use super::media;
 use crate::watch::service::Monitor;
-use decoder::Decoder;
+pub(crate) use analysis::Offer;
 pub(crate) use decoder::{Decoded, Pictures, worker};
+use decoder::{Decoder, Request, Verdict};
+pub(crate) use feed::feed;
+pub(crate) use index::migrate;
+use index::open;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -54,6 +63,7 @@ fn pair(input: &mut impl Read, first: [u8; 4], second: [u8; 4]) -> io::Result<Op
     Ok(Some(buf))
 }
 
+#[derive(PartialEq, Eq)]
 struct Fragment {
     id: u64,
     init: u64,
@@ -111,6 +121,10 @@ impl Fragment {
         File::open(path)
     }
 
+    fn could_repeat(&self, other: &Self) -> bool {
+        (self.init, self.len, self.crc) == (other.init, other.len, other.crc)
+    }
+
     // Failure to reread an earlier copy must not suppress the current one.
     fn copy_checked(
         &self,
@@ -122,7 +136,7 @@ impl Fragment {
         let mut replay = Replay::Distinct;
         let mut compare = None;
         if let Some(p) = prior
-            && (p.init, p.len, p.crc) == (self.init, self.len, self.crc)
+            && self.could_repeat(p)
         {
             match p.open(dir) {
                 Ok(file) => compare = Some((file, p.offset)),
@@ -167,13 +181,62 @@ impl Fragment {
     }
 }
 
+// A pending name may be the last surviving link after a partial restore.
+// Keep the original inode identity across the verifier queue.
+struct Pending {
+    id: u64,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Pending {
+    fn new(id: u64, path: PathBuf, file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            id,
+            path,
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+
+    fn check(&self, path: &Path) -> io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_file() || (meta.dev(), meta.ino()) != self.identity {
+            return Err(io::Error::other("conflicting archive or pending file"));
+        }
+        Ok(())
+    }
+
+    fn retain(&self, dir: &Path) -> io::Result<()> {
+        self.check(&self.path)?;
+        let archive = dir.join(format!("archive/{}.mp4", self.id));
+        match self.check(&archive) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::hard_link(&self.path, &archive)?;
+                self.check(&archive)?;
+                File::open(dir.join("archive"))?.sync_all()
+            }
+            result => result,
+        }
+    }
+
+    fn seal(&self, dir: &Path, unresolved: Option<u64>) -> io::Result<()> {
+        self.retain(dir)?;
+        if unresolved != Some(self.id) {
+            fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
 enum Job {
     Verify(Fragment, Instant, Duration),
-    Seal(PathBuf),
+    Seal(Pending),
 }
 
 #[derive(Default)]
-pub(crate) struct Latency {
+pub(crate) struct Metrics {
+    pub(crate) offer: Offer,
     pub(crate) sync: Duration,
     pub(crate) queue: Duration,
     pub(crate) read: Duration,
@@ -220,6 +283,7 @@ fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::
         File::open(dir.join(".capture-watch"))?.sync_all()?;
         fs::hard_link(&pending, dir.join(format!("archive/{id}.mp4")))?;
         File::open(dir.join("archive"))?.sync_all()?;
+        let pending = Pending::new(id, pending, &file)?;
         file.write_all(&init)?;
         let mut offset = init.len() as u64;
         for i in 1..=limit {
@@ -355,158 +419,108 @@ pub(super) fn capture(
     })
 }
 
-fn schema_version(db: &Connection) -> io::Result<i64> {
-    let version = db
-        .prepare_cached("PRAGMA user_version")
-        .and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
-        .map_err(io::Error::other)?;
-    match version {
-        0..=2 => Ok(version),
-        _ => Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "unsupported archive schema",
-        )),
-    }
+struct Verifier {
+    decoder: Decoder,
+    peaks: [Duration; 2],
+    // Jobs are ordered by file. An interrupted writer can omit Seal,
+    // so an unresolved group must only pin its own pending name.
+    unresolved: Option<u64>,
 }
 
-fn open(dir: &Path, writer: Option<SourceClock>) -> io::Result<Connection> {
-    let path = dir.join("archive/index.sqlite");
-    let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let existing = path
-        .try_exists()?
-        .then(|| Connection::open_with_flags(&path, flags - OpenFlags::SQLITE_OPEN_CREATE))
-        .transpose()
-        .map_err(io::Error::other)?;
-    // An orphaned MP4 carries no clock domain. Never reset it to a
-    // relative timeline by recreating an index during recovery.
-    if !existing
-        .as_ref()
-        .map(|db| db.table_exists(None, "fragments"))
-        .transpose()
-        .map_err(io::Error::other)?
-        .unwrap_or(false)
-    {
-        for path in ["archive", ".capture-watch"] {
-            for entry in fs::read_dir(dir.join(path))? {
-                if entry?
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext == "mp4" || ext == "pending")
-                {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "missing archive index",
-                    ));
-                }
-            }
-        }
-    }
-    let mut db = match existing {
-        Some(db) => db,
-        None => Connection::open_with_flags(path, flags).map_err(io::Error::other)?,
-    };
-    let version = schema_version(&db)?;
-    let wrong_clock =
-        || io::Error::new(ErrorKind::InvalidInput, "source clock differs from archive");
-    if version != 0 && writer.is_some_and(|clock| (clock == SourceClock::UnixMs) != (version == 2))
-    {
-        return Err(wrong_clock());
-    }
-    // New indexes write smaller WAL frames for each individual commit.
-    // SQLite leaves the page size of populated databases unchanged.
-    db.execute_batch("PRAGMA page_size=1024; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
-       CREATE TABLE IF NOT EXISTS fragments(
-          id INTEGER NOT NULL, init INTEGER NOT NULL, pos INTEGER NOT NULL, len INTEGER NOT NULL, crc INTEGER NOT NULL,
-          start INTEGER NOT NULL, end INTEGER NOT NULL CHECK(end>start), PRIMARY KEY(id,pos)
-       ) WITHOUT ROWID;
-       CREATE INDEX IF NOT EXISTS times ON fragments(start,end);
-       CREATE INDEX IF NOT EXISTS spans ON fragments(end-start);").map_err(io::Error::other)?;
-    if version == 0 {
-        let tx = db.transaction().map_err(io::Error::other)?;
-        tx.execute_batch(include_str!("history.sql"))
-            .map_err(io::Error::other)?;
-        if writer == Some(SourceClock::UnixMs) {
-            // Only an empty archive can opt in. Version 2 uses the same
-            // range index, but prevents older writers from mixing clocks.
-            if tx
-                .query_row("SELECT EXISTS(SELECT 1 FROM fragments)", [], |row| {
-                    row.get::<_, bool>(0)
-                })
-                .map_err(io::Error::other)?
-                || fs::read_dir(dir.join(".capture-watch"))?
-                    .next()
-                    .transpose()?
-                    .is_some()
-            {
-                return Err(wrong_clock());
-            }
-            tx.pragma_update(None, "user_version", 2)
-                .map_err(io::Error::other)?;
-        }
-        tx.commit().map_err(io::Error::other)?;
-    }
-    Ok(db)
-}
-
-// Each successful decode earns its own durable acknowledgment. A later
-// read or index failure must not roll back an already verified prefix.
-fn process(
-    dir: &Path,
-    db: &Connection,
-    decoder: &mut Decoder,
-    job: Job,
-    peaks: &mut [Duration; 2],
-    monitor: Option<&Monitor>,
-) -> io::Result<()> {
-    let (f, closed, sync) = match job {
-        Job::Seal(path) => return fs::remove_file(path),
-        Job::Verify(f, closed, sync) => (f, closed, sync),
-    };
-    let dequeued = Instant::now();
-    let age = dequeued.duration_since(closed);
-    peaks[0] = peaks[0].max(age);
-    if age >= Duration::from_secs(2) {
-        eprintln!("verification lag {} ms", age.as_millis());
-    }
-    f.copy_checked(dir, decoder.input()?, None)?;
-    let checked = Instant::now();
-    let Some(evidence) = decoder.check(monitor.is_some())? else {
-        if let Some(monitor) = monitor {
-            monitor.verdict(closed, None);
-        }
-        eprintln!("rejected fragment {} at {}", f.id, f.offset);
-        return Ok(());
-    };
-    let decoded_at = Instant::now();
-    let (start, end) = (ms(evidence.span.start)?, ms(evidence.span.end)?);
-    let inserted = db
-        .prepare_cached("INSERT INTO fragments VALUES(?,?,?,?,?,?,?)")
-        .and_then(|mut stmt| {
-            stmt.execute(params![f.id, f.init, f.offset, f.len, f.crc, start, end])
+impl Verifier {
+    fn new(target: Option<&crate::samples::Target>) -> io::Result<Self> {
+        Ok(Self {
+            decoder: Decoder::new(target)?,
+            peaks: [Duration::ZERO; 2],
+            unresolved: None,
         })
-        .map_err(io::Error::other)?;
-    if inserted != 1 {
-        return Err(io::Error::other(
-            "archive index did not insert the fragment",
-        ));
     }
-    let committed = Instant::now();
-    peaks[1] = peaks[1].max(committed.duration_since(closed));
-    if let Some(monitor) = monitor {
-        let latency = Latency {
-            sync,
-            queue: age,
-            read: checked.duration_since(dequeued),
-            decode: decoded_at.duration_since(checked),
-            index: committed.duration_since(decoded_at),
+
+    // Each successful decode earns its own durable acknowledgment. A later
+    // read or index failure must not roll back an already verified prefix.
+    fn process(
+        &mut self,
+        dir: &Path,
+        db: &Connection,
+        job: Job,
+        monitor: Option<&Monitor>,
+        mut publisher: Option<&mut analysis::Publisher>,
+    ) -> io::Result<()> {
+        let (f, closed, sync) = match job {
+            Job::Seal(pending) => return pending.seal(dir, self.unresolved.take()),
+            Job::Verify(f, closed, sync) => (f, closed, sync),
         };
-        monitor.verdict(closed, Some((evidence, latency)));
+        let dequeued = Instant::now();
+        let age = dequeued.duration_since(closed);
+        self.peaks[0] = self.peaks[0].max(age);
+        if age >= Duration::from_secs(2) {
+            eprintln!("verification lag {} ms", age.as_millis());
+        }
+        self.decoder.stage(dir, &f, None)?;
+        let checked = Instant::now();
+        let request = if publisher
+            .as_deref_mut()
+            .is_some_and(analysis::Publisher::ready)
+        {
+            Request::Select
+        } else if monitor.is_some() {
+            Request::Inspect
+        } else {
+            Request::Verify
+        };
+        let verdict = self.decoder.check(request)?;
+        let Verdict::Verified(evidence, batch) = verdict else {
+            if matches!(verdict, Verdict::Inconclusive) {
+                self.unresolved = Some(f.id);
+                eprintln!(
+                    "event=decode_unresolved id={} pos={} pending=1",
+                    f.id, f.offset
+                );
+            }
+            if let Some(monitor) = monitor {
+                monitor.verdict(closed, None);
+            }
+            eprintln!("rejected fragment {} at {}", f.id, f.offset);
+            return Ok(());
+        };
+        let decoded_at = Instant::now();
+        let Range { start, end } = evidence.span;
+        let commit_id = index::admit(db, &f, start, end)?;
+        let committed = Instant::now();
+        let offer = publisher.map_or(Offer::Disabled, |channel| {
+            channel.publish(
+                batch.as_ref(),
+                [f.id, f.offset, f.crc.into(), start, end, commit_id],
+            )
+        });
+        self.peaks[1] = self.peaks[1].max(committed.duration_since(closed));
+        if let Some(monitor) = monitor {
+            let metrics = Metrics {
+                offer,
+                sync,
+                queue: age,
+                read: checked.duration_since(dequeued),
+                decode: decoded_at.duration_since(checked),
+                index: committed.duration_since(decoded_at),
+            };
+            monitor.verdict(closed, Some((evidence, metrics)));
+        }
+        if start.is_multiple_of(90) && end.is_multiple_of(90) {
+            crate::watch::notify(format_args!(
+                "archive/{}.mp4 {} {} {}",
+                f.id,
+                f.offset,
+                start / 90,
+                end / 90
+            ));
+        } else {
+            crate::watch::notify(format_args!(
+                "archive/{}.mp4 {} {start} {end} ticks90k",
+                f.id, f.offset
+            ));
+        }
+        Ok(())
     }
-    crate::watch::notify(format_args!(
-        "archive/{}.mp4 {} {start} {end}",
-        f.id, f.offset
-    ));
-    Ok(())
 }
 
 pub(super) fn recover(dir: &Path) -> io::Result<()> {
@@ -514,7 +528,7 @@ pub(super) fn recover(dir: &Path) -> io::Result<()> {
 }
 
 fn reconcile(dir: &Path, db: &Connection) -> io::Result<()> {
-    let mut decoder = Decoder::new(None)?;
+    let mut verifier = Verifier::new(None)?;
     for entry in fs::read_dir(dir.join(".capture-watch"))? {
         let entry = entry?;
         let path = entry.path();
@@ -527,9 +541,11 @@ fn reconcile(dir: &Path, db: &Connection) -> io::Result<()> {
             .ok_or_else(|| invalid("invalid pending name"))?;
         let mut file = File::open(&path)?;
         file.sync_data()?;
+        let pending = Pending::new(id, path, &file)?;
         let mut scan = || -> io::Result<()> {
             let init = pair(&mut file, *b"ftyp", *b"moov")?
                 .ok_or_else(|| invalid("missing initialization"))?;
+            pending.retain(dir)?;
             let mut offset = init.len() as u64;
             while let Some(body) = pair(&mut file, *b"moof", *b"mdat")? {
                 let f = Fragment::new(id, &init, offset, &body)?;
@@ -549,22 +565,40 @@ fn reconcile(dir: &Path, db: &Connection) -> io::Result<()> {
                     }
                     continue;
                 }
-                process(
-                    dir,
-                    db,
-                    &mut decoder,
-                    Job::Verify(f, Instant::now(), Duration::ZERO),
-                    &mut [Duration::ZERO; 2],
-                    None,
-                )?;
+                // Only malformed archive bytes justify quarantine. An
+                // incomplete worker reply must leave this file retryable.
+                verifier
+                    .process(
+                        dir,
+                        db,
+                        Job::Verify(f, Instant::now(), Duration::ZERO),
+                        None,
+                        None,
+                    )
+                    .map_err(io::Error::other)?;
             }
             Ok(())
         };
         match scan() {
-            Ok(()) => fs::remove_file(path)?,
+            Ok(()) => {
+                // A previous repair may have linked the file but failed its directory sync.
+                File::open(dir.join("archive"))?.sync_all()?;
+                pending.seal(dir, verifier.unresolved.take())?;
+            }
             Err(e) if matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof) => {
                 eprintln!("incomplete archive {id}: {e}");
-                fs::rename(&path, path.with_extension("rejected"))?;
+                pending.check(&pending.path)?;
+                if verifier.unresolved.take() == Some(id) {
+                    // Retry the complete prefix before quarantining this tail.
+                    continue;
+                }
+                renameat_with(
+                    CWD,
+                    &pending.path,
+                    CWD,
+                    pending.path.with_extension("rejected"),
+                    RenameFlags::NOREPLACE,
+                )?;
             }
             Err(e) => return Err(e),
         }
@@ -574,6 +608,7 @@ fn reconcile(dir: &Path, db: &Connection) -> io::Result<()> {
 
 pub(super) fn run(
     dir: &Path,
+    source: &Path,
     queue: usize,
     sample_socket: Option<&crate::samples::Target>,
     stop: &AtomicBool,
@@ -592,29 +627,36 @@ pub(super) fn run(
     if let Some(guard) = monitor {
         let latest = db
             .query_row(
-                "SELECT end FROM history_ranges ORDER BY start DESC LIMIT 1",
+                "SELECT end90 FROM history_ranges ORDER BY start90 DESC LIMIT 1",
                 [],
                 |row| row.get(0),
             )
             .optional()
             .map_err(io::Error::other)?;
-        guard.resume(latest.map(Duration::from_millis));
+        guard.resume(latest);
     }
     let (tx, rx) = mpsc::sync_channel(queue);
-    let mut decoder = Decoder::new(sample_socket)?;
+    let mut worker = Verifier::new(sample_socket)?;
+    let (epoch, _) = index::identity(&db)?;
+    let mut publisher = monitor.and_then(|_| match analysis::Publisher::open(source, epoch) {
+        Ok(publisher) => Some(publisher),
+        Err(e) => {
+            eprintln!("event=analysis_disabled kind={:?}", e.kind());
+            None
+        }
+    });
     thread::scope(|scope| {
         let verifier = scope.spawn(move || {
-            let mut peaks = [Duration::ZERO; 2];
             for job in rx {
-                if let Err(e) = process(dir, &db, &mut decoder, job, &mut peaks, monitor) {
+                if let Err(e) = worker.process(dir, &db, job, monitor, publisher.as_mut()) {
                     stop.store(true, Ordering::Relaxed);
                     return Err(e);
                 }
             }
             eprintln!(
                 "verification peak wait_ms={} total_ms={}",
-                peaks[0].as_millis(),
-                peaks[1].as_millis()
+                worker.peaks[0].as_millis(),
+                worker.peaks[1].as_millis()
             );
             Ok(())
         });
@@ -631,34 +673,103 @@ pub(super) fn run(
     })
 }
 
-fn reader(dir: &Path) -> io::Result<Connection> {
-    Connection::open_with_flags(
+fn reader(dir: &Path) -> io::Result<(Connection, SourceClock, [u8; 16], u64)> {
+    let db = Connection::open_with_flags(
         dir.join("archive/index.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
-    .map_err(io::Error::other)
+    .map_err(io::Error::other)?;
+    let clock = index::clock(&db)?;
+    let (epoch, edits) = index::validate(&db)?;
+    Ok((db, clock, epoch, edits))
 }
 
-fn ms(t: Duration) -> io::Result<u64> {
-    u64::try_from(t.as_millis()).map_err(io::Error::other)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Units {
+    Milliseconds,
+    Ticks,
 }
 
-pub(super) fn query(dir: &Path, action: &str, window: Option<Range<Duration>>) -> io::Result<()> {
-    let db = reader(dir)?;
+impl Units {
+    fn print_fragment(self, f: &Fragment, times: &Range<u64>) -> io::Result<()> {
+        let scale = self.scale();
+        if !times.start.is_multiple_of(scale) || !times.end.is_multiple_of(scale) {
+            return Err(invalid(
+                "fractional fragment boundary, retry with --ticks90k",
+            ));
+        }
+        let kind = if self == Units::Ticks {
+            "fragment90k"
+        } else {
+            "fragment"
+        };
+        writeln!(
+            io::stdout().lock(),
+            "{kind} archive/{}.mp4 {} {} {} {} {}",
+            f.id,
+            f.init,
+            f.offset,
+            f.len,
+            times.start / scale,
+            times.end / scale
+        )
+    }
+
+    fn scale(self) -> u64 {
+        match self {
+            Self::Milliseconds => 90,
+            Self::Ticks => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Milliseconds => "ms",
+            Self::Ticks => "ticks90k",
+        }
+    }
+
+    fn window(self, start: &str, end: &str) -> io::Result<Range<u64>> {
+        let ticks = |s: &str| {
+            s.parse::<u64>()
+                .ok()
+                .and_then(|v| v.checked_mul(self.scale()))
+                .filter(|&v| i64::try_from(v).is_ok())
+                .ok_or_else(|| invalid("invalid archive timestamp"))
+        };
+        let window = ticks(start)?..ticks(end)?;
+        if window.is_empty() {
+            return Err(invalid("expected START < END"));
+        }
+        Ok(window)
+    }
+}
+
+pub(super) fn query(dir: &Path, action: &str, args: &[String]) -> io::Result<()> {
+    let (units, args) = match args {
+        [mode, rest @ ..] if mode == "--ticks90k" => (Units::Ticks, rest),
+        _ => (Units::Milliseconds, args),
+    };
+    let (db, clock, ..) = reader(dir)?;
     let mut decoder = (action == "verify")
         .then(|| Decoder::new(None))
         .transpose()?;
-    let mut respond = |window: Range<Duration>| {
+    let mut respond = |start: &str, end: &str| {
+        let window = units.window(start, end)?;
         // A persistent reader can see a new index format between requests.
-        schema_version(&db)?;
+        if index::clock(&db)? != clock {
+            return Err(invalid("archive clock changed during query"));
+        }
         match action {
-            "history" => indexed(&db, window),
-            "review" => review(dir, &db, &window),
-            _ => media_window(dir, &db, window, decoder.as_mut()),
+            "history" => indexed(&db, window, units),
+            "review" => review(dir, &db, &window, units),
+            _ => media_window(dir, &db, window, units, decoder.as_mut()),
         }
     };
-    if let Some(window) = window {
-        return respond(window);
+    match args {
+        [start, end] => return respond(start, end),
+        [mode] if mode == "--stdin" => {}
+        _ => return Err(invalid("expected [--ticks90k] (START END | --stdin)")),
     }
     let mut input = io::stdin().lock();
     let mut line = String::new();
@@ -669,51 +780,58 @@ pub(super) fn query(dir: &Path, action: &str, window: Option<Range<Duration>>) -
         }
         let mut fields = line.split_ascii_whitespace();
         let (Some(start), Some(end), None) = (fields.next(), fields.next(), fields.next()) else {
-            return Err(invalid("expected START_MS END_MS"));
+            return Err(invalid("expected START END"));
         };
         if !line.ends_with('\n') {
             return Err(invalid("missing newline or oversized archive request"));
         }
-        respond(crate::time_window(start, end)?)?;
+        respond(start, end)?;
         writeln!(io::stdout().lock(), "done")?;
     }
 }
 
-fn indexed(db: &Connection, window: Range<Duration>) -> io::Result<()> {
+fn indexed(db: &Connection, window: Range<u64>, units: Units) -> io::Result<()> {
     // An arbitrarily slow reader must not pin the live WAL. Snapshot just
     // the disjoint ranges for this reply in SQLite's spillable temp store.
-    let (lo, hi) = (ms(window.start)?, ms(window.end)?);
+    let Range { start: lo, end: hi } = window;
     db.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS reply(start INTEGER PRIMARY KEY,end INTEGER);
+        "CREATE TEMP TABLE IF NOT EXISTS reply(start90 INTEGER PRIMARY KEY,end90 INTEGER);
                       DELETE FROM temp.reply;",
     )
     .map_err(io::Error::other)?;
     db.prepare_cached(
-        "INSERT INTO temp.reply SELECT start,end FROM history_ranges
-         WHERE start >= coalesce((SELECT max(start) FROM history_ranges WHERE start<=?1),?1)
-         AND start < ?2 AND end > ?1",
+        "INSERT INTO temp.reply SELECT start90,end90 FROM history_ranges
+         WHERE start90 >= coalesce((SELECT max(start90) FROM history_ranges WHERE start90<=?1),?1)
+         AND start90 < ?2 AND end90 > ?1",
     )
     .and_then(|mut stmt| stmt.execute([lo, hi]))
     .map_err(io::Error::other)?;
     let mut stmt = db
-        .prepare_cached("SELECT start,end FROM temp.reply ORDER BY start")
+        .prepare_cached("SELECT start90,end90 FROM temp.reply ORDER BY start90")
         .map_err(io::Error::other)?;
     let rows = stmt
         .query_map([], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)))
         .map_err(io::Error::other)?;
-    let mut end = lo;
+    let scale = units.scale();
+    let mut end = lo / scale;
     let mut out = io::BufWriter::new(io::stdout().lock());
     for row in rows {
         let (start, stop) = row.map_err(io::Error::other)?;
-        if start > end {
-            writeln!(out, "unknown {end}..{start} ms")?;
+        // Only whole units of merged coverage count. Rounding each GOP
+        // before merging could invent a gap at every fractional boundary.
+        let begin = start.max(lo).div_ceil(scale);
+        let last = stop.min(hi) / scale;
+        if begin >= last {
+            continue;
         }
-        let begin = start.max(lo);
-        end = stop.min(hi);
-        writeln!(out, "indexed {begin}..{end} ms")?;
+        if begin > end {
+            writeln!(out, "unknown {end}..{begin} {}", units.label())?;
+        }
+        end = last;
+        writeln!(out, "indexed {begin}..{end} {}", units.label())?;
     }
-    if end < hi {
-        writeln!(out, "unknown {end}..{hi} ms")?;
+    if end < hi / scale {
+        writeln!(out, "unknown {end}..{} {}", hi / scale, units.label())?;
     }
     out.flush()
 }
@@ -728,10 +846,10 @@ fn page(
 ) -> io::Result<Vec<(Fragment, Range<u64>)>> {
     let mut stmt = db
         .prepare_cached(
-            "SELECT id,init,pos,len,crc,start,end FROM fragments
-         WHERE (start,end,id,pos) > (?1,?2,?3,?4)
-         AND (start,end,id,pos) <= (?5,?6,?7,?8) AND end > ?9
-         ORDER BY start,end,id,pos LIMIT 64",
+            "SELECT id,init,pos,len,crc,start90,end90 FROM fragments
+         WHERE (start90,end90,id,pos) > (?1,?2,?3,?4)
+         AND (start90,end90,id,pos) <= (?5,?6,?7,?8) AND end90 > ?9
+         ORDER BY start90,end90,id,pos LIMIT 64",
         )
         .map_err(io::Error::other)?;
     let [start, end, id, pos] = after;
@@ -750,11 +868,11 @@ fn page(
 
 // A reconnect may repeat an entire GOP. Check every identical-time
 // copy before emitting pixels. A matching CRC alone cannot prove equality.
-fn review(dir: &Path, db: &Connection, window: &Range<Duration>) -> io::Result<()> {
-    let (start, end) = (ms(window.start)?, ms(window.end)?);
+fn review(dir: &Path, db: &Connection, window: &Range<u64>, units: Units) -> io::Result<()> {
+    let Range { start, end } = *window;
     let until = db
         .prepare_cached(
-            "SELECT id,pos FROM fragments WHERE start=? AND end=?
+            "SELECT id,pos FROM fragments WHERE start90=? AND end90=?
          ORDER BY id DESC,pos DESC LIMIT 1",
         )
         .map_err(io::Error::other)?
@@ -788,25 +906,26 @@ fn review(dir: &Path, db: &Connection, window: &Range<Duration>) -> io::Result<(
             }
         }
     }
-    decoder::review(&input, window)
+    decoder::review(&input, window, units == Units::Ticks)
 }
 
 fn media_window(
     dir: &Path,
     db: &Connection,
-    window: Range<Duration>,
+    window: Range<u64>,
+    units: Units,
     mut decoder: Option<&mut Decoder>,
 ) -> io::Result<()> {
     // A live recorder can append faster than a scrub decodes. Freeze its
     // upper key and maximum lookback together, before reading any media.
-    let lo = ms(window.start)?;
+    let lo = window.start;
     let (until, longest): ([u64; 4], u64) = db
         .prepare_cached(
-            "SELECT start,end,id,pos,(SELECT max(end-start) FROM fragments)
-         FROM fragments WHERE start < ?1 ORDER BY start DESC,end DESC,id DESC,pos DESC LIMIT 1",
+            "SELECT start90,end90,id,pos,(SELECT max(end90-start90) FROM fragments)
+         FROM fragments WHERE start90 < ?1 ORDER BY start90 DESC,end90 DESC,id DESC,pos DESC LIMIT 1",
         )
         .map_err(io::Error::other)?
-        .query_row([ms(window.end)?], |row| {
+        .query_row([window.end], |row| {
             Ok((
                 [row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?],
                 row.get(4)?,
@@ -816,9 +935,12 @@ fn media_window(
         .map_err(io::Error::other)?
         .unwrap_or(([0; 4], 0));
     let mut after = [lo.saturating_sub(longest), 0, 0, 0];
-    let mut spans: Vec<Range<Duration>> = Vec::new();
+    let mut spans: Vec<Range<u64>> = Vec::new();
     let mut damaged = false;
-    let mut previous: Option<(Fragment, Range<u64>)> = None;
+    // Reconnects can interleave copies of different recordings at the
+    // same time. Keep at most one page of representatives, never pixels.
+    let mut interval = 0..0;
+    let mut copies = VecDeque::new();
     while after < until {
         let rows = page(db, lo, after, until)?;
         if rows.is_empty() {
@@ -826,16 +948,17 @@ fn media_window(
         }
         for (f, times) in rows {
             after = [times.start, times.end, f.id, f.offset];
-            let span = Duration::from_millis(times.start)..Duration::from_millis(times.end);
-            let prior = previous
-                .as_ref()
-                .filter(|(_, t)| *t == times)
-                .map(|(f, _)| f);
+            if interval != times {
+                copies.clear();
+                interval = times.clone();
+            }
+            let prior = copies.iter().rev().find(|p| f.could_repeat(p));
             let read = match &mut decoder {
-                Some(d) => f.copy_checked(dir, d.input()?, prior),
+                Some(d) => d.stage(dir, &f, prior),
                 None => f.copy_checked(dir, io::sink(), prior),
             };
             let replay = match read {
+                Ok(Replay::Identical) => continue,
                 Ok(replay) => replay,
                 Err(e) => {
                     damaged = true;
@@ -847,44 +970,45 @@ fn media_window(
                 }
             };
             if let Some(d) = &mut decoder
-                && d.check(false)?.as_ref().map(|d| &d.span) != Some(&span)
+                && !matches!(d.check(Request::Verify)?, Verdict::Verified(e, _) if e.span == times)
             {
                 damaged = true;
                 eprintln!("excluded invalid fragment {} at {}", f.id, f.offset);
                 continue;
             }
             match replay {
-                Replay::Identical => continue,
                 Replay::PriorUnavailable(e) => {
                     damaged = true;
-                    eprintln!("earlier copy at {} ms unavailable: {e}", times.start);
+                    eprintln!("earlier copy at {} ticks90k unavailable: {e}", times.start);
                 }
-                Replay::Distinct if prior.is_some() => {
-                    eprintln!("conflicting footage at {} ms", times.start);
+                Replay::Distinct if !copies.is_empty() => {
+                    eprintln!("conflicting footage at {} ticks90k", times.start);
                 }
-                Replay::Distinct => {}
+                _ => {}
             }
-            writeln!(
-                io::stdout().lock(),
-                "fragment archive/{}.mp4 {} {} {} {} {}",
-                f.id,
-                f.init,
-                f.offset,
-                f.len,
-                times.start,
-                times.end
-            )?;
-            previous = Some((f, times));
+            units.print_fragment(&f, &times)?;
+            if copies.len() == 64 {
+                copies.pop_front();
+            }
+            copies.push_back(f);
             if let Some(last) = spans.last_mut()
-                && last.end >= span.start
+                && last.end >= times.start
             {
-                last.end = last.end.max(span.end);
+                last.end = last.end.max(times.end);
             } else {
-                spans.push(span);
+                spans.push(times);
             }
         }
     }
-    crate::report_gaps(window, &spans)?;
+    for gap in argus_timeline::recording_gaps(window, &spans) {
+        writeln!(
+            io::stdout().lock(),
+            "unknown {}..{} {}",
+            gap.start / units.scale(),
+            gap.end / units.scale(),
+            units.label()
+        )?;
+    }
     if decoder.is_some() && damaged {
         return Err(invalid("damaged archive evidence"));
     }

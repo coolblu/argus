@@ -5,6 +5,8 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import resource
+import select
 import socket
 import sqlite3
 import struct
@@ -24,6 +26,8 @@ UNIX = "source_clock=unix_ms\n"
 
 
 class IngestFixture(unittest.TestCase):
+    expected_exit = 0
+
     @classmethod
     def setUpClass(cls):
         folder = tempfile.TemporaryDirectory()
@@ -67,7 +71,7 @@ class IngestFixture(unittest.TestCase):
             self.worker.wait()
             raise
         self.errors = errors
-        self.assertEqual(self.worker.returncode, 0, errors)
+        self.assertEqual(self.worker.returncode, self.expected_exit, errors)
 
     def reconnect(self):
         self.connection.close()
@@ -92,13 +96,16 @@ class IngestFixture(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, status)
             self.assertIsNone(self.worker.poll())
 
-    def assert_archive(self, end, expected, gaps, *, ticks=9000):
+    def assert_archive(self, end, expected, gaps, *, ticks=9000, exact=False):
         self.reconnect()
         self.stop()
-        rows = sp.check_output([RECORDER, "verify", self.camera, "0", str(end)],
+        units = ["--ticks90k"] if exact else []
+        scale = 1 if exact else 90
+        rows = sp.check_output([RECORDER, "verify", self.camera, *units, "0", str(end)],
                                text=True, timeout=15).splitlines()
         self.assertEqual([r for r in rows if r.startswith("unknown ")], gaps)
-        fragments = [r.split() for r in rows if r.startswith("fragment ")]
+        tag = "fragment90k " if exact else "fragment "
+        fragments = [r.split() for r in rows if r.startswith(tag)]
         self.assertEqual([(int(r[-2]), int(r[-1])) for r in fragments],
                          [(start, finish) for start, finish, _ in expected])
         scratch = self.runtime / "one.mp4"
@@ -106,9 +113,9 @@ class IngestFixture(unittest.TestCase):
             _, name, header, pos, length, _, _ = row
             decoded = fragment_pictures(self.camera / name, int(header), int(pos), int(length),
                                         scratch, {})
-            self.assertEqual(len(decoded) * ticks, (finish - start) * 90)
+            self.assertEqual(len(decoded) * ticks, (finish - start) * scale)
             for i, (pts, duration, size, crc) in enumerate(decoded):
-                self.assertEqual((int(pts), int(duration)), (start * 90 + i * ticks, ticks))
+                self.assertEqual((int(pts), int(duration)), (start * scale + i * ticks, ticks))
                 self.assertEqual((size, crc), self.reference[index+i][2:])
         return fragments
 
@@ -146,7 +153,7 @@ class Ingest(IngestFixture):
         _, name, header, pos, *_ = rows[0]
         first = (self.camera / name).read_bytes()[:int(pos)]
         with closing(sqlite3.connect(self.camera / "archive/index.sqlite")) as db:
-            db.execute("INSERT INTO fragments VALUES(?,?,?,?,?,0,2000)",
+            db.execute("INSERT INTO fragments VALUES(NULL,?,?,?,?,?,0,180000)",
                        (int(Path(name).stem), int(header), int(header),
                         int(pos)-int(header), zlib.crc32(first)))
             db.commit()
@@ -325,6 +332,43 @@ class Ingest(IngestFixture):
         history = sp.check_output([RECORDER, "history", self.camera, "0", "4000"], timeout=5)
         self.assertEqual(history, b"indexed 0..4000 ms\n")
 
+    def test_in_band_rate_change_cannot_set_the_next_groups_duration(self):
+        # The middle group supplies its own 15 fps sequence header. The final
+        # one must use the 10 fps movie header again, even in a warm worker.
+        def groups(rate, repeat):
+            movie = sp.check_output(FF + [
+                "-f", "lavfi", "-i", f"testsrc2=size=160x96:rate={rate}:duration=2",
+                "-threads", "1", "-c:v", "libx264", "-g", str(rate), "-sc_threshold", "0",
+                "-bf", "0", "-x264-params", f"repeat-headers={repeat}", "-movie_timescale",
+                "90000", "-video_track_timescale", "90000", "-movflags",
+                "+frag_keyframe+delay_moov+default_base_moof+skip_trailer", "-f", "mp4", "-",
+            ], timeout=10)
+            self.assertEqual(movie.count(b"moof"), 2)
+            split = movie.rindex(b"moof") - 4
+            return movie[:split], bytearray(movie[split:])
+
+        first, last = groups(10, 0)
+        _, middle = groups(15, 1)
+        struct.pack_into(">I", last, last.index(b"mfhd")+8, 3)
+        struct.pack_into(">Q", last, last.index(b"tfdt")+8, 180000)
+        duration = last.index(b"tfhd")+12
+        self.assertEqual(struct.unpack_from(">I", last, duration), (9000,))
+        for declared, tail in [(9000, "fragment90k"), (6000, "unknown")]:
+            camera = self.runtime / str(declared)
+            (camera / "archive").mkdir(parents=True)
+            sp.run([RECORDER, "recover", camera], check=True, timeout=5)
+            struct.pack_into(">I", last, duration, declared)
+            (camera / ".capture-watch/1.pending").write_bytes(first + middle + last)
+            sp.run([RECORDER, "recover", camera], check=True, timeout=10)
+            report = sp.check_output([RECORDER, "verify", camera, "--ticks90k", "0", "270000"],
+                                     text=True, timeout=10).splitlines()
+            self.assertEqual([row.split()[0] for row in report], ["fragment90k", "fragment90k", tail])
+            self.assertTrue(report[0].endswith(" 0 90000") and report[1].endswith(" 90000 180000"))
+            if declared == 9000:
+                self.assertTrue(report[2].endswith(" 180000 270000"))
+            else:
+                self.assertEqual(report[2], "unknown 180000..270000 ticks90k")
+
     def test_unsupported_picture_hints_never_block_valid_video(self):
         path = self.runtime / "444.ts"
         sp.run(FF + ["-f", "lavfi", "-i", "testsrc=size=160x96:rate=10:duration=4",
@@ -339,7 +383,7 @@ class Ingest(IngestFixture):
         self.assertEqual(status["unchanged_ms"], "0")
         self.assert_archive(4000, [(t*1000, t*1000+1000, t*10) for t in range(4)], [])
 
-    def test_first_commit_needs_only_two_following_small_pictures(self):
+    def sized_transport(self):
         with (self.runtime / "source.ts").open("w+b") as out:
             pull(self.frames[:40], out).check_returncode()
             out.seek(0)
@@ -348,6 +392,42 @@ class Ingest(IngestFixture):
             "ffprobe", "-v", "error", "-show_entries", "packet=pos,pts",
             "-of", "json", "-",
         ], input=data, timeout=10))["packets"]
+        return data, packets
+
+    def test_cut_in_sized_picture_preserves_the_previous_picture(self):
+        data, packets = self.sized_transport()
+        # EOF inside the third keyframe. The source need not signal an error.
+        pos = int(packets[30]["pos"])
+        self.assertGreater(int(packets[31]["pos"]) - pos, 188)
+        self.start()
+        self.connection.sendall(data[:pos + 188])
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10)], ["unknown 3000..4000 ms"])
+        self.assertIn(b"incomplete video PES", self.errors)
+
+    def test_partial_hevc_picture_preserves_the_exact_59_picture_prefix(self):
+        path = self.runtime / "sized.ts"
+        sp.run(FF + ["-f", "lavfi", "-i", "testsrc2=size=160x96:rate=15:duration=4",
+                     "-c:v", "libx265", "-threads", "1", "-g", "30", "-bf", "0",
+                     "-x265-params", "pools=none:frame-threads=1:scenecut=0:open-gop=0:log-level=error",
+                     "-omit_video_pes_length", "0", "-mpegts_copyts", "1", path],
+               check=True, timeout=15)
+        self.reference = pictures(path, {})
+        self.assertEqual(len(self.reference), 60)
+        packets = json.loads(sp.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "packet=pos,pts",
+            "-of", "json", path,
+        ], timeout=10))["packets"]
+        self.assertEqual(packets[-1]["pts"], 354000)
+        cut = int(packets[-1]["pos"]) + 188
+        self.assertLess(cut, path.stat().st_size)
+        self.start()
+        self.connection.sendall(path.read_bytes()[:cut])
+        self.assert_archive(360000, [(0, 180000, 0), (180000, 354000, 30)],
+                            ["unknown 354000..360000 ticks90k"], ticks=6000, exact=True)
+        self.assertIn(b"incomplete video PES", self.errors)
+
+    def test_first_commit_needs_only_two_following_small_pictures(self):
+        data, packets = self.sized_transport()
         self.assertEqual(packets[12]["pts"], 108000)
         end = int(packets[12]["pos"])
         self.start(idle=20000)
@@ -355,6 +435,22 @@ class Ingest(IngestFixture):
         self.assertEqual(self.health(1)["media_end_ms"], "1000")
         self.connection.sendall(data[end:])
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+
+    def test_decoder_open_failure_cannot_retire_intact_pictures(self):
+        data, packets = self.sized_transport()
+        split = int(packets[12]["pos"])
+        with tempfile.TemporaryFile() as log:
+            self.start(idle=20000, stderr=log)
+            self.connection.sendall(data[:split])
+            self.assertEqual(self.health(1)["media_end_ms"], "1000")
+            lines = os.pread(log.fileno(), 4096, 0).splitlines()
+            pid, = [int(s.split()[-1]) for s in lines if s.startswith(b"decoder pid ")]
+            self.assertIn(f"PPid:\t{self.worker.pid}\n", Path(f"/proc/{pid}/status").read_text())
+            # Prevent opening the next checked memory file in this child only.
+            resource.prlimit(pid, resource.RLIMIT_NOFILE, (3, 3))
+            self.connection.sendall(data[split:])
+            self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+            self.assertIn(b"decoder unavailable", os.pread(log.fileno(), 4096, 0))
 
     def test_repeated_pictures_are_reported_without_discarding_quiet_video(self):
         # Three independent still GOPs followed by a different still frame.
@@ -565,6 +661,132 @@ class Ingest(IngestFixture):
             streams = sp.check_output(["ffprobe", "-v", "error", "-show_entries",
                                        "stream=codec_name", "-of", "csv=p=0", path], timeout=10)
             self.assertEqual(streams.splitlines(), [b"h264"])
+
+
+class Analysis(IngestFixture):
+    def connect(self):
+        peer = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(peer.close)
+        peer.settimeout(5)
+        peer.connect(str(self.runtime / "analysis.sock"))
+        return peer
+
+    def receive(self, peer, sequence, start):
+        data, rights, flags, _ = socket.recv_fds(peer, 80, 1)
+        self.assertEqual(len(rights), 1)
+        with os.fdopen(rights[0], "rb") as batch:
+            self.assertFalse(flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+            magic, serial, file_id, pos, crc, a, b, commit, epoch = struct.unpack("<8s7Q16s", data)
+            self.assertEqual((magic, serial, a, b), (b"ARGUSF1\n", sequence, start, start+180000))
+            with closing(sqlite3.connect(self.camera / "archive/index.sqlite")) as db:
+                self.assertEqual(db.execute(
+                    "SELECT crc,start90,end90,commit_id,(SELECT epoch FROM archive_info) FROM fragments WHERE id=? AND pos=?",
+                    (file_id, pos)).fetchone(), (crc, a, b, commit, epoch))
+            seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+            self.assertEqual(fcntl.fcntl(batch, fcntl.F_GET_SEALS) & seals, seals)
+            batch.seek(0)
+            count, width, height = struct.unpack("<III", batch.read(12))
+            self.assertEqual((width, height), (640, 360))
+            self.assertIn(count, (1, 2))
+            previous = a-1
+            for _ in range(count):
+                pts, = struct.unpack("<Q", batch.read(8))
+                self.assertTrue(previous < pts < b)
+                self.assertEqual(pts % 9000, 0)
+                previous = pts
+                raw = batch.read(width*height*3//2)
+                size, checksum = self.reference[pts//9000][2:]
+                self.assertEqual((len(raw), zlib.adler32(raw, 0)), (int(size), int(checksum, 16)))
+            self.assertEqual(batch.read(1), b"")
+
+    def test_stalled_subscriber_and_bad_receipts_leave_recording_complete(self):
+        path = self.runtime / "input.ts"
+        fixture(path, "sd", 16)
+        self.reference = pictures(path, {})
+        packets = json.loads(sp.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "packet=pos", "-of", "json", path,
+        ], timeout=10))["packets"]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as stale:
+            stale.bind(str(self.runtime / "analysis.sock"))
+        self.start()
+        peer = self.connect()
+        with path.open("rb") as source:
+            def advance(groups):
+                end = int(packets[groups*20+5]["pos"])
+                self.connection.sendall(source.read(end-source.tell()))
+                self.assertEqual(self.health(groups)["verified"], str(groups))
+
+            advance(4)
+            status = self.health(4)
+            self.assertEqual((status["offer"], status["offered"], status["offer_missed"]),
+                             ("full", "3", "1"))
+            for i in range(3):
+                self.receive(peer, i+1, i*180000)
+            self.assertEqual(select.select([peer], [], [], 0)[0], [])
+            peer.sendall(struct.pack("<Q", 1))
+            advance(5)
+            status = self.health(5)
+            self.assertEqual((status["offer"], status["offered"], status["offer_missed"]),
+                             ("queued", "4", "1"))
+            self.receive(peer, 4, 4*180000)
+            peer.sendall(struct.pack("<Q", 3))  # next is 2
+            replacement = self.connect()
+            advance(6)
+            self.assertEqual(peer.recv(1), b"")
+            self.receive(replacement, 1, 5*180000)
+            replacement.close()
+            last = self.connect()
+            advance(7)
+            self.receive(last, 1, 6*180000)
+            self.connection.sendall(source.read())
+        self.assert_archive(16000, [(i*2000, i*2000+2000, i*20) for i in range(8)], [])
+        self.receive(last, 2, 7*180000)
+        self.assertEqual(last.recv(1), b"")
+        self.assertFalse((self.runtime / "analysis.sock").exists())
+
+    def test_ignored_insert_never_reaches_analysis(self):
+        path = self.runtime / "ignored.ts"
+        fixture(path, "sd", 2)
+        self.start()
+        peer = self.connect()
+        with closing(sqlite3.connect(self.camera / "archive/index.sqlite")) as db:
+            db.execute("CREATE TRIGGER skip BEFORE INSERT ON fragments BEGIN SELECT RAISE(IGNORE); END")
+            self.expected_exit = 1
+            self.connection.sendall(path.read_bytes())
+            self.connection.close()
+            self.assertEqual(self.worker.wait(timeout=15), 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM fragments").fetchone(), (0,))
+            self.assertEqual(peer.recv(1), b"")
+            db.execute("DROP TRIGGER skip")
+        sp.run([RECORDER, "recover", self.camera], check=True, capture_output=True, timeout=10)
+        self.assertEqual(sp.check_output([RECORDER, "history", self.camera, "0", "2000"],
+                                         timeout=10), b"indexed 0..2000 ms\n")
+
+    def test_pixel_file_larger_than_process_limit_does_not_kill_decoder(self):
+        # A compact stream fits, but a single 640x360 I420 picture exceeds 256 KiB.
+        path = self.runtime / "still.ts"
+        sp.run(FF + ["-f", "lavfi", "-i", "color=size=640x360:rate=10:duration=4",
+                     "-threads", "1", "-c:v", "libx264", "-g", "20", "-bf", "0",
+                     "-mpegts_copyts", "1", path], check=True, timeout=10)
+        self.reference = pictures(path, {})
+        self.start()
+        peer = self.connect()
+        resource.prlimit(self.worker.pid, resource.RLIMIT_FSIZE, (256 << 10, 256 << 10))
+        self.connection.sendall(path.read_bytes())
+        status = self.health(1)
+        self.assertEqual((status["verified"], status["offer"], status["offer_missed"]),
+                         ("1", "failed", "1"))
+        self.assert_archive(4000, [(0, 2000, 0), (2000, 4000, 20)], [])
+        self.assertEqual(peer.recv(1), b"")
+
+    def test_occupied_analysis_path_preserves_recording_and_existing_file(self):
+        target = self.runtime / "analysis.sock"
+        target.write_bytes(b"reserved")
+        self.start()
+        pull(self.frames[:40], self.connection).check_returncode()
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+        self.assertEqual(target.read_bytes(), b"reserved")
+        self.assertIn(b"event=analysis_disabled", self.errors)
 
 
 if __name__ == "__main__":

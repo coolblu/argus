@@ -190,11 +190,15 @@ if it stays unreachable. A disconnected fixture should report
 `ready=0 state=waiting` and exit 3.
 A trusted producer must listen on `/run/argus/fixture/source.sock`,
 accept reconnects and send 188-byte MPEG-TS packets. It owns cleanup of
-that path. The recorder owns `health.sock`. The private runtime directory
+that path. The recorder owns `health.sock` and the optional local
+[`analysis.sock`](analysis.md). The private runtime directory
 survives a service restart, then disappears on reboot. Coordinate lifetimes
 and remove a stale producer socket only when no producer owns it.
 The [media contract](../README.md#experimental-linux-archive) requires a
 stable time origin, supported cadence and decodable independent GOPs.
+Where the producer permits it, use a single picture per PES, include the
+payload length and keep the packets of a picture together. An interrupted
+picture can then be held back without sacrificing the preceding one.
 Only the first video track is copied. Camera enrollment is separate.
 
 ```sh
@@ -251,15 +255,57 @@ ExecStart=
 ExecStart=/usr/bin/argus-recorder serve %i /etc/argus/front.conf /srv/argus/recordings /run/argus
 ```
 
-Timed archives use index version 2. Media-clock archives use version 1.
-The service exits 78 for a mismatched clock or unsupported index version.
-Query bounds and results use the archive's clock in milliseconds, including
-after `recover`.
-Keep a compatible reader and a matching backup for each version. Earlier
-writers cannot resume a timed archive. Stop writers and close query
-sessions before migrating. Each request checks the index version, but
-a migration during a running query is unsafe. Never change `user_version`
-or replace the index to bypass this check.
+Media-clock archives use index version 3. Unix-clock archives use
+version 4. The service exits 78 for an incompatible clock or unsupported
+index version. The input header still uses milliseconds. The stored
+timestamps include the applied origin exactly once. The [archive
+commands](../README.md#experimental-linux-archive) take milliseconds by
+default. Use `--ticks90k` for exact unrounded timestamps and intervals.
+
+## Upgrade a millisecond archive
+
+Fresh cameras need no conversion. Drain **all** recorder instances before
+replacing the Debian package. The package refuses replacement while any
+instance is active. Then convert and validate each stopped camera separately.
+Keep independent recording available throughout maintenance.
+
+1. Stop the source, service, readers and analysis workers. Prevent
+   automatic restarts. Record the clock domain, the old revision, original
+   indexed ranges, original gaps and file inventory. Keep the compatible
+   binary. Close all query sessions before changing schema.
+2. Preserve the **whole** stopped camera on a separate trusted volume,
+   including hard links, hidden pending files and the matching SQLite
+   state. Follow the [copy checks](#move-to-a-different-disk). Work on
+   a disposable copy first. Reserve room for both indexes, the WAL
+   and temporary sorting space proportional to the fragment count.
+3. Use the new executable as the archive owner. For example, with the
+   stopped camera copy at `/srv/argus/recordings/front` run
+
+   ```sh
+   camera=/srv/argus/recordings/front
+   sudo -u argus argus-recorder migrate "$camera"
+   sudo -u argus argus-recorder recover "$camera"
+   ```
+
+   Check each exit status before continuing. `migrate` takes the camera
+   lock and replaces the millisecond index under one immediate transaction.
+   Versions 0 and 1 become version 3. Version 2 becomes version 4.
+   The conversion checks integer bounds before multiplying by 90,
+   preserves media identity and byte ranges, and rebuilds merged history.
+   It leaves media and pending links untouched. It refuses current or
+   unrecognized layouts, unsafe extensions and clock changes.
+4. Compare original media hashes, indexed intervals, unknown intervals
+   and recovered pending data. Run `verify DIR --ticks90k START END`
+   across the full retained clock range and check representative
+   playback before enabling the service. Old checksums and timestamps
+   still require a fresh scrub. The conversion cannot recover a previously
+   rejected tail in a sealed file. Preserve originals for separate
+   investigation. Never supply a new clock by changing `user_version`.
+5. Start one instance and verify new commits and health before repeating
+   elsewhere. Older readers and writers cannot use the new schema.
+   For rollback, stop all users and preserve any post-upgrade evidence
+   separately. Restore the matching old volume snapshot, binary and
+   settings together. Do not overwrite newer media with the old snapshot.
 
 ## Interpret health
 
@@ -269,9 +315,11 @@ observation from the current connection supplies the following detail.
 
 | Field | Interpretation |
 | --- | --- |
-| `media_end_ms`, `sequence` | Exclusive end of the latest decision and its relation to the prior maximum end. Values include `first`, `contiguous`, `gap`, `overlap` and `nonadvancing`. The maximum survives restart. A late clip can fill an earlier gap. |
-| `freshness`, `capture_age_ms` | Signed UTC age of that end. `future` is negative, `late` exceeds `idle_ms` and `recent` is in between. `unmapped` and `none` indicate no usable clock comparison. A bad source or host clock can skew the result. |
+| `media_end_90k`, `media_end_ms`, `sequence` | Exact exclusive end in ticks, its millisecond floor and the relation to the prior maximum end. Values include `first`, `contiguous`, `gap`, `overlap` and `nonadvancing`. The maximum survives restart. A late clip can fill an earlier gap. |
+| `freshness`, `capture_age_ms` | Signed UTC age of that end. The difference is rounded down after subtraction. `future` is negative, `late` exceeds `idle_ms` and `recent` is in between. `unmapped` and `none` indicate no usable clock comparison. A bad source or host clock can skew the result. |
 | `picture`, `unchanged_ms` | `changing`, `unchanged`, `single` or `unknown`. Duration accumulates across adjacent multi-picture fragments with matching still imagery. |
+| `offer` | Latest attempt to share selected pictures with a [local worker](analysis.md). `idle` means no subscriber, `disabled` means no listener, `queued` means handed to the socket, `full` means three credits are in use and `failed` means selection or transfer failed. |
+| `offered`, `offer_missed` | Cumulative queued batches and missed offers due to a full queue or failed handoff. Neither proves model completion. The receipt database tracks that separately. |
 | `repeat` | `yes` if a matching visual fingerprint appeared among the last 32 accepted fragments in this process, `no` otherwise, `unknown` if unavailable. Fingerprints cover visible I420 pixels. Real stillness, repeated content and collisions are possible. |
 | `sync_us`, `queue_us`, `read_us`, `decode_us`, `index_us` | Latest fragment's media sync, verifier queue, checked read and staging, worker decode and reply, and durable index update. These exclude capture, mux lookahead and transport delay. |
 
@@ -294,6 +342,15 @@ health check even when logs look quiet.
   stale coverage, pressure, rising rejection counts and gaps. An active
   service alone cannot establish coverage. Check sleeping sources against
   their expected availability.
+- A rejection with `event=decode_unresolved` means two decoders returned
+  the same ambiguous error. A failed allocation can look like damaged
+  media. The interval stays unknown, and the affected file retains its
+  `.pending` link even if the following group is torn. Check the instance's
+  memory and logs. After fixing resource issues, use the next restart or
+  stop that instance and run `recover` on its directory. Check gaps again
+  with `verify`. Later groups can succeed even with one group outstanding,
+  so a successful recovery exit alone does not certify every interval.
+  A genuinely damaged group can remain pending across restarts.
 - Each template instance gets its own process, write path and cgroup.
   Instances share a Unix identity and disk. They are one trust domain.
   FFmpeg and the decoder stay inside that instance. The unit prioritizes
@@ -310,8 +367,8 @@ health check even when logs look quiet.
   template services. Back up the **whole** stopped archive and settings.
   For rollback use `sudo apt install --allow-downgrades "$previous_deb"`
   with an approved prior build after verifying its digest and schema
-  compatibility. Restore matching configuration. A future incompatible
-  schema needs a separately validated restore plan. Start one instance,
+  compatibility. Restore matching configuration and the [correct archive
+  snapshot](#upgrade-a-millisecond-archive). Start one instance,
   verify old footage, gaps and new commits, then resume the rest.
   Disable instances before removal. Keep recordings and service identity
   until intentional decommissioning.

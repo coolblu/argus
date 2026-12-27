@@ -86,7 +86,7 @@ def observer(folder, sockets, profiles, seconds, adaptive, workers):
             for i in range(cameras):
                 index = sockets.parent / str(i) / 'archive/index.sqlite'
                 with closing(sqlite3.connect(index.as_uri()+'?mode=ro', uri=True)) as db:
-                    committed.append(db.execute('SELECT max(end) FROM fragments').fetchone()[0])
+                    committed.append(db.execute('SELECT max(end90)/90 FROM fragments').fetchone()[0])
             if not all(end and end < seconds*1000 for end in committed):
                 raise ValueError('missing witness for recording after sampler death')
             print(json.dumps(dict(workers=workers, committed_after_kill_ms=committed,

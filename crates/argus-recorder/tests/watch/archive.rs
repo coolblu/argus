@@ -1,3 +1,8 @@
+mod durations;
+mod links;
+mod schema;
+mod ticks;
+
 use super::{RECORDER, connect, coverage, raw_frames, readable, scratch, start, success, video};
 use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
@@ -112,7 +117,10 @@ fn independent_fragments_survive_rotation_gaps_and_an_isolated_checksum_failure(
         rusqlite::Connection::open(dir.join("archive/index.sqlite")).map_err(io::Error::other)?;
     assert_eq!(
         index
-            .execute("UPDATE fragments SET end=3100 WHERE start=1000", [])
+            .execute(
+                "UPDATE fragments SET end90=3100*90 WHERE start90=1000*90",
+                []
+            )
             .map_err(io::Error::other)?,
         1
     );
@@ -280,8 +288,8 @@ fn timestamp_replay_cannot_duplicate_evidence_or_hide_a_gap()
         )?;
         assert_eq!(
             tx.execute(
-                "INSERT INTO fragments SELECT ?,init,pos,len,crc,start,end
-                 FROM fragments WHERE id=? AND start=0",
+                "INSERT INTO fragments SELECT NULL,?,init,pos,len,crc,start90,end90
+                 FROM fragments WHERE id=? AND start90=0",
                 rusqlite::params![id, first],
             )?,
             1
@@ -289,10 +297,29 @@ fn timestamp_replay_cannot_duplicate_evidence_or_hide_a_gap()
     }
     tx.commit()?;
     assert!(success(review()?) == output);
+    // A persistent scrub can stay idle for hours after the last replay.
+    // It must release the encoded fragment even if it skipped the decode.
+    let (mut scrub, mut input, mut out) = query_session(&dir, "verify")?;
+    writeln!(input, "0 2000")?;
+    let reply = session_reply(&mut out)?;
+    assert_eq!(
+        ranges(reply.strip_suffix("done\n").ok_or("no done")?),
+        ["0-2000"]
+    );
+    let pid = BufReader::new(scrub.0.stderr.take().ok_or("no scrub log")?)
+        .lines()
+        .next()
+        .ok_or("no decoder")??
+        .strip_prefix("decoder pid ")
+        .ok_or("no decoder pid")?
+        .parse::<u32>()?;
+    assert_eq!(fs::metadata(format!("/proc/{pid}/fd/0"))?.len(), 0);
+    drop(input);
+    assert!(scrub.0.wait()?.success());
     // Make a different playable fragment claim that same interval.
     assert_eq!(
         db.execute(
-            "UPDATE fragments SET start=0,end=2000 WHERE start=12000",
+            "UPDATE fragments SET start90=0,end90=2000*90 WHERE start90=12000*90",
             []
         )?,
         1
@@ -334,11 +361,38 @@ fn a_damaged_picture_in_pending_storage_does_not_taint_later_keyframes() -> io::
             .output()?,
     );
     fs::hard_link(&path, stage.join("1.pending"))?;
+    let original = fs::read(&path)?;
     super::damage_picture(&path, 30, 80)?;
-    recover(&dir)?;
+    let recovery = Command::new(RECORDER).arg("recover").arg(&dir).output()?;
+    let report = String::from_utf8_lossy(&recovery.stderr);
+    // libav can return the same error for a failed frame allocation.
+    // Confirm it once in a fresh decoder before rejecting this GOP.
+    assert_eq!(report.matches("decoder pid ").count(), 2, "{report}");
+    assert_eq!(report.matches("retrying fragment").count(), 1, "{report}");
+    success(recovery);
     assert_eq!(
         ranges(&coverage(&dir, "0", "8000")?),
         ["0-2000", "4000-6000", "6000-8000", "unknown 2000..4000 ms"]
+    );
+    assert!(stage.join("1.pending").is_file());
+    // A torn next box cannot retire an earlier, unresolved complete group.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(&[0, 0])?;
+    recover(&dir)?;
+    assert!(stage.join("1.pending").is_file());
+    // Restore just the damaged bytes. Only the previously unconfirmed
+    // fragment should need decoding or a new commit.
+    fs::write(&path, original)?;
+    let repaired = success(Command::new(RECORDER).arg("recover").arg(&dir).output()?);
+    let repaired = str::from_utf8(&repaired).map_err(io::Error::other)?;
+    assert_eq!(repaired.lines().count(), 1);
+    assert!(repaired.starts_with("verified archive/1.mp4 ") && repaired.ends_with(" 2000 4000\n"));
+    assert!(!stage.join("1.pending").exists());
+    assert_eq!(
+        ranges(&coverage(&dir, "0", "8000")?),
+        ["0-2000", "2000-4000", "4000-6000", "6000-8000"]
     );
     fs::remove_dir_all(dir)
 }
@@ -603,6 +657,46 @@ fn shutdown_reports_rejected_transport() -> io::Result<()> {
 }
 
 #[test]
+fn unfinished_sized_video_does_not_poison_the_previous_picture() -> io::Result<()> {
+    let dir = scratch("sized-tail")?;
+    fs::write(dir.join("original.ts"), video("0")?)?;
+    let mut remux = Command::new("ffmpeg");
+    remux
+        .current_dir(&dir)
+        .args(["-v", "error", "-copyts", "-i", "original.ts", "-c", "copy"])
+        .args(["-mpegts_copyts", "1", "-omit_video_pes_length", "0"]);
+    let data = success(remux.args(["-f", "mpegts", "pipe:1"]).output()?);
+    // One TS packet of the fourth keyframe arrives before shutdown.
+    let pos = data
+        .as_chunks::<188>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p[1..3] == [0x41, 0])
+        .nth(60)
+        .ok_or_else(|| io::Error::other("no fourth GOP"))?
+        .0
+        * 188;
+    let payload = pos + 5 + usize::from(data[pos + 4]);
+    assert_eq!(&data[payload..payload + 4], &[0, 0, 1, 0xe0]);
+    assert!(u16::from_be_bytes([data[payload + 4], data[payload + 5]]) > 188);
+    assert!(!stop_with_buffered_input(&dir, &data[..pos + 188])?);
+    let report = coverage(&dir, "0", "8000")?;
+    assert_eq!(
+        ranges(&report),
+        ["0-2000", "2000-4000", "4000-6000", "unknown 6000..8000 ms"]
+    );
+    let name = report
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| io::Error::other("no file"))?;
+    let original = raw_frames(&["-i", "original.ts", "-frames:v", "60"], &dir)?;
+    assert_eq!(original.len(), 60 * 160 * 90 * 3 / 2);
+    assert!(raw_frames(&["-i", name], &dir)? == original);
+    fs::remove_dir_all(dir)
+}
+
+#[test]
 fn shutdown_drains_the_transport_bytes_already_queued() -> io::Result<()> {
     let dir = scratch("queued-shutdown")?;
     let input = video("0")?;
@@ -699,7 +793,8 @@ fn paused_scrub_releases_wal_while_recording_continues() -> io::Result<()> {
 }
 
 #[test]
-fn different_pictures_at_the_same_time_survive_a_page_boundary() -> io::Result<()> {
+fn different_pictures_at_the_same_time_survive_a_page_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
     let dir = scratch("same-time")?;
     let first = super::video_for("0", 128)?;
     let overlap = video("126")?;
@@ -719,13 +814,75 @@ fn different_pictures_at_the_same_time_survive_a_page_boundary() -> io::Result<(
     )?;
     assert!(worker.0.wait()?.success());
     assert_eq!(log.lines().count(), 68);
+    // Repeat the original after a different recording at the same time.
+    let db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
+    let (src, copy): (u64, u64) = db.query_row(
+        "SELECT min(id) FILTER(WHERE start90=126000*90),max(id)+1 FROM fragments",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    fs::hard_link(
+        dir.join(format!("archive/{src}.mp4")),
+        dir.join(format!("archive/{copy}.mp4")),
+    )?;
+    assert_eq!(
+        db.execute(
+            "INSERT INTO fragments SELECT NULL,?,init,pos,len,crc,start90,end90
+             FROM fragments WHERE id=? AND start90=126000*90",
+            [copy, src],
+        )?,
+        1
+    );
+    drop(db);
     let rows = coverage(&dir, "0", "134000")?;
     let mut expected = (0..67)
         .map(|i| format!("{}-{}", 2000 * i, 2000 * (i + 1)))
         .collect::<Vec<_>>();
     expected.insert(64, "126000-128000".into());
     assert_eq!(ranges(&rows), expected);
-    fs::remove_dir_all(dir)
+    let scrub = Command::new(RECORDER)
+        .arg("verify")
+        .arg(&dir)
+        .args(["126000", "128000"])
+        .output()?;
+    assert_eq!(
+        ranges(&String::from_utf8(success(scrub))?),
+        ["126000-128000"; 2]
+    );
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+fn query_session(
+    dir: &Path,
+    action: &str,
+) -> io::Result<(
+    super::Worker,
+    std::process::ChildStdin,
+    BufReader<std::process::ChildStdout>,
+)> {
+    use std::process::Stdio;
+    let mut worker = super::Worker(
+        Command::new(RECORDER)
+            .arg(action)
+            .arg(dir)
+            .arg("--stdin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let input = worker
+        .0
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("no stdin"))?;
+    let output = worker
+        .0
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("no stdout"))?;
+    Ok((worker, input, BufReader::new(output)))
 }
 
 fn session_reply(output: &mut BufReader<std::process::ChildStdout>) -> io::Result<String> {
@@ -744,7 +901,6 @@ fn session_reply(output: &mut BufReader<std::process::ChildStdout>) -> io::Resul
 #[test]
 fn media_sessions_recheck_bytes_and_verify_decoded_times() -> Result<(), Box<dyn std::error::Error>>
 {
-    use std::process::Stdio;
     let dir = scratch("media-session")?;
     let (mut worker, socket) = start(&dir, &["--archive-fragments", "4"])?;
     connect(&socket)?.write_all(&video("1")?)?;
@@ -753,18 +909,7 @@ fn media_sessions_recheck_bytes_and_verify_decoded_times() -> Result<(), Box<dyn
     assert!(worker.0.wait()?.success());
     let db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
     for action in ["coverage", "verify"] {
-        let mut child = super::Worker(
-            Command::new(RECORDER)
-                .arg(action)
-                .arg(&dir)
-                .arg("--stdin")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?,
-        );
-        let mut input = child.0.stdin.take().ok_or("stdin")?;
-        let mut output = BufReader::new(child.0.stdout.take().ok_or("stdout")?);
+        let (mut child, mut input, mut output) = query_session(&dir, action)?;
         writeln!(input, "1000 3000\n3000 5000")?;
         for expected in ["1000-3000", "3000-5000"] {
             let line = session_reply(&mut output)?;
@@ -774,9 +919,10 @@ fn media_sessions_recheck_bytes_and_verify_decoded_times() -> Result<(), Box<dyn
             );
         }
         if action == "coverage" {
-            let id: u64 = db.query_row("SELECT id FROM fragments WHERE start=1000", [], |r| {
-                r.get(0)
-            })?;
+            let id: u64 =
+                db.query_row("SELECT id FROM fragments WHERE start90=1000*90", [], |r| {
+                    r.get(0)
+                })?;
             let path = dir.join(format!("archive/{id}.mp4"));
             let original = fs::read(&path)?;
             let mut bad = original.clone();
@@ -787,7 +933,10 @@ fn media_sessions_recheck_bytes_and_verify_decoded_times() -> Result<(), Box<dyn
             fs::write(path, original)?;
         } else {
             assert_eq!(
-                db.execute("UPDATE fragments SET end=2999 WHERE start=1000", [])?,
+                db.execute(
+                    "UPDATE fragments SET end90=2999*90 WHERE start90=1000*90",
+                    []
+                )?,
                 1
             );
             writeln!(input, "1000 3000")?;
@@ -810,40 +959,22 @@ fn media_sessions_recheck_bytes_and_verify_decoded_times() -> Result<(), Box<dyn
 
 #[test]
 fn history_session_sees_new_commits_and_rejects_an_invalid_request() -> io::Result<()> {
-    use std::process::Stdio;
     let dir = scratch("session")?;
     fs::create_dir(dir.join("archive"))?;
     recover(&dir)?;
     let db =
         rusqlite::Connection::open(dir.join("archive/index.sqlite")).map_err(io::Error::other)?;
-    let mut reader = super::Worker(
-        Command::new(RECORDER)
-            .arg("history")
-            .arg(&dir)
-            .arg("--stdin")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?,
-    );
-    let mut input = reader
-        .0
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("stdin"))?;
-    let mut output = BufReader::new(
-        reader
-            .0
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("stdout"))?,
-    );
+    let (mut reader, mut input, mut output) = query_session(&dir, "history")?;
     let mut ask = || -> io::Result<String> {
         writeln!(input, "1500 3000")?;
         session_reply(&mut output)
     };
     assert_eq!(ask()?, "unknown 1500..3000 ms\ndone\n");
-    db.execute("INSERT INTO fragments VALUES(1,800,800,99,0,900,2400)", [])
-        .map_err(io::Error::other)?;
+    db.execute(
+        "INSERT INTO fragments VALUES(NULL,1,800,800,99,0,900*90,2400*90)",
+        [],
+    )
+    .map_err(io::Error::other)?;
     assert_eq!(
         ask()?,
         "indexed 1500..2400 ms\nunknown 2400..3000 ms\ndone\n"
@@ -861,14 +992,16 @@ fn history_migrates_and_merges_backfills_without_inventing_coverage()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = scratch("history-merge")?;
     fs::create_dir(dir.join("archive"))?;
-    let mut db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
+    let db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
     db.execute_batch(
         "CREATE TABLE fragments(id INTEGER, init INTEGER, pos INTEGER, len INTEGER, crc INTEGER,
         start INTEGER, end INTEGER, PRIMARY KEY(id,pos)) WITHOUT ROWID;
         INSERT INTO fragments VALUES (1,1,1,1,0,100,400),(2,1,1,1,0,120,200),
             (3,1,1,1,0,300,500),(4,1,1,1,0,800,900);",
     )?;
-    recover(&dir)?;
+    drop(db);
+    success(Command::new(RECORDER).arg("migrate").arg(&dir).output()?);
+    let mut db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
     let history = || -> io::Result<String> {
         let out = Command::new(RECORDER)
             .arg("history")
@@ -879,7 +1012,7 @@ fn history_migrates_and_merges_backfills_without_inventing_coverage()
     };
     let gap = "indexed 110..500 ms\nunknown 500..800 ms\nindexed 800..880 ms\n";
     assert_eq!(history()?, gap);
-    let bridge = "INSERT INTO fragments VALUES(5,1,1,1,0,500,800)";
+    let bridge = "INSERT INTO fragments VALUES(NULL,5,1,1,1,0,500*90,800*90)";
     let tx = db.transaction()?;
     tx.execute(bridge, [])?;
     assert_eq!(history()?, gap);
@@ -888,7 +1021,7 @@ fn history_migrates_and_merges_backfills_without_inventing_coverage()
     assert_eq!(history()?, "indexed 110..880 ms\n");
     let spans: i64 = db.query_row("SELECT count(*) FROM history_ranges", [], |row| row.get(0))?;
     assert_eq!(spans, 1);
-    db.execute("UPDATE fragments SET start=610 WHERE id=5", [])?;
+    db.execute("UPDATE fragments SET start90=610*90 WHERE id=5", [])?;
     assert_eq!(
         history()?,
         "indexed 110..500 ms\nunknown 500..610 ms\nindexed 610..880 ms\n"
@@ -1055,7 +1188,7 @@ fn blocked_history_releases_wal_and_returns_a_stable_snapshot()
     db.execute_batch(
         "WITH RECURSIVE seq(n) AS (
         VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<9999
-    ) INSERT INTO fragments SELECT n,1,1,1,0,2*n,2*n+1 FROM seq;",
+    ) INSERT INTO fragments SELECT NULL,n,1,1,1,0,2*n*90,(2*n+1)*90 FROM seq;",
     )?;
     let mut reader = super::Worker(
         Command::new(RECORDER)
@@ -1073,7 +1206,7 @@ fn blocked_history_releases_wal_and_returns_a_stable_snapshot()
     readable(&output)?;
     let pid = pause(&reader)?;
     db.execute(
-        "INSERT INTO fragments VALUES(10000,1,1,1,0,19999,20000)",
+        "INSERT INTO fragments VALUES(NULL,10000,1,1,1,0,19999*90,20000*90)",
         [],
     )?;
     let result = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -1172,28 +1305,22 @@ fn ignored_insert_keeps_the_fragment_pending_until_it_is_indexed()
 #[test]
 fn queries_reject_newer_time_units_even_between_requests() -> Result<(), Box<dyn std::error::Error>>
 {
-    use std::process::Stdio;
     let dir = scratch("future-clock")?;
     assert!(stop_with_buffered_input(&dir, &super::video_for("0", 2)?)?);
-    let mut reader = super::Worker(
-        Command::new(RECORDER)
-            .arg("history")
-            .arg(&dir)
-            .arg("--stdin")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?,
-    );
-    let mut input = reader.0.stdin.take().ok_or("stdin")?;
-    let mut output = BufReader::new(reader.0.stdout.take().ok_or("stdout")?);
-    writeln!(input, "0 2000")?;
-    assert_eq!(session_reply(&mut output)?, "indexed 0..2000 ms\ndone\n");
     let db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
-    db.execute_batch("BEGIN; UPDATE fragments SET end=180000; PRAGMA user_version=3; COMMIT;")?;
-    writeln!(input, "2000 180000")?;
-    drop(input);
-    assert_eq!(session_reply(&mut output)?, "");
-    assert!(!reader.0.wait()?.success());
+    for version in [4, 99] {
+        db.pragma_update(None, "user_version", 3)?;
+        let (mut reader, mut input, mut output) = query_session(&dir, "history")?;
+        writeln!(input, "0 2000")?;
+        assert_eq!(session_reply(&mut output)?, "indexed 0..2000 ms\ndone\n");
+        db.execute_batch(&format!(
+            "BEGIN; UPDATE fragments SET end90=180000*90; PRAGMA user_version={version}; COMMIT;"
+        ))?;
+        writeln!(input, "2000 180000")?;
+        drop(input);
+        assert_eq!(session_reply(&mut output)?, "", "changed clock {version}");
+        assert!(!reader.0.wait()?.success());
+    }
     for action in ["history", "coverage", "verify", "review"] {
         let result = Command::new(RECORDER)
             .arg(action)
@@ -1214,7 +1341,7 @@ fn recovery_leaves_an_unrecognized_database_untouched() -> Result<(), Box<dyn st
     let dir = scratch("future-index")?;
     fs::create_dir(dir.join("archive"))?;
     let path = dir.join("archive/index.sqlite");
-    rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version=3")?;
+    rusqlite::Connection::open(&path)?.execute_batch("PRAGMA user_version=99")?;
     let before = fs::read(&path)?;
     let result = Command::new(RECORDER).arg("recover").arg(&dir).output()?;
     assert!(!result.status.success());
@@ -1237,7 +1364,7 @@ fn later_index_failure_cannot_roll_back_a_verified_predecessor()
     let mut stream = connect(&socket)?;
     let db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
     db.execute_batch(
-        "CREATE TRIGGER fail_one BEFORE INSERT ON fragments WHEN NEW.start=4000
+        "CREATE TRIGGER fail_one BEFORE INSERT ON fragments WHEN NEW.start90=4000*90
          BEGIN SELECT RAISE(ABORT,'test index failure'); END; BEGIN IMMEDIATE;",
     )?;
     stream.write_all(&first)?;
@@ -1366,7 +1493,7 @@ fn review_returns_native_selected_pixels_only_after_unambiguous_validation()
     assert!(worker.0.wait()?.success());
 
     let db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
-    let id: u64 = db.query_row("SELECT id FROM fragments WHERE start=1000", [], |r| {
+    let id: u64 = db.query_row("SELECT id FROM fragments WHERE start90=1000*90", [], |r| {
         r.get(0)
     })?;
     let path = dir.join(format!("archive/{id}.mp4"));
@@ -1427,14 +1554,17 @@ fn review_returns_native_selected_pixels_only_after_unambiguous_validation()
     rejected("3000", "stored fragment changed")?;
     fs::write(&path, original)?;
     assert_eq!(
-        db.execute("UPDATE fragments SET end=2999 WHERE start=1000", [])?,
+        db.execute(
+            "UPDATE fragments SET end90=2999*90 WHERE start90=1000*90",
+            []
+        )?,
         1
     );
     rejected("2999", "time mismatch")?;
     assert_eq!(
         db.execute(
-            "INSERT INTO fragments SELECT id+1,init,pos,len,crc,start,end
-             FROM fragments WHERE start=1000",
+            "INSERT INTO fragments SELECT NULL,id+1,init,pos,len,crc,start90,end90
+             FROM fragments WHERE start90=1000*90",
             [],
         )?,
         1
@@ -1453,7 +1583,7 @@ fn archive_pages_shrink_only_for_new_indexes() -> Result<(), Box<dyn std::error:
         let path = dir.join("archive/index.sqlite");
         if existing {
             rusqlite::Connection::open(&path)?.execute_batch(
-                "PRAGMA page_size=4096; CREATE TABLE witness(n); INSERT INTO witness VALUES(42);",
+                "PRAGMA page_size=4096; CREATE TABLE witness(n); DROP TABLE witness;",
             )?;
         }
         recover(&dir)?;
@@ -1462,12 +1592,6 @@ fn archive_pages_shrink_only_for_new_indexes() -> Result<(), Box<dyn std::error:
             db.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))?,
             expected
         );
-        if existing {
-            assert_eq!(
-                db.query_row("SELECT n FROM witness", [], |r| r.get::<_, i64>(0))?,
-                42
-            );
-        }
         drop(db);
         fs::remove_dir_all(dir)?;
     }

@@ -6,7 +6,8 @@ gaps on a per-camera timeline. Its Debian service is validated with synthetic
 feeds. There is no vendor adapter, inference service or web server yet.
 
 - [Run an isolated Debian recorder](docs/debian.md) and check its storage and readiness.
-- [Inspect the VM results](benchmarks/phase47.md) for capture, timing, recovery and retention.
+- [Consume verified pictures](docs/analysis.md) and resume unfinished analysis per camera.
+- [Inspect the VM results](benchmarks/phase48.md) for timing, recovery and decode reuse.
 - [Compare camera integration paths](docs/camera-research.md) and outstanding device tests.
 
 ## Record and play a synthetic stream
@@ -102,7 +103,8 @@ target/release/argus-recorder recover recordings/cam1
   infer a camera's clock or compensate for its drift.
   The fixtures use 188-byte packets, closed GOPs,
   no B-frames and H.264 at 10 fps or HEVC at 15 fps. Verification accepts
-  constant 10, 15, 25 or 30 fps with whole-millisecond interval boundaries.
+  constant 10, 15, 25 or 30 fps. Standalone clips require whole-millisecond
+  boundaries. The Linux fragmented archive stores exact 90 kHz ticks.
 - FFmpeg copies the first video stream, targeting two seconds per cut at
   keyframes. Each closed clip must decode independently with contiguous
   timestamps. The verifier passes decoded frames by reference inside FFmpeg
@@ -112,10 +114,18 @@ target/release/argus-recorder recover recordings/cam1
   file at risk in a crash. Keep the two-second default for short recovery windows.
 - The worker retries disconnected or idle sources with a delay of 100 ms to
   5 s. The default idle threshold is `--idle-ms 10000`. On idle timeout,
-  EOF or graceful stop, it flushes complete 188-byte packets and reports
-  any trailing fragment. Loss of packet sync ends the connection and
-  drains the valid prefix. An empty reconnect starts no muxer. A damaged
-  last picture may still cost the open clip.
+  EOF or graceful stop, it drains the valid prefix. Loss of packet sync
+  ends the connection. An empty reconnect starts no muxer.
+- When producing TS, use one picture per video PES and declare its size
+  when possible (FFmpeg `-omit_video_pes_length 0`). The pump retains up
+  to 357 consecutive packets of an unfinished, explicitly sized video PES.
+  It releases them as soon as the payload is complete. At disconnection it
+  reports a truncated tail and keeps that tail out of the muxer, where it
+  could damage the preceding picture. Unsized, interleaved and larger
+  packets still rely on the demuxer. Damage can cost the open clip.
+  [An unsized HEVC example](benchmarks/phase48.md#transport-boundaries)
+  produced a wrong final picture with no decoder error. Require trusted
+  producer framing before relying on an interrupted tail.
 - `--queue 8` bounds pending verification jobs per worker. A full queue
   logs a warning and blocks reads for that source. Producers that cannot
   pause may lose video. The worker logs verification delays of at least
@@ -183,6 +193,13 @@ requires readable media and the matching index. If an archive has MP4
 or pending files but no usable index, preserve the directory and restore
 a matching backup. Recreating a blank database could mix clock domains.
 
+Archive verification checks the origin in the MP4 edit list, the fragment
+decode time, the effective sample durations, sample count and payload
+length on the same bytes sent to the decoder. A nominal duration inferred
+by FFmpeg cannot override a contradictory final sample. The first picture
+must agree with the declared origin and decode time to the tick.
+Keep the recorder's single-track fragmented layout, fixed cadence and
+independently decodable keyframes. This parser only handles that profile.
 Archive verification rejects decoder-reported concealment and missing
 references. Some altered bitstreams decode without reporting any error.
 An encoder-supplied decoded-picture checksum can catch additional damage
@@ -208,15 +225,17 @@ Send one `START_MS END_MS` pair per line. Successful replies end with `done`.
 A damaged fragment produces a gap in `coverage`. A damaged scrub makes
 `verify` exit with an error before `done`, even if it printed other ranges.
 Each request rechecks the selected evidence at the chosen level. A warm
-scrub reuses the worker process and opens a fresh decoder per fragment.
+scrub reuses the worker process. It skips a second decode only after
+matching a same-time copy byte for byte to a verified fragment in that
+request. Each distinct fragment must decode independently.
 
 A request must fit in 64 bytes including its newline. End input to close
 the session. A malformed request or database error stops the command.
 Discard a partial reply if the process exits before `done`. Each request
-queries the current index. On older archives, stop the old worker and
-run `recover DIR` before querying. The first recovery or archive writer
-builds the version 1 range index in a transaction. Allow time and scratch
-space proportional to the original fragment count for this one-time step.
+queries the current index. Versions 0–2 require an
+[offline archive migration](docs/debian.md#upgrade-a-millisecond-archive)
+before this reader or writer can use them. `recover` only reconciles
+pending files on a compatible archive.
 
 ```sh
 printf '0 2000\n2000 10000\n' | target/release/argus-recorder history recordings/a1 --stdin
@@ -228,8 +247,33 @@ with `LENGTH` bytes at `OFFSET`. Only the listed byte ranges are verified.
 Growing files and leftover bytes after a failed write can contain
 unverified material. Directory listings cannot establish playback coverage.
 
+For exact boundaries, put `--ticks90k` immediately after `DIR`. This applies
+to `history`, `coverage`, `verify` and `review` in one-shot and `--stdin` mode.
+One millisecond is 90 ticks. Use decimal integers through 9223372036854775807
+ticks, including for Unix time. Preserve these as integers in clients.
+
+```sh
+target/release/argus-recorder history recordings/a1 --ticks90k 0 522000
+printf '0 522000\n' | target/release/argus-recorder verify recordings/a1 --ticks90k --stdin
+```
+
+- Exact ranges end in `ticks90k`. Exact media rows read
+  `fragment90k PATH INIT OFFSET LENGTH START END`. Use the original fragment
+  endpoints for review even when querying only a part of the fragment.
+- Millisecond history reports only whole milliseconds backed by the union of
+  indexed ranges. Adjacent partial milliseconds merge before projection.
+  If an entire millisecond cannot be established it remains unknown.
+- Millisecond `coverage` and `verify` fail when an eligible result cannot
+  express both endpoints exactly. Discard partial output and repeat in ticks.
+  A millisecond review key never rounds to a nearby fragment.
+- Commit notices remain best effort. Whole-millisecond notices keep their
+  format. Other notices carry `PATH OFFSET START END ticks90k`. Use the
+  camera index for reconciliation.
+
 Archive media checks stream bytes in 16 KiB chunks, comparing same-time
-replays byte for byte before collapsing identical copies. The decoder
+replays byte for byte before collapsing identical copies. Checks retain
+up to 64 representatives for the current interval in query order. A copy
+of an evicted recording may be listed and decoded again. The decoder
 receives a complete checked fragment through a private Linux memory file.
 A failed comparison against a vanished earlier copy leaves the intact
 copy visible and fails a scrub.
@@ -245,7 +289,14 @@ to a connection-local SQLite temp table before writing to stdout. Very
 fragmented replies can require temporary disk space. Checksums
 detect accidental changes and provide no authentication. `recover` and
 startup inspect pending files, preserve incomplete tails for inspection
-and recheck complete fragments. They cannot reconstruct a lost database.
+and verify complete fragments missing from the index. A lost worker or
+an ambiguous codec error gets one fresh decoder on the same checked
+bytes. Two lost replies leave the file pending and stop this camera.
+Two ambiguous replies also keep it pending, while later groups can
+still commit. Look for `event=decode_unresolved` and check coverage.
+The next startup or `recover` revisits unindexed groups. A persistent
+codec error can therefore add work at each restart. No recovery command
+can reconstruct a lost database.
 There is no automatic retention or deletion policy.
 
 ## Review an exact archive interval
@@ -258,7 +309,9 @@ sampling was off at capture time.
 
 The reader checks the stored checksums, compares same-interval replays
 byte for byte, decodes the entire fragment and verifies its timing before
-returning the adaptive selection at native resolution. Missing, damaged
+returning the adaptive selection at native resolution. `review DIR
+--ticks90k START END` uses the exact fragment key, a `frames90k` header
+and original 90 kHz PTS in place of the millisecond fields below. Missing, damaged
 or conflicting same-time copies fail the request. Each picture must use
 the same even dimensions and 8-bit planar YUV 4:2:0. The selector runs
 again with the reader's current algorithm, so pin the same recorder build
@@ -312,7 +365,13 @@ shutdown `sent` and `skipped` count fragments and `pairs` counts successful
 two-picture sends. Delivery can precede the database commit. Never use
 previews to establish coverage or decide which recordings to discard.
 
-See [Phase 4.7 clocks, integrity and retention](benchmarks/phase47.md),
+For committed native pictures, use the [per-camera analysis feed](docs/analysis.md).
+It reuses the verification decode from `serve` and reconciles incomplete
+work against the camera's own archive. Keep the model's outputs separate
+from recorder coverage.
+
+See [Phase 4.8 exact timing and per-camera recovery](benchmarks/phase48.md),
+[Phase 4.7 clocks, integrity and retention](benchmarks/phase47.md),
 [Phase 4.6 service and transport tests](benchmarks/phase46.md),
 [Phase 4.5 home capture, replay and detection tests](benchmarks/phase45.md),
 [Phase 4.4 verification sessions and missed detections](benchmarks/phase44.md),

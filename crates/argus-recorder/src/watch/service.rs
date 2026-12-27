@@ -2,7 +2,7 @@
 //! runtime directory, while all workers account for the same filesystem.
 mod journal;
 use super::Settings;
-use crate::archive::{Decoded, Latency, Pictures, SourceClock};
+use crate::archive::{Decoded, Metrics, Offer, Pictures, SourceClock};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{StatVfs, StatVfsMountFlags, fstatvfs};
 use std::collections::{BTreeMap, VecDeque};
@@ -264,12 +264,12 @@ impl State {
 const RECENT: usize = 32;
 
 struct Observation {
-    end: Duration,
+    end: u64,
     pictures: Pictures,
     sequence: &'static str,
     repeat: &'static str,
-    unchanged: Duration,
-    latency: Latency,
+    unchanged: u64,
+    metrics: Metrics,
 }
 
 struct Progress {
@@ -277,8 +277,10 @@ struct Progress {
     since: Instant,
     verified: u64,
     rejected: u64,
+    offered: u64,
+    missed: u64,
     last: Option<Instant>,
-    latest_end: Option<Duration>,
+    latest_end: Option<u64>,
     observation: Option<Observation>,
     recent: VecDeque<Pictures>,
 }
@@ -290,6 +292,8 @@ impl Progress {
             since: Instant::now(),
             verified: 0,
             rejected: 0,
+            offered: 0,
+            missed: 0,
             last: None,
             latest_end: None,
             observation: None,
@@ -297,7 +301,12 @@ impl Progress {
         }
     }
 
-    fn commit(&mut self, Decoded { span, pictures }: Decoded, latency: Latency) {
+    fn commit(&mut self, Decoded { span, pictures }: Decoded, metrics: Metrics) {
+        match metrics.offer {
+            Offer::Queued => self.offered += 1,
+            Offer::Full | Offer::Failed => self.missed += 1,
+            Offer::Idle | Offer::Disabled => {}
+        }
         let sequence = match self.latest_end {
             None => "first",
             Some(last) if span.end <= last => "nonadvancing",
@@ -317,7 +326,7 @@ impl Progress {
             self.recent.pop_front();
         }
         self.recent.push_back(pictures);
-        let mut unchanged = Duration::ZERO;
+        let mut unchanged = 0;
         if matches!(pictures, Pictures::Unchanged(_)) {
             unchanged = span.end.saturating_sub(span.start);
             if let Some(previous) = &self.observation
@@ -333,14 +342,14 @@ impl Progress {
             sequence,
             repeat,
             unchanged,
-            latency,
+            metrics,
         });
     }
 
-    fn verdict(&mut self, closed: Instant, decoded: Option<(Decoded, Latency)>) {
+    fn verdict(&mut self, closed: Instant, decoded: Option<(Decoded, Metrics)>) {
         let accepted = decoded.is_some();
-        if let Some((evidence, latency)) = decoded {
-            self.commit(evidence, latency);
+        if let Some((evidence, metrics)) = decoded {
+            self.commit(evidence, metrics);
             self.verified += 1;
             self.last = Some(closed);
         } else {
@@ -374,46 +383,55 @@ impl Progress {
         let ready = u8::from(self.state == State::Recording && !expired);
         let elapsed = age.map_or_else(|| "none".to_owned(), |d| d.as_millis().to_string());
         let line = format!(
-            "ready={ready} state={state} verified={} rejected={} last_verified_age_ms={elapsed}",
-            self.verified, self.rejected
+            "ready={ready} state={state} verified={} rejected={} last_verified_age_ms={elapsed} offered={} offer_missed={}",
+            self.verified, self.rejected, self.offered, self.missed
         );
         if self.state == State::Recording
             && let Some(obs) = &self.observation
         {
+            let offer = match obs.metrics.offer {
+                Offer::Idle => "idle",
+                Offer::Disabled => "disabled",
+                Offer::Queued => "queued",
+                Offer::Full => "full",
+                Offer::Failed => "failed",
+            };
             let picture = match obs.pictures {
                 Pictures::Unknown => "unknown",
                 Pictures::Single(_) => "single",
                 Pictures::Unchanged(_) => "unchanged",
                 Pictures::Changing(_) => "changing",
             };
-            let (freshness, capture_age) = match unix_time.map(|utc| utc.as_millis()) {
+            let (freshness, capture_age) = match unix_time {
                 None => ("unmapped", "none".to_owned()),
-                Some(utc) if utc < obs.end.as_millis() => {
-                    ("future", format!("-{}", obs.end.as_millis() - utc))
-                }
                 Some(utc) => {
-                    let delta = utc - obs.end.as_millis();
-                    (
-                        if delta > idle.as_millis() {
-                            "late"
-                        } else {
-                            "recent"
-                        },
-                        delta.to_string(),
-                    )
+                    // Subtract before rounding. Even the largest u64 seconds
+                    // fit in i128 when scaled to 90ths of a nanosecond.
+                    let ns =
+                        i128::from(utc.as_secs()) * 1_000_000_000 + i128::from(utc.subsec_nanos());
+                    let age = (90 * ns - i128::from(obs.end) * 1_000_000).div_euclid(90_000_000);
+                    let verdict = if age < 0 {
+                        "future"
+                    } else if age.unsigned_abs() > idle.as_millis() {
+                        "late"
+                    } else {
+                        "recent"
+                    };
+                    (verdict, age.to_string())
                 }
             };
             format!(
-                "{line} media_end_ms={} sequence={} picture={picture} repeat={} unchanged_ms={} freshness={freshness} capture_age_ms={capture_age} sync_us={} queue_us={} read_us={} decode_us={} index_us={}\n",
-                obs.end.as_millis(),
+                "{line} offer={offer} media_end_ms={} media_end_90k={} sequence={} picture={picture} repeat={} unchanged_ms={} freshness={freshness} capture_age_ms={capture_age} sync_us={} queue_us={} read_us={} decode_us={} index_us={}\n",
+                obs.end / 90,
+                obs.end,
                 obs.sequence,
                 obs.repeat,
-                obs.unchanged.as_millis(),
-                obs.latency.sync.as_micros(),
-                obs.latency.queue.as_micros(),
-                obs.latency.read.as_micros(),
-                obs.latency.decode.as_micros(),
-                obs.latency.index.as_micros(),
+                obs.unchanged / 90,
+                obs.metrics.sync.as_micros(),
+                obs.metrics.queue.as_micros(),
+                obs.metrics.read.as_micros(),
+                obs.metrics.decode.as_micros(),
+                obs.metrics.index.as_micros(),
             )
         } else {
             format!("{line}\n")
@@ -460,14 +478,14 @@ impl Monitor {
         }
     }
 
-    pub(crate) fn resume(&self, latest: Option<Duration>) {
+    pub(crate) fn resume(&self, latest: Option<u64>) {
         self.progress
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .latest_end = latest;
     }
 
-    pub(crate) fn verdict(&self, closed: Instant, decoded: Option<(Decoded, Latency)>) {
+    pub(crate) fn verdict(&self, closed: Instant, decoded: Option<(Decoded, Metrics)>) {
         let mut p = self
             .progress
             .lock()
@@ -574,7 +592,7 @@ pub(crate) fn health(runtime: &Path) -> io::Result<bool> {
     let socket = super::connect(&runtime.join("health.sock"))?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
-    socket.take(512).read_to_string(&mut line)?;
+    socket.take(1024).read_to_string(&mut line)?;
     if !line.ends_with('\n') || !line.starts_with("ready=") {
         return Err(bad("invalid health response"));
     }
@@ -596,26 +614,26 @@ fn delayed_verification_cannot_make_an_old_or_rejected_source_ready() {
     let valid = || {
         Some((
             Decoded {
-                span: Duration::ZERO..Duration::from_secs(2),
+                span: 0..180_000,
                 pictures: Pictures::Unknown,
             },
-            Latency::default(),
+            Metrics::default(),
         ))
     };
     progress.verdict(previous, valid());
     assert_eq!(
         progress.report(idle, start, None),
-        "ready=0 state=verifying verified=1 rejected=0 last_verified_age_ms=1000\n"
+        "ready=0 state=verifying verified=1 rejected=0 last_verified_age_ms=1000 offered=0 offer_missed=0\n"
     );
     progress.verdict(start, valid());
     assert_eq!(
         progress.report(idle, start + Duration::from_secs(11), None),
-        "ready=0 state=stale verified=2 rejected=0 last_verified_age_ms=11000 media_end_ms=2000 sequence=nonadvancing picture=unknown repeat=unknown unchanged_ms=0 freshness=unmapped capture_age_ms=none sync_us=0 queue_us=0 read_us=0 decode_us=0 index_us=0\n"
+        "ready=0 state=stale verified=2 rejected=0 last_verified_age_ms=11000 offered=0 offer_missed=0 offer=idle media_end_ms=2000 media_end_90k=180000 sequence=nonadvancing picture=unknown repeat=unknown unchanged_ms=0 freshness=unmapped capture_age_ms=none sync_us=0 queue_us=0 read_us=0 decode_us=0 index_us=0\n"
     );
     progress.verdict(start + Duration::from_secs(12), None);
     assert_eq!(
         progress.report(idle, start + Duration::from_secs(12), None),
-        "ready=0 state=rejected verified=2 rejected=1 last_verified_age_ms=12000\n"
+        "ready=0 state=rejected verified=2 rejected=1 last_verified_age_ms=12000 offered=0 offer_missed=0\n"
     );
 }
 
@@ -690,10 +708,10 @@ fn capture_age_uses_the_same_milliseconds_as_the_freshness_verdict() {
         now,
         Some((
             Decoded {
-                span: Duration::ZERO..Duration::from_secs(1),
+                span: 0..90_000,
                 pictures: Pictures::Single(1),
             },
-            Latency::default(),
+            Metrics::default(),
         )),
     );
     for (us, expected) in [
@@ -728,10 +746,10 @@ fn late_arrivals_cannot_move_the_live_edge_back() {
             now,
             Some((
                 Decoded {
-                    span: Duration::from_secs(a)..Duration::from_secs(b),
+                    span: a * 90_000..b * 90_000,
                     pictures: Pictures::Changing(7),
                 },
-                Latency::default(),
+                Metrics::default(),
             )),
         );
         let status = progress.report(Duration::from_secs(1), now, None);
@@ -751,15 +769,15 @@ fn replay_comparisons_expire_and_separate_still_pictures_from_sequences() {
     };
     let now = progress.since;
     let mut seen = |pictures| {
-        let start = Duration::from_secs(progress.verified);
+        let start = 90_000 * progress.verified;
         progress.verdict(
             now,
             Some((
                 Decoded {
-                    span: start..start + Duration::from_secs(1),
+                    span: start..start + 90_000,
                     pictures,
                 },
-                Latency::default(),
+                Metrics::default(),
             )),
         );
         progress
@@ -774,4 +792,42 @@ fn replay_comparisons_expire_and_separate_still_pictures_from_sequences() {
     }
     assert!(seen(Pictures::Changing(2)));
     assert!(!seen(Pictures::Changing(1)));
+}
+
+#[cfg(test)]
+#[test]
+fn a_tick_changes_sequence_and_freshness_even_within_one_millisecond() {
+    let mut progress = Progress {
+        state: State::Receiving,
+        latest_end: Some(90_000),
+        ..Progress::new()
+    };
+    let now = progress.since;
+    progress.verdict(
+        now,
+        Some((
+            Decoded {
+                span: 90_001..180_001,
+                pictures: Pictures::Unchanged(2),
+            },
+            Metrics::default(),
+        )),
+    );
+    for (us, expected) in [
+        (2_000_011, "future capture_age_ms=-1 "),
+        (2_000_012, "recent capture_age_ms=0 "),
+        (2_501_011, "recent capture_age_ms=500 "),
+        (2_501_012, "late capture_age_ms=501 "),
+    ] {
+        let status = progress.report(
+            Duration::from_millis(500),
+            now,
+            Some(Duration::from_micros(us)),
+        );
+        assert!(
+            status.contains("media_end_ms=2000 media_end_90k=180001 sequence=gap "),
+            "{status}"
+        );
+        assert!(status.contains(expected), "{status}");
+    }
 }

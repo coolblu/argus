@@ -1,5 +1,8 @@
 # Reproduce the VM media experiments
 
+See [Phase 4.8](phase48.md) for exact timestamps, recovery per camera
+and sharing verification pictures with local analysis.
+See [Phase 4.7](phase47.md) for source clocks, integrity and retention.
 See [Phase 4.6](phase46.md) for the Debian service, RTSP ingress,
 power and storage failures, and CI sharing the recording host.
 See [Phase 4.5](phase45.md) for six paced home feeds, archive replay,

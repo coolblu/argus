@@ -43,8 +43,8 @@ def measure(root, days):
     try:
         db.execute('''WITH RECURSIVE seq(n) AS (
           VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n+1 < ?
-        ) INSERT INTO fragments(id,init,pos,len,crc,start,end)
-          SELECT n/30,800,800+(n%30)*180000,180000,0,n*2000,(n+1)*2000
+        ) INSERT INTO fragments(id,init,pos,len,crc,start90,end90)
+          SELECT n/30,800,800+(n%30)*180000,180000,0,n*180000,(n+1)*180000
           FROM seq WHERE n<>?''', (rows, midpoint))
         db.commit()
         elapsed = perf_counter()-inserted

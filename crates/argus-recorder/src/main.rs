@@ -45,11 +45,11 @@ fn main() -> io::Result<()> {
             Ok(())
         }
         #[cfg(all(target_os = "linux", feature = "archive"))]
-        [action, args @ ..] if action == "decode-worker" && args.len() <= 1 => {
+        [action, args @ ..] if action == "decode-worker90k" && args.len() <= 1 => {
             archive::worker(args.first().map(Path::new), false)
         }
         #[cfg(all(target_os = "linux", feature = "archive"))]
-        [action, path, mode] if action == "decode-worker" && mode == "adaptive" => {
+        [action, path, mode] if action == "decode-worker90k" && mode == "adaptive" => {
             archive::worker(Some(Path::new(path)), true)
         }
         #[cfg(all(target_os = "linux", feature = "archive"))]
@@ -78,47 +78,30 @@ fn main() -> io::Result<()> {
         #[cfg(unix)]
         [action, dir] if action == "recover" => watch::recover(Path::new(dir)),
         #[cfg(all(target_os = "linux", feature = "archive"))]
-        [action, dir, flag]
-            if matches!(
-                action.as_str(),
-                "verify" | "coverage" | "history" | "review"
-            ) && flag == "--stdin" =>
-        {
-            archive::query(Path::new(dir), action, None)
+        [action, dir, state, options @ ..] if action == "feed" => {
+            let runtime = match options {
+                [] => None,
+                [flag, path] if flag == "--live" => Some(Path::new(path)),
+                _ => {
+                    return Err(io::Error::other(
+                        "expected feed DIR STATE_DIR [--live CAMERA_RUNTIME]",
+                    ));
+                }
+            };
+            archive::feed(Path::new(dir), Path::new(state), runtime)
         }
-        [action, dir, start, end]
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        [action, dir] if action == "migrate" => archive::migrate(Path::new(dir)),
+        [action, dir, args @ ..]
             if matches!(
                 action.as_str(),
                 "verify" | "coverage" | "history" | "review"
             ) =>
         {
-            let window = time_window(start, end)?;
-            if Path::new(dir).join("archive").try_exists()? {
-                #[cfg(all(target_os = "linux", feature = "archive"))]
-                {
-                    return archive::query(Path::new(dir), action, Some(window));
-                }
-                #[cfg(not(all(target_os = "linux", feature = "archive")))]
-                return Err(io::Error::other("rebuild with --features archive on Linux"));
-            }
-            if matches!(action.as_str(), "history" | "review") {
-                return Err(io::Error::other(format!(
-                    "{action} requires an archive directory"
-                )));
-            }
-            if action == "coverage" {
-                #[cfg(unix)]
-                {
-                    let clips = catalog::intervals(Path::new(dir), &window)?;
-                    return report_gaps(window, &clips);
-                }
-                #[cfg(not(unix))]
-                return Err(io::Error::other("coverage requires Unix"));
-            }
-            verify(Path::new(dir), window)
+            query(Path::new(dir), action, args)
         }
         _ => Err(io::Error::other(
-            "usage: argus-recorder demo NEW_DIR | record DIR < stream.ts | verify DIR START_MS END_MS | watch DIR SOCKET [--segment-seconds N | --archive-fragments N [--sample-socket PATH | --adaptive-socket PATH]] [--idle-ms N] [--reserve-mib N] [--queue N] | recover DIR | coverage DIR START_MS END_MS | history DIR START_MS END_MS | review DIR START_MS END_MS | (history|coverage|verify|review) DIR --stdin | schedule PRIVATE_DIR COUNT | serve CAMERA CONFIG VOLUME RUNTIME | check-config CONFIG | storage CONFIG VOLUME | health CAMERA_RUNTIME",
+            "usage: argus-recorder demo NEW_DIR | record DIR < stream.ts | verify DIR START_MS END_MS | watch DIR SOCKET [--segment-seconds N | --archive-fragments N [--sample-socket PATH | --adaptive-socket PATH]] [--idle-ms N] [--reserve-mib N] [--queue N] | recover DIR | migrate DIR | feed DIR STATE_DIR [--live CAMERA_RUNTIME] | (history|coverage|verify|review) DIR [--ticks90k] (START END | --stdin) | schedule PRIVATE_DIR COUNT | serve CAMERA CONFIG VOLUME RUNTIME | check-config CONFIG | storage CONFIG VOLUME | health CAMERA_RUNTIME",
         )),
     }
 }
@@ -131,6 +114,34 @@ fn service_config(path: &str) -> io::Result<watch::service::Config> {
         }
         result => result,
     }
+}
+
+fn query(dir: &Path, action: &str, args: &[String]) -> io::Result<()> {
+    if dir.join("archive").try_exists()? {
+        #[cfg(all(target_os = "linux", feature = "archive"))]
+        return archive::query(dir, action, args);
+        #[cfg(not(all(target_os = "linux", feature = "archive")))]
+        return Err(io::Error::other("rebuild with --features archive on Linux"));
+    }
+    let [start, end] = args else {
+        return Err(io::Error::other("expected START_MS END_MS"));
+    };
+    let window = time_window(start, end)?;
+    if matches!(action, "history" | "review") {
+        return Err(io::Error::other(format!(
+            "{action} requires an archive directory"
+        )));
+    }
+    if action == "coverage" {
+        #[cfg(unix)]
+        {
+            let clips = catalog::intervals(dir, &window)?;
+            return report_gaps(window, &clips);
+        }
+        #[cfg(not(unix))]
+        return Err(io::Error::other("coverage requires Unix"));
+    }
+    verify(dir, window)
 }
 
 fn time_window(start: &str, end: &str) -> io::Result<Range<Duration>> {

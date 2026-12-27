@@ -2,7 +2,6 @@
 //! It says nothing about activity in the scene.
 
 use std::ops::Range;
-use std::time::Duration;
 
 /// Returns the missing parts of `window` in chronological order.
 ///
@@ -22,7 +21,7 @@ use std::time::Duration;
 /// assert_eq!(recording_gaps(s(2)..s(10), &clips), [s(4)..s(7)]);
 /// ```
 #[must_use]
-pub fn recording_gaps(window: Range<Duration>, clips: &[Range<Duration>]) -> Vec<Range<Duration>> {
+pub fn recording_gaps<T: Copy + Ord>(window: Range<T>, clips: &[Range<T>]) -> Vec<Range<T>> {
     let mut spans: Vec<_> = clips
         .iter()
         .map(|clip| clip.start.max(window.start)..clip.end.min(window.end))

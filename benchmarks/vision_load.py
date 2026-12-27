@@ -36,8 +36,8 @@ def observe(root, folder, model, count):
             with closing(sqlite3.connect(index.as_uri()+'?mode=ro', uri=True)) as db:
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='fragments'").fetchone():
                     continue
-                row = db.execute('SELECT id,init,pos,len,crc,end FROM fragments '
-                                 'ORDER BY start DESC LIMIT 1').fetchone()
+                row = db.execute('SELECT id,init,pos,len,crc,end90/90 FROM fragments '
+                                 'ORDER BY start90 DESC LIMIT 1').fetchone()
             if not row or row[-1] <= latest[i]:
                 continue
             ident, header, pos, size, crc, end = row
@@ -83,7 +83,7 @@ def trial(folder, model, counts, seconds):
                     stats = json.load(observer.stdout)
                     index = Path(tmp) / '0/archive/index.sqlite'
                     with closing(sqlite3.connect(index.as_uri()+'?mode=ro', uri=True)) as db:
-                        end, = db.execute('SELECT max(end) FROM fragments').fetchone()
+                        end, = db.execute('SELECT max(end90)/90 FROM fragments').fetchone()
                     report = recording.result()
                 if observer.wait(timeout=5) != -signal.SIGKILL:
                     raise ValueError('observer did not crash as requested')
