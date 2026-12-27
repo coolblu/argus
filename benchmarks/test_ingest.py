@@ -2,6 +2,7 @@
 
 from contextlib import closing, suppress
 import fcntl
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -572,6 +573,44 @@ class Ingest(IngestFixture):
         self.start()
         pull(self.frames, self.connection, transport="udp").check_returncode()
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+
+    def test_ntsc_pictures_keep_every_tick_across_rtp_wrap(self):
+        source = self.runtime / "fast.h264"
+        rate = Fraction(30000, 1001)
+        frames = generate(source, fps=rate)
+        self.reference = pictures(source, {})
+        self.start()
+        pull(frames[:121], self.connection, fps=rate).check_returncode()
+        self.assert_archive(363364, [(0, 90090, 0), (90090, 270270, 30), (270270, 363363, 90)],
+                            ["unknown 363363..363364 ticks90k"], ticks=3003, exact=True)
+
+    def test_standalone_still_requires_integer_fps_at_whole_ms_boundaries(self):
+        # Thirty pictures end at exactly 1001 ms, so endpoint checks alone
+        # cannot distinguish this from the supported standalone profile.
+        rate = Fraction(30000, 1001)
+        frames = generate(self.runtime / "source.h264", fps=rate, duration=1.001)
+        self.assertEqual(len(frames), 30)
+        clip = pull(frames, sp.PIPE, fps=rate)
+        clip.check_returncode()
+        result = sp.run([RECORDER, "record", self.camera], input=clip.stdout,
+                        capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"expected contiguous fixed-rate video", result.stderr)
+        self.assertEqual(list(self.camera.iterdir()), [])
+
+    def test_one_missing_picture_does_not_turn_a_fast_idr_into_a_slow_one(self):
+        # The first IDR codes 3003 ticks, but the next picture starts at
+        # 6006. Only the second sequence actually signals the slower rate.
+        fast = generate(self.runtime / "fast.h264", fps=Fraction(30000, 1001), duration=0.01)
+        self.assertEqual(len(fast), 1)
+        source = self.runtime / "slow.h264"
+        rate = Fraction(15000, 1001)
+        slow = generate(source, fps=rate)
+        self.reference = pictures(source, {})
+        self.start()
+        pull(fast + slow[:31], self.connection, fps=rate).check_returncode()
+        self.assert_archive(192192, [(6006, 96096, 0), (96096, 192192, 15)],
+                            ["unknown 0..6006 ticks90k"], ticks=6006, exact=True)
 
     def test_video_only_pull_never_subscribes_to_advertised_audio(self):
         self.start()

@@ -192,9 +192,9 @@ pub(super) struct FrameClock {
 
 impl FrameClock {
     pub(super) fn observe(&mut self, pts: u64, duration: u64) -> io::Result<()> {
-        // Support exact 10, 15, 25 and 30 fps. A lengthened sample may
+        // Require an exact supported cadence. A lengthened sample may
         // conceal lost pictures, even if the next timestamp is contiguous.
-        if !matches!(duration, 9000 | 6000 | 3600 | 3000)
+        if !matches!(duration, 9000 | 6006 | 6000 | 3600 | 3003 | 3000)
             || *self.frame_ticks.get_or_insert(duration) != duration
             || (self.first.is_some() && pts != self.end)
         {
@@ -217,8 +217,19 @@ impl FrameClock {
         Ok(start..self.end)
     }
 
-    pub(super) fn bounds(self) -> io::Result<Range<Duration>> {
+    fn bounds(self) -> io::Result<Range<Duration>> {
         const TICKS_PER_MS: u64 = 90;
+        // Only the fragmented archive checks the declared sample timing
+        // alongside the decoder. Keep standalone clips at integer fps.
+        if self
+            .frame_ticks
+            .is_some_and(|d| !90_000_u64.is_multiple_of(d))
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "expected contiguous fixed-rate video",
+            ));
+        }
         let Range { start, end } = self.ticks()?;
         if !start.is_multiple_of(TICKS_PER_MS) || !end.is_multiple_of(TICKS_PER_MS) {
             return Err(io::Error::new(

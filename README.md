@@ -102,9 +102,14 @@ target/release/argus-recorder recover recordings/cam1
   supplied by a trusted producer on each connection. The recorder cannot
   infer a camera's clock or compensate for its drift.
   The fixtures use 188-byte packets, closed GOPs,
-  no B-frames and H.264 at 10 fps or HEVC at 15 fps. Verification accepts
-  constant 10, 15, 25 or 30 fps. Standalone clips require whole-millisecond
-  boundaries. The Linux fragmented archive stores exact 90 kHz ticks.
+  no B-frames and H.264 at 10 fps or HEVC at 15 fps. Both recording modes
+  accept constant 10, 15, 25 or 30 fps. Standalone clips require
+  whole-millisecond boundaries. The Linux fragmented archive also accepts
+  15000/1001 and 30000/1001 fps at exactly 6,006 and 3,003 ticks per
+  picture on its 90 kHz clock. Use matching recorder, recovery and playback
+  builds. Older readers can reject these rates even with the same index
+  version. Preserve original timing and gaps at the source. A producer
+  that drops pictures and rewrites the clock can hide upstream losses.
 - FFmpeg copies the first video stream, targeting two seconds per cut at
   keyframes. Each closed clip must decode independently with contiguous
   timestamps. The verifier passes decoded frames by reference inside FFmpeg
