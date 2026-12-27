@@ -196,9 +196,12 @@ survives a service restart, then disappears on reboot. Coordinate lifetimes
 and remove a stale producer socket only when no producer owns it.
 The [media contract](../README.md#experimental-linux-archive) requires a
 stable time origin, supported cadence and decodable independent GOPs.
-Where the producer permits it, use a single picture per PES, include the
-payload length and keep the packets of a picture together. An interrupted
-picture can then be held back without sacrificing the preceding one.
+Where the producer permits it, use a single picture per PES and include
+the payload length. Keep the six-byte prefix in the first packet and
+the span within 357 transport packets, including tables and padding.
+Then an interrupted picture can be held back without losing its predecessor.
+Check packet continuity before remuxing. Changing the encoded frame rate
+to cover upstream losses can make missing footage appear continuous.
 Only the first video track is copied. Camera enrollment is separate.
 
 ```sh

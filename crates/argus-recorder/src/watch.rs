@@ -463,12 +463,16 @@ impl Closures {
 const PES_PACKETS: usize = (u16::MAX as usize + 6).div_ceil(184);
 
 // A truncated PES can make FFmpeg mark the preceding picture corrupt.
-// Track only a contiguous, explicitly sized video PES. Unsized or
-// interleaved streams keep the normal demuxer path.
+// Keep one explicitly sized video PES, including any intervening tables
+// and stuffing, in transport order until its last payload arrives.
 struct VideoPes {
     pid: [u8; 2],
     remaining: usize,
     packets: usize,
+}
+
+fn ts_pid(packet: &[u8; 188]) -> [u8; 2] {
+    [packet[1] & 0x1f, packet[2]]
 }
 
 fn pending_video(packet: &[u8; 188], pending: Option<VideoPes>) -> Option<VideoPes> {
@@ -478,14 +482,12 @@ fn pending_video(packet: &[u8; 188], pending: Option<VideoPes>) -> Option<VideoP
     }
     let payload = match packet[3] >> 4 {
         1 => &packet[4..],
+        2 if !start && packet[4] == 183 => &[][..],
         3 if packet[4] < 183 => &packet[5 + usize::from(packet[4])..],
         _ => return None,
     };
-    let pid = [packet[1] & 0x1f, packet[2]];
-    let mut video = if start {
-        let [0, 0, 1, 0xe0..=0xef, hi, lo, ..] = payload else {
-            return None;
-        };
+    let pid = ts_pid(packet);
+    let mut video = if start && let [0, 0, 1, 0xe0..=0xef, hi, lo, ..] = payload {
         let len = u16::from_be_bytes([*hi, *lo]);
         if len == 0 {
             return None;
@@ -496,7 +498,17 @@ fn pending_video(packet: &[u8; 188], pending: Option<VideoPes>) -> Option<VideoP
             packets: 0,
         }
     } else {
-        pending.filter(|p| p.pid == pid && p.packets < PES_PACKETS)?
+        let mut held = pending.filter(|p| p.packets < PES_PACKETS)?;
+        if held.pid != pid || payload.is_empty() {
+            // These packets use buffer space but contribute no video.
+            // Release the span now if the remaining bytes cannot fit.
+            held.packets += 1;
+            return (held.remaining <= (PES_PACKETS - held.packets) * 184).then_some(held);
+        }
+        if start {
+            return None;
+        }
+        held
     };
     video.remaining = video.remaining.checked_sub(payload.len())?;
     video.packets += 1;
@@ -521,7 +533,7 @@ fn pump(
     let mut buf = vec![0; 188 * (PES_PACKETS + 1)];
     let mut pending = None;
     let mut remaining = None;
-    loop {
+    let end = loop {
         // Drain just the bytes already queued when shutdown is observed.
         // Waiting for EOF could hang forever on a live producer.
         if remaining.is_none() && stop.load(Ordering::Relaxed) {
@@ -530,7 +542,7 @@ fn pump(
             );
         }
         if remaining == Some(0) {
-            break;
+            break Ok(());
         }
         progress()?;
         if checked.elapsed() >= POLL {
@@ -540,7 +552,7 @@ fn pump(
         let capacity = buf.len() - remainder;
         let count = remaining.map_or(capacity, |left| capacity.min(left));
         match input.read(&mut buf[remainder..remainder + count]) {
-            Ok(0) => break,
+            Ok(0) => break Ok(()),
             Ok(n) => {
                 if let Some(left) = &mut remaining {
                     *left -= n;
@@ -566,7 +578,7 @@ fn pump(
                     forwarded = true;
                 }
                 if !sync {
-                    return Err(io::Error::new(
+                    break Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "lost MPEG-TS sync at packet boundary",
                     ));
@@ -584,12 +596,26 @@ fn pump(
                 if received.elapsed() >= cfg.idle {
                     // Closing stdin lets the muxer flush a complete final GOP.
                     eprintln!("source idle, draining before reconnect");
-                    break;
+                    break Ok(());
                 }
             }
-            Err(e) => return Err(e),
+            Err(e) => break Err(e),
         }
+    };
+    if let Some(video) = &pending {
+        // At a cutoff, exclude only the unfinished video. Do not include
+        // the partial or out-of-sync packet after the held prefix.
+        let packets = buf.as_chunks_mut::<188>().0;
+        let mut kept = 0;
+        for i in 0..video.packets {
+            if ts_pid(&packets[i]) != video.pid {
+                packets[kept] = packets[i];
+                kept += 1;
+            }
+        }
+        feed.write_all(&buf[..kept * 188])?;
     }
+    end?;
     if pending.is_some() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,

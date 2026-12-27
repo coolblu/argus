@@ -122,12 +122,15 @@ target/release/argus-recorder recover recordings/cam1
   EOF or graceful stop, it drains the valid prefix. Loss of packet sync
   ends the connection. An empty reconnect starts no muxer.
 - When producing TS, use one picture per video PES and declare its size
-  when possible (FFmpeg `-omit_video_pes_length 0`). The pump retains up
-  to 357 consecutive packets of an unfinished, explicitly sized video PES.
-  It releases them as soon as the payload is complete. At disconnection it
-  reports a truncated tail and keeps that tail out of the muxer, where it
-  could damage the preceding picture. Unsized, interleaved and larger
-  packets still rely on the demuxer. Damage can cost the open clip.
+  when possible (FFmpeg `-omit_video_pes_length 0`). The pump holds one
+  unfinished, explicitly sized video PES for up to 357 transport packets.
+  Interleaved tables, stuffing, adaptation-only packets and other streams
+  count toward this limit without contributing video bytes. The complete
+  span goes to the muxer in order as soon as the picture is complete.
+  On a cutoff the pump excludes the unfinished video, reports the error
+  and forwards the other packet IDs. A new video start ends the previous
+  guard. Unsized packets, split PES headers, concurrent video starts and
+  spans that cannot fit still rely on the demuxer. Damage can cost the open clip.
   [An unsized HEVC example](benchmarks/phase48.md#transport-boundaries)
   produced a wrong final picture with no decoder error. Require trusted
   producer framing before relying on an interrupted tail.

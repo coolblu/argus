@@ -405,6 +405,33 @@ class Ingest(IngestFixture):
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10)], ["unknown 3000..4000 ms"])
         self.assertIn(b"incomplete video PES", self.errors)
 
+    def test_tables_and_stuffing_inside_a_cut_picture_preserve_the_prior_gop(self):
+        data, packets = self.sized_transport()
+        # Move each keyframe's PAT and PMT one transport packet later.
+        # Finish the first interleaved picture, then cut the next one short.
+        stream = bytearray(data)
+        for n in (10, 30):
+            pos = int(packets[n]["pos"])
+            tables = data[pos-376:pos]
+            self.assertEqual((tables[:3], tables[188:191]), (b"\x47\x40\x00", b"\x47\x50\x00"))
+            self.assertGreater(int(packets[n+1]["pos"]) - pos, 188)
+            stream[pos-376:pos+188] = data[pos:pos+188] + tables
+        # Playback cannot tell us if the muxer also got the other PIDs.
+        relay = self.runtime / "ffmpeg"
+        relay.write_text('#!/bin/sh\nPATH="$ORIGINAL_PATH"\ntee -a "$MUX_INPUT" | ffmpeg "$@"\n')
+        relay.chmod(0o700)
+        saved = self.runtime / "mux-input.ts"
+        self.start(env=dict(os.environ, PATH=str(self.runtime), ORIGINAL_PATH=os.environ["PATH"],
+                            MUX_INPUT=str(saved)))
+        cut = int(packets[30]["pos"])
+        # Enough null payload to falsely complete the picture if counted.
+        count = (int(packets[31]["pos"]) - cut)//188
+        stuffing = (b"\x47\x1f\xff\x10" + b"\xff"*184)*count
+        self.connection.sendall(stream[:cut+188] + stuffing)
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10)], ["unknown 3000..4000 ms"])
+        self.assertIn(b"incomplete video PES", self.errors)
+        self.assertEqual(saved.read_bytes(), stream[:cut-376] + data[cut-376:cut] + stuffing)
+
     def test_partial_hevc_picture_preserves_the_exact_59_picture_prefix(self):
         path = self.runtime / "sized.ts"
         sp.run(FF + ["-f", "lavfi", "-i", "testsrc2=size=160x96:rate=15:duration=4",
