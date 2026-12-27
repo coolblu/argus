@@ -424,10 +424,13 @@ class Ingest(IngestFixture):
         self.start(env=dict(os.environ, PATH=str(self.runtime), ORIGINAL_PATH=os.environ["PATH"],
                             MUX_INPUT=str(saved)))
         cut = int(packets[30]["pos"])
+        # An adaptation-only packet keeps the video's continuity counter.
+        header = (0x47, data[cut+1] & 31, data[cut+2], 0x20 | (data[cut+3] & 15))
+        padding = bytes((*header, 183, 0)) + b"\xff"*182
         # Enough null payload to falsely complete the picture if counted.
         count = (int(packets[31]["pos"]) - cut)//188
         stuffing = (b"\x47\x1f\xff\x10" + b"\xff"*184)*count
-        self.connection.sendall(stream[:cut+188] + stuffing)
+        self.connection.sendall(stream[:cut+188] + padding + stuffing)
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10)], ["unknown 3000..4000 ms"])
         self.assertIn(b"incomplete video PES", self.errors)
         self.assertEqual(saved.read_bytes(), stream[:cut-376] + data[cut-376:cut] + stuffing)
