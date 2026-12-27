@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -163,28 +164,56 @@ fn decode(
     Ok(span)
 }
 
-// Review and live handoff must identify the very same pictures. Move the
-// AVFrame references and copy only the final selection, without row padding.
+// Review and live handoff select the same pictures. Keep the dimensions
+// fixed even when an intervening frame isn't selected.
 #[derive(Default)]
 struct Selection {
     motion: Motion,
-    frames: Vec<(u64, frame::Video)>,
+    dimensions: Option<(u32, u32)>,
 }
 
 impl Selection {
-    fn observe(&mut self, picture: &mut frame::Video, pts: u64, first: bool) -> io::Result<()> {
+    fn select(&mut self, picture: &frame::Video, pts: u64, first: bool) -> io::Result<bool> {
         let (w, h) = (picture.width(), picture.height());
         if !readable_i420(picture)
             || !w.is_multiple_of(2)
             || !h.is_multiple_of(2)
-            || self
-                .frames
-                .first()
-                .is_some_and(|(_, p)| (p.width(), p.height()) != (w, h))
+            || *self.dimensions.get_or_insert((w, h)) != (w, h)
         {
             return Err(super::invalid("expected fixed even I420 video"));
         }
-        if self.motion.select(picture, pts, first) {
+        Ok(self.motion.select(picture, pts, first))
+    }
+}
+
+fn write_picture(out: &mut impl Write, time: u64, picture: &frame::Video) -> io::Result<()> {
+    out.write_all(&time.to_le_bytes())?;
+    for i in 0..3 {
+        let width = picture.plane_width(i) as usize;
+        let stride = picture.stride(i);
+        let plane = picture.data(i);
+        if stride == width {
+            out.write_all(plane)?;
+        } else {
+            for line in plane.chunks_exact(stride) {
+                out.write_all(&line[..width])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// A requested review writes directly to its output pipe. It needs no
+// analysis socket, file-size allowance or shared memory file for pixels.
+#[derive(Default)]
+struct Review {
+    choice: Selection,
+    frames: Vec<(u64, frame::Video)>,
+}
+
+impl Review {
+    fn observe(&mut self, picture: &mut frame::Video, pts: u64, first: bool) -> io::Result<()> {
+        if self.choice.select(picture, pts, first)? {
             let mut spare = if self.frames.len() == 2 {
                 self.frames.remove(0).1
             } else {
@@ -196,79 +225,24 @@ impl Selection {
         Ok(())
     }
 
-    fn write(&self, output: impl Write, format: Output) -> io::Result<()> {
+    fn write(&self, output: impl Write, ticks: bool) -> io::Result<()> {
         let mut out = io::BufWriter::with_capacity(65536, output);
-        let (_, picture) = self
-            .frames
-            .first()
+        let (w, h) = self
+            .choice
+            .dimensions
             .ok_or_else(|| super::invalid("missing picture"))?;
-        let (w, h) = (picture.width(), picture.height());
-        let count = u32::try_from(self.frames.len()).map_err(io::Error::other)?;
-        match format {
-            Output::Review => writeln!(out, "frames {count} {w} {h}")?,
-            Output::Ticks => writeln!(out, "frames90k {count} {w} {h}")?,
-            Output::Batch => {
-                // Linux applies RLIMIT_FSIZE to memfds too. Writing past
-                // it sends SIGXFSZ before the decoder can report its verdict.
-                use rustix::process::{Resource, getrlimit};
-                let len = analysis::batch_size(count, w, h).ok_or(io::ErrorKind::InvalidInput)?;
-                if getrlimit(Resource::Fsize)
-                    .current
-                    .is_some_and(|cap| len > cap)
-                {
-                    return Err(io::ErrorKind::FileTooLarge.into());
-                }
-                for v in [count, w, h] {
-                    out.write_all(&v.to_le_bytes())?;
-                }
-            }
-        }
+        let tag = if ticks { "frames90k" } else { "frames" };
+        writeln!(out, "{tag} {} {w} {h}", self.frames.len())?;
         for (pts, picture) in &self.frames {
-            let time = if matches!(format, Output::Review) {
-                pts / 90
-            } else {
-                *pts
-            };
-            out.write_all(&time.to_le_bytes())?;
-            for i in 0..3 {
-                let width = picture.plane_width(i) as usize;
-                let stride = picture.stride(i);
-                let plane = picture.data(i);
-                if stride == width {
-                    out.write_all(plane)?;
-                } else {
-                    for line in plane.chunks_exact(stride) {
-                        out.write_all(&line[..width])?;
-                    }
-                }
-            }
+            write_picture(&mut out, if ticks { *pts } else { pts / 90 }, picture)?;
         }
         out.flush()
     }
-
-    fn seal(&self) -> io::Result<File> {
-        use rustix::fs::{MemfdFlags, fcntl_add_seals, memfd_create};
-        let mut file = File::from(memfd_create(
-            "argus-analysis",
-            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-        )?);
-        self.write(&file, Output::Batch)?;
-        file.rewind()?;
-        fcntl_add_seals(&file, analysis::SEALS)?;
-        Ok(file)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Output {
-    Review,
-    Ticks,
-    Batch,
 }
 
 pub(super) fn review(input: &File, expected: &Range<u64>, ticks: bool) -> io::Result<()> {
     av::init().map_err(io::Error::other)?;
-    let mut selected = Selection::default();
+    let mut selected = Review::default();
     let path = format!("/proc/self/fd/{}", input.as_raw_fd());
     let actual = decode(
         Path::new(&path),
@@ -279,10 +253,77 @@ pub(super) fn review(input: &File, expected: &Range<u64>, ticks: bool) -> io::Re
     if &actual != expected {
         return Err(super::invalid("review time mismatch"));
     }
-    selected.write(
-        io::stdout().lock(),
-        if ticks { Output::Ticks } else { Output::Review },
-    )
+    selected.write(io::stdout().lock(), ticks)
+}
+
+// Retaining AVFrame references can force the codec to allocate extra
+// pictures just to finish verification. Stage candidates as they arrive.
+// The file stays private until the entire fragment passes.
+#[derive(Default)]
+struct Batch {
+    choice: Selection,
+    file: Option<File>,
+    count: u32,
+}
+
+impl Batch {
+    fn observe(&mut self, picture: &frame::Video, pts: u64, first: bool) -> io::Result<()> {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        use rustix::process::{Resource, getrlimit};
+        if !self.choice.select(picture, pts, first)? {
+            return Ok(());
+        }
+        let (w, h) = (picture.width(), picture.height());
+        let count = (self.count + 1).min(2);
+        let len = analysis::batch_size(count, w, h).ok_or(io::ErrorKind::InvalidInput)?;
+        // Crossing RLIMIT_FSIZE on a memfd can kill the decoder with SIGXFSZ.
+        if getrlimit(Resource::Fsize)
+            .current
+            .is_some_and(|cap| len > cap)
+        {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        let file = if let Some(file) = &mut self.file {
+            file
+        } else {
+            let mut file = File::from(memfd_create(
+                "argus-analysis",
+                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+            )?);
+            file.seek(io::SeekFrom::Start(12))?;
+            self.file.insert(file)
+        };
+        if self.count < 2 {
+            let header = [count, w, h].map(u32::to_le_bytes);
+            file.write_all_at(header.as_flattened(), 0)?;
+        } else {
+            // A second change displaces the opener. Keep the first
+            // change in chronological order without growing a third slot.
+            let mut buf = [0; 16384];
+            let mut at = 12 + (len - 12) / 2;
+            file.seek(io::SeekFrom::Start(12))?;
+            while at < len {
+                let n = usize::try_from(len - at)
+                    .map_err(io::Error::other)?
+                    .min(buf.len());
+                file.read_exact_at(&mut buf[..n], at)?;
+                file.write_all(&buf[..n])?;
+                at += n as u64;
+            }
+        }
+        let mut out = io::BufWriter::with_capacity(65536, file);
+        write_picture(&mut out, pts, picture)?;
+        out.flush()?;
+        self.count = count;
+        Ok(())
+    }
+
+    fn seal(self) -> io::Result<File> {
+        let mut file = self.file.ok_or_else(|| super::invalid("missing picture"))?;
+        file.rewind()?;
+        rustix::fs::fcntl_add_seals(&file, analysis::SEALS)?;
+        Ok(file)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -336,7 +377,7 @@ pub(crate) fn worker(target: Option<&Path>, adaptive: bool) -> io::Result<()> {
     let mut token = [0];
     while channel.read(&mut token)? != 0 {
         let mut scene = (token != [Request::Verify as u8]).then(Scene::default);
-        let mut selected = (token == [Request::Select as u8]).then(Selection::default);
+        let mut selected = (token == [Request::Select as u8]).then(Batch::default);
         let mut reply = [0; REPLY];
         let span = match decode(
             Path::new("/proc/self/fd/0"),
@@ -574,7 +615,8 @@ fn review_and_handoff_keep_the_two_selected_exact_pictures_without_padding() -> 
     // A third, separated change displaces the opener. Use a non-aligned
     // width and timestamps beyond f64 integer precision.
     let origin = (1_u64 << 53) + 1;
-    let mut selected = Selection::default();
+    let mut selected = Review::default();
+    let mut handoff = Batch::default();
     for (ticks, shade) in [(0, 32), (9_007, 122), (55_008, 41)] {
         let mut frame = frame::Video::new(av::format::Pixel::YUV420P, 162, 96);
         for (i, level) in [shade, 51, 178].into_iter().enumerate() {
@@ -585,6 +627,7 @@ fn review_and_handoff_keep_the_two_selected_exact_pictures_without_padding() -> 
                 row[..width].fill(level);
             }
         }
+        handoff.observe(&frame, origin + ticks, ticks == 0)?;
         selected.observe(&mut frame, origin + ticks, ticks == 0)?;
     }
     let mut pictures = Vec::new();
@@ -595,13 +638,13 @@ fn review_and_handoff_keep_the_two_selected_exact_pictures_without_padding() -> 
         pictures.extend([178; 81 * 48]);
     }
     let mut review = Vec::new();
-    selected.write(&mut review, Output::Ticks)?;
+    selected.write(&mut review, true)?;
     assert_eq!(
         review.strip_prefix(b"frames90k 2 162 96\n"),
         Some(pictures.as_slice())
     );
     let mut batch = Vec::new();
-    selected.seal()?.read_to_end(&mut batch)?;
+    handoff.seal()?.read_to_end(&mut batch)?;
     let header = [2_u32, 162, 96].map(u32::to_le_bytes);
     assert_eq!(
         batch.strip_prefix(header.as_flattened()),

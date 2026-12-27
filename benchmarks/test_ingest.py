@@ -781,6 +781,62 @@ class Analysis(IngestFixture):
                 self.assertEqual((len(raw), zlib.adler32(raw, 0)), (int(size), int(checksum, 16)))
             self.assertEqual(batch.read(1), b"")
 
+    def test_analysis_cannot_pin_decoder_frames_or_exceed_the_workers_file_limit(self):
+        pixels = 1920 * 1080
+        black, white = (bytes([y])*pixels + b"\x80"*(pixels//2) for y in (16, 235))
+        movie = self.runtime / "one.mp4"
+        sp.run(FF + [
+            "-f", "rawvideo", "-video_size", "1920x1080", "-framerate", "10",
+            "-pix_fmt", "yuv420p", "-i", "-", "-threads", "1", "-c:v", "libx264",
+            "-preset", "ultrafast", "-qp", "0", "-bf", "0", "-sc_threshold", "0",
+            "-movie_timescale", "90000", "-video_track_timescale", "90000", "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof+skip_trailer", movie,
+        ], input=black + white*5 + black*4, check=True, timeout=15)
+
+        endpoint, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        endpoint.settimeout(10)
+        with (movie.open("rb") as src,
+              sp.Popen([RECORDER, "decode-worker90k"], stdin=src, stdout=peer) as child,
+              endpoint, peer):
+            peer.close()
+
+            def inspect():
+                endpoint.sendall(b"\x02")
+                reply = endpoint.recv(22)
+                self.assertEqual(struct.unpack("<QQ", reply[:16]), (0, 90000))
+                return reply
+
+            # Allow half an extra picture above this worker's own peak on
+            # identical bytes. Retaining even the opener needs a full frame.
+            original = inspect()
+            self.assertEqual(inspect(), original)
+            status = Path(f"/proc/{child.pid}/status").read_text()
+            peak = int(next(r for r in status.splitlines() if r.startswith("VmPeak:")).split()[1])
+            cap = peak*1024 + len(black)//2
+            resource.prlimit(child.pid, resource.RLIMIT_AS, (cap, cap))
+            self.assertEqual(inspect(), original)
+            # The second change displaces the opener without using a third slot.
+            pair = 12 + 2*(8 + len(black))
+            resource.prlimit(child.pid, resource.RLIMIT_FSIZE, (pair, pair))
+            endpoint.sendall(b"\x03")
+            reply, rights, flags, _ = socket.recv_fds(endpoint, 22, 1)
+            self.assertEqual(reply, original)
+            self.assertEqual((len(rights), flags), (1, 0))
+            with os.fdopen(rights[0], "rb") as batch:
+                self.assertEqual(struct.unpack("<III", batch.read(12)), (2, 1920, 1080))
+                for tick, frame in [(9000, white), (54000, black)]:
+                    self.assertEqual(struct.unpack("<Q", batch.read(8)), (tick,))
+                    self.assertTrue(batch.read(len(frame)) == frame)
+                self.assertEqual(batch.read(1), b"")
+
+            # Neither a partial pair nor an empty attachment may be sent.
+            for limit in (12 + 8 + len(black), 0):
+                resource.prlimit(child.pid, resource.RLIMIT_FSIZE, (limit, limit))
+                endpoint.sendall(b"\x03")
+                self.assertEqual(socket.recv_fds(endpoint, 22, 1)[:3], (original, [], 0))
+            self.assertEqual(inspect(), original)
+        self.assertEqual(child.returncode, 0)
+
     def test_stalled_subscriber_and_bad_receipts_leave_recording_complete(self):
         path = self.runtime / "input.ts"
         fixture(path, "sd", 16)

@@ -77,6 +77,12 @@ private footage and discard a truncated batch.
 
 ## Failure behavior
 
+While decoding, the worker copies selected pixels into a private memory
+file. It keeps at most two pictures there so the codec can reuse its own
+buffers. A second change displaces the opener. A staging error discards
+the whole offer and verification continues. The recorder publishes only
+a sealed, complete selection after the corresponding archive commit.
+
 The recorder owns a nonblocking local socket. It allows up to three
 unacknowledged transport messages per camera. Each references a sealed
 Linux memory file. Receiving a file frees transport credit. Only the
@@ -84,9 +90,10 @@ worker's complete acknowledgment advances the separate `receipts.sqlite`.
 A stalled or disconnected process cannot hold a recorder database
 transaction or block a producer send. An idle feed can still hold the
 picture it is processing. Three queued pairs plus one in progress can
-occupy roughly 95 MiB at 3840×2160, in addition to decoding and model
-memory. This limit assumes a cooperative peer that releases its files.
-Process PSS can miss unmapped memory files.
+occupy roughly 95 MiB at 3840×2160. Budget separately for decoding,
+staging, replay and model memory. The transport bound assumes a
+cooperative peer that releases its files. Process PSS can miss unmapped
+memory files.
 
 A reader can see the newest committed row just before the recorder sends
 the matching pictures. If the socket is connected but empty, the reader
