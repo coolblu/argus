@@ -562,8 +562,9 @@ class Ingest(IngestFixture):
         self.assertEqual(status["unchanged_ms"], "0")
         self.assert_archive(4000, [(t*1000, t*1000+1000, t*10) for t in range(4)], [])
 
-    def sized_transport(self, start_ms=0):
-        clip = pull(self.frames[:40], sp.PIPE, start_ms=start_ms)
+    def sized_transport(self, start_ms=0, *, frames=None, fps=10):
+        video = self.frames[:40] if frames is None else frames
+        clip = pull(video, sp.PIPE, start_ms=start_ms, fps=fps)
         clip.check_returncode()
         data = bytearray(clip.stdout)
         packets = json.loads(sp.check_output([
@@ -596,10 +597,14 @@ class Ingest(IngestFixture):
                             [f"unknown 0..{start} ms", f"unknown {start+2600}..{start+3000} ms"])
         self.assertIn(b"transport error", self.errors)
 
-    def test_two_marks_on_an_unsized_keyframe_cannot_taint_the_next_one(self):
+    def unsized_transport(self):
         data, packets = self.sized_transport()
         for entry in packets:
             data[self.video_length_field(data, int(entry["pos"]))] = b"\0\0"
+        return data, packets
+
+    def test_two_marks_on_an_unsized_keyframe_cannot_taint_the_next_one(self):
+        data, packets = self.unsized_transport()
         key = int(packets[10]["pos"])
         self.assertLess(key+188, int(packets[11]["pos"]))
         self.assertEqual(ts_pid(data, key+188), ts_pid(data, key))
@@ -610,6 +615,49 @@ class Ingest(IngestFixture):
         self.connection.sendall(data)
         # The parser flags two preceding pictures on this unsized stream.
         self.assert_archive(4000, [(0, 800, 0), (3000, 4000, 30)], ["unknown 800..3000 ms"])
+
+    def test_displaced_flags_inside_a_damaged_run_preserve_the_next_key(self):
+        data, packets = self.unsized_transport()
+        for i in (6, 7, 8):
+            data[int(packets[i]["pos"])+1] |= 0x80
+        self.start()
+        self.connection.sendall(data)
+        self.assert_archive(4000, [(0, 400, 0), (1000, 3000, 10), (3000, 4000, 30)],
+                            ["unknown 400..1000 ms"])
+
+    def send_marked_pictures(self, seconds, marks):
+        path = self.runtime / "small.h264"
+        frames = generate(path, size="32x32", fps=15, duration=seconds)
+        self.reference = pictures(path, {})
+        data, packets = self.sized_transport(frames=frames, fps=15)
+        self.assertEqual(len(packets), 15 * seconds)
+        for i in marks:
+            pos = int(packets[i]["pos"])
+            self.assertTrue(data[pos+1] & 0x40)
+            data[pos+1] |= 0x80
+        # Keep the initial tables but omit their repetitions so both
+        # incidents can reach the worker in the same input buffer.
+        first = int(packets[0]["pos"])
+        video = b"".join(data[i:i+188] for i in range(first, len(data), 188)
+                         if ts_pid(data, i) == ts_pid(data, first))
+        self.start()
+        self.connection.sendall(data[:first] + video)
+
+    def test_a_burst_must_not_swallow_clean_video_before_a_second_error(self):
+        self.send_marked_pictures(6, [*range(6, 38), 51])
+        # IDR 45 begins a clean interval before the independent fault at 51.
+        self.assert_archive(6000, [(0, 400, 0), (3000, 3400, 45), (5000, 6000, 75)],
+                            ["unknown 400..3000 ms", "unknown 3400..5000 ms"], ticks=6000)
+
+    def test_separate_faults_in_one_read_keep_the_clean_keyframe_between_them(self):
+        self.send_marked_pictures(8, [*range(6, 70, 2), 81])
+        # IDRs 15 and 45 each survive alone until the next even picture.
+        self.assert_archive(720000, [
+            (0, 36000, 0), (90000, 96000, 15), (270000, 276000, 45),
+            (450000, 486000, 75), (630000, 720000, 105),
+        ], ["unknown 36000..90000 ticks90k", "unknown 96000..270000 ticks90k",
+            "unknown 276000..450000 ticks90k", "unknown 486000..630000 ticks90k"],
+            ticks=6000, exact=True)
 
     def counter_jump(self, reset, *, extra=0, damaged=False):
         data, packets = self.sized_transport()
@@ -647,6 +695,24 @@ class Ingest(IngestFixture):
     def test_one_missing_byte_cannot_explain_eight_payloads(self):
         self.counter_jump(False, extra=1)
         self.assert_archive(4000, [(0, 800, 0), (3000, 4000, 30)], ["unknown 800..3000 ms"])
+
+    def misdeclared_key(self, delta):
+        data, packets = self.sized_transport()
+        # The demuxer reports the size error on the already marked predecessor.
+        data[int(packets[9]["pos"])+1] |= 0x80
+        field = self.video_length_field(data, int(packets[10]["pos"]))
+        length = int.from_bytes(data[field], "big")
+        self.assertGreater(length, 1)
+        data[field] = (length + delta).to_bytes(2, "big")
+        self.start()
+        self.connection.sendall(data)
+        self.assert_archive(4000, [(0, 900, 0), (3000, 4000, 30)], ["unknown 900..3000 ms"])
+
+    def test_keyframe_short_of_its_declaration_cannot_restart_after_an_error(self):
+        self.misdeclared_key(1)
+
+    def test_keyframe_longer_than_its_declaration_cannot_restart_after_an_error(self):
+        self.misdeclared_key(-1)
 
     def test_bad_auxiliary_pid_during_discovery_cannot_stop_video(self):
         data, packets = self.sized_transport()
@@ -714,6 +780,28 @@ class Ingest(IngestFixture):
         self.assertEqual([r for r in result if r.startswith("unknown")], ["unknown 3000..4000 ms"])
         self.assertEqual([r.split()[-2:] for r in result if r.startswith("fragment ")],
                          [["0", "1000"], ["1000", "3000"]])
+
+    def test_finite_clip_refuses_a_header_without_its_declared_picture(self):
+        data, packets = self.sized_transport()
+        pos = int(packets[30]["pos"])
+        clean = self.runtime / "complete"
+        sp.run([RECORDER, "record", clean], input=data[:pos], check=True, timeout=10)
+        self.assertEqual([p.name for p in clean.iterdir()], ["0-3000.mp4"])
+
+        field = self.video_length_field(data, pos)
+        pes = field.start - 4
+        header = data[pes:pes+9+data[pes+8]]
+        self.assertGreater(int.from_bytes(data[field], "big"), len(header)-6)
+        # Use adaptation stuffing to end a whole TS packet at the PES header.
+        cut = data[:pos+4]
+        cut[-1] |= 0x20
+        size = 188 - 5 - len(header)
+        cut += bytes([size, 0]) + b"\xff"*(size-1) + header
+        self.assertEqual(len(cut), pos+188)
+        target = self.runtime / "incomplete"
+        result = sp.run([RECORDER, "record", target], input=cut, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_cut_in_sized_picture_preserves_the_previous_picture(self):
         data, packets = self.sized_transport()

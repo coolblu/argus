@@ -5,6 +5,11 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufReader, Read};
 use std::sync::{Arc, Mutex};
 
+const READ_BYTES: usize = 32 * 1024;
+// One previous exclusion plus at most one new start per packet in
+// the AVIO buffer. Discovery can look further ahead than one read.
+const FAULTS: usize = 1 + READ_BYTES / 188;
+
 struct Fault {
     start: usize,
     end: usize,
@@ -40,9 +45,13 @@ impl Tracker {
             marks: self.marks.clone(),
             position: 0,
             reported: false,
+            queued: 0,
         };
         // Even a small AVIO request must let us inspect a whole packet.
-        let input = StreamIo::from_read(BufReader::with_capacity(188, transport))?;
+        let input = StreamIo::from_read_with_capacity(
+            BufReader::with_capacity(188, transport),
+            READ_BYTES,
+        )?;
         let mut options = ffmpeg_next::Dictionary::new();
         options.set("protocol_whitelist", "pipe");
         options.set("format_whitelist", "mpegts");
@@ -56,10 +65,10 @@ impl Tracker {
             .marks
             .lock()
             .map_err(|_| invalid("transport scanner failed"))?;
-        Ok(marks
-            .tracks
-            .get(&pid)
-            .is_some_and(|track| !track.faults.is_empty()))
+        // A final PES header without picture data can vanish at demux.
+        Ok(marks.tracks.get(&pid).is_some_and(|track| {
+            !track.faults.is_empty() || track.remaining.is_some_and(|n| n != 0)
+        }))
     }
 
     pub(super) fn check(&mut self, pid: u16, packet: &Packet) -> io::Result<Action> {
@@ -86,24 +95,23 @@ impl Tracker {
             .get_mut(&pid)
             .ok_or_else(|| invalid("untracked video PID"))?
             .faults;
-        // Never let an unrelated flag further ahead in the read buffer
-        // justify resuming *before* that fault. Keep the original PES start
-        // even if the parser flags more than one preceding picture.
-        if packet.is_corrupt() {
-            let next = queue
-                .iter_mut()
-                .find(|m| m.start > pos)
-                .ok_or_else(|| invalid("corrupt video packet"))?;
-            next.earlier = true;
-        }
         let mut action = Action::Copy;
         while queue.front().is_some_and(|f| f.end <= pos) {
             queue.pop_front();
             action = Action::Restart;
         }
-        let Some(fault) = queue.front() else {
-            return Ok(action);
+        let Some(fault) = queue.front_mut() else {
+            return if packet.is_corrupt() {
+                Err(invalid("corrupt video packet"))
+            } else {
+                Ok(action)
+            };
         };
+        // A parser flag may precede the wire damage. A flag already
+        // inside this interval must never extend a later one backwards.
+        if packet.is_corrupt() && pos < fault.start {
+            fault.earlier = true;
+        }
         if fault.start == pos
             && fault.boundary
             && packet.is_key()
@@ -135,18 +143,21 @@ impl Tracker {
 #[derive(Default)]
 struct Track {
     start: usize,
-    remaining: usize,
+    remaining: Option<usize>,
     next_counter: Option<u8>,
     faults: VecDeque<Fault>,
 }
 
 impl Track {
-    fn mark(&mut self, boundary: bool) {
-        // Keep the queue bounded during discovery or a long error burst.
-        // Extra errors extend the last exclusion to the next PES.
-        let full = self.faults.len() >= 32;
+    fn mark(&mut self, boundary: bool, limit: usize) {
+        // Contiguous damaged pictures form one exact interval. Keep a
+        // boundary signal separate so a clean IDR can still be recovered.
+        // At capacity extend the last exclusion across any intervening gap.
+        let full = self.faults.len() >= limit;
         if let Some(last) = self.faults.back_mut()
-            && (last.end == usize::MAX || full)
+            && (last.end == usize::MAX
+                || (last.end == self.start && !last.boundary && !boundary)
+                || full)
         {
             last.end = usize::MAX;
             last.boundary = false;
@@ -160,7 +171,7 @@ impl Track {
         }
     }
 
-    fn observe(&mut self, packet: &[u8; 188], position: usize) {
+    fn observe(&mut self, packet: &[u8; 188], position: usize, limit: usize) {
         // Before discovery an invalid or scrambled packet may belong
         // to an unrelated stream. Exclude it on its own PID only.
         let payload = super::payload(packet);
@@ -177,13 +188,21 @@ impl Track {
         let skipped = usize::from(counter.wrapping_sub(self.next_counter.unwrap_or(counter)) & 15);
         self.next_counter = Some((counter + 1) & 15);
         let start = packet[1] & 0x40 != 0;
-        // An unfinished sized PES can account for the counter gap at
-        // the *next* start. Do not charge that loss to a new clean IDR.
-        let short = start && skipped != 0 && (skipped..=skipped * 184).contains(&self.remaining);
-        if short {
-            self.mark(false);
-        }
+        let mut gap = skipped != 0;
         if start {
+            if let Some(missing) = self.remaining
+                && missing != 0
+            {
+                // The previous PES is short even with intact counters.
+                // Only a trusted length can explain a counter jump at
+                // the new start, with 1..=184 bytes per lost payload.
+                if self.faults.back().is_none_or(|f| f.end != usize::MAX)
+                    && (skipped..=skipped * 184).contains(&missing)
+                {
+                    gap = false;
+                }
+                self.mark(false, limit);
+            }
             self.start = position;
             if let Some(last) = self.faults.back_mut()
                 && last.end == usize::MAX
@@ -192,14 +211,21 @@ impl Track {
             }
             self.remaining = super::video_length(payload)
                 .filter(|&n| n > 0)
-                .map_or(0, |n| usize::from(n) + 6);
+                .map(|n| usize::from(n) + 6);
         }
-        if damaged || (skipped != 0 && !short) {
-            // An untrusted length cannot explain the next counter jump.
-            self.remaining = 0;
-            self.mark(start && !damaged);
-        } else {
-            self.remaining = self.remaining.saturating_sub(payload.len());
+        if damaged || (gap && !start) {
+            self.remaining = None;
+            self.mark(false, limit);
+            return;
+        }
+        if gap {
+            self.mark(true, limit);
+        }
+        if let Some(remaining) = self.remaining {
+            self.remaining = remaining.checked_sub(payload.len());
+            if self.remaining.is_none() {
+                self.mark(false, limit);
+            }
         }
     }
 }
@@ -208,6 +234,7 @@ struct Transport {
     marks: Arc<Mutex<Marks>>,
     position: usize,
     reported: bool,
+    queued: usize,
 }
 
 impl Read for Transport {
@@ -243,11 +270,18 @@ impl Read for Transport {
                 }
                 let pid = u16::from_be_bytes([h & 31, l]);
                 if pid != 8191 && marks.selected.is_none_or(|id| pid == id) {
-                    marks
-                        .tracks
-                        .entry(pid)
-                        .or_default()
-                        .observe(&packets[i], self.position);
+                    // Before selection no marks have been consumed. Share
+                    // one budget across PIDs, always allowing the first
+                    // exclusion on each. Afterwards only video remains.
+                    let discovering = marks.selected.is_none();
+                    let track = marks.tracks.entry(pid).or_default();
+                    let other = if discovering {
+                        self.queued - track.faults.len()
+                    } else {
+                        0
+                    };
+                    track.observe(&packets[i], self.position, FAULTS.saturating_sub(other));
+                    self.queued = other + track.faults.len();
                 }
                 self.position = self
                     .position
