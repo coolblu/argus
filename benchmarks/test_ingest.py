@@ -892,9 +892,20 @@ class Ingest(IngestFixture):
         end = int(packets[12]["pos"])
         self.start(idle=20000)
         self.connection.sendall(data[:end])
-        self.assertEqual(self.health(1)["media_end_ms"], "1000")
+        first = self.health(1)
+        self.assertEqual(first["media_end_ms"], "1000")
         self.connection.sendall(data[end:])
         self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+        line, = (s for s in self.errors.decode().splitlines() if s.startswith("verification peak "))
+        peak = dict(field.split("=") for field in line.split()[2:])
+        # A completed sync starts the clock. Stage times lose less than
+        # one microsecond each when the recorder prints them.
+        stages = ("queue_us", "read_us", "decode_us", "index_us")
+        elapsed = sum(int(peak[key]) for key in stages)
+        total = int(peak["total_us"])
+        self.assertLessEqual(sum(int(first[key]) for key in stages), total)
+        self.assertIn(total - elapsed, range(4))
+        self.assertEqual(total // 1000, int(peak["total_ms"]))
 
     def wait_for_log(self, prefix):
         deadline = time.monotonic() + 5
@@ -916,6 +927,21 @@ class Ingest(IngestFixture):
         self.assertEqual(self.health(1)["media_end_ms"], "1000")
         pid = int(self.wait_for_log(b"decoder pid ").split()[-1])
         return pid, data[split:]
+
+    def test_decoder_loss_during_first_group_preserves_every_picture(self):
+        data, packets = self.sized_transport()
+        self.start(idle=20000)
+        split = int(packets[5]["pos"])
+        self.connection.sendall(data[:split])
+        pid = int(self.wait_for_log(b"decoder pid ").split()[-1])
+        self.assert_recorder_child(pid)
+        self.assert_no_commit()
+        with os.fdopen(os.pidfd_open(pid), "rb") as child:
+            signal.pidfd_send_signal(child.fileno(), signal.SIGKILL)
+            self.assertTrue(select.select([child], [], [], 5)[0])
+        self.connection.sendall(data[split:])
+        self.assert_archive(4000, [(0, 1000, 0), (1000, 3000, 10), (3000, 4000, 30)], [])
+        self.assertIn(b"decoder unavailable", self.errors)
 
     def test_decoder_open_failure_cannot_retire_intact_pictures(self):
         data, packets = self.sized_transport()

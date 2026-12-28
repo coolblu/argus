@@ -448,6 +448,15 @@ observation from the current connection supplies the following detail.
 | `repeat` | `yes` if a matching visual fingerprint appeared among the last 32 accepted fragments in this process, `no` otherwise, `unknown` if unavailable. Fingerprints cover visible I420 pixels. Real stillness, repeated content and collisions are possible. |
 | `sync_us`, `queue_us`, `read_us`, `decode_us`, `index_us` | Latest fragment's media sync, verifier queue, checked read and staging, worker decode and reply, and durable index update. These exclude capture, mux lookahead and transport delay. |
 
+On a clean archive shutdown, the `verification peak` log reports the
+slowest successful live commit. Its `total_us` starts **after** media sync
+and ends when SQLite commits. The same fragment's `queue_us`, `read_us`,
+`decode_us` and `index_us` account for that time within 3 µs of rounding.
+`sync_us` is separate. `wait_ms` is the largest queue wait across all
+attempts, which can belong to a different fragment. With no successful
+commit, the total and stage fields stay zero. Use the health counters
+to distinguish that case from a fast recorder.
+
 `ready=1` means the current connection is making verified recording
 progress. A replay, a quiet room or a late clip can also satisfy it.
 Use `history` and `verify` to investigate gaps. Imagery hints never veto

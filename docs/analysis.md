@@ -82,9 +82,11 @@ private footage and discard a truncated batch.
 
 While decoding, the worker copies selected pixels into a private memory
 file. It keeps at most two pictures there so the codec can reuse its own
-buffers. A second change displaces the opener. A staging error discards
-the whole offer and verification continues. The recorder publishes only
-a sealed, complete selection after the corresponding archive commit.
+buffers. A second change displaces the opener. The worker uses Linux
+`copy_file_range` between disjoint slots of the same memory file. Allow
+that call in any custom syscall filter. A staging error discards the
+whole offer and verification continues. The recorder publishes only a
+sealed, complete selection after the corresponding archive commit.
 
 The recorder owns a nonblocking local socket. It allows up to three
 unacknowledged transport messages per camera. Each references a sealed

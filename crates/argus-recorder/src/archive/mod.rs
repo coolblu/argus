@@ -24,6 +24,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
@@ -256,11 +257,12 @@ impl Pending {
 }
 
 enum Job {
+    Prepare,
     Verify(Fragment, Instant, Duration),
     Seal(Pending),
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Metrics {
     pub(crate) offer: Offer,
     pub(crate) sync: Duration,
@@ -270,10 +272,25 @@ pub(crate) struct Metrics {
     pub(crate) index: Duration,
 }
 
+impl std::fmt::Display for Metrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sync_us={} queue_us={} read_us={} decode_us={} index_us={}",
+            self.sync.as_micros(),
+            self.queue.as_micros(),
+            self.read.as_micros(),
+            self.decode.as_micros(),
+            self.index.as_micros()
+        )
+    }
+}
+
 pub(super) struct Writer<'a> {
     dir: &'a Path,
     tx: &'a SyncSender<Job>,
     monitor: Option<&'a Monitor>,
+    prepare: Once,
     pressure: AtomicUsize,
 }
 
@@ -310,6 +327,15 @@ pub(super) struct MuxInput<'a> {
 
 impl Write for MuxInput<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // Overlap process startup with the first GOP. A silent source
+        // needs no decoder and reconnects share the same verifier.
+        if !data.is_empty() {
+            self.writer.prepare.call_once(|| {
+                if let Err(e) = self.writer.tx.try_send(Job::Prepare) {
+                    eprintln!("could not schedule verifier preparation: {e}");
+                }
+            });
+        }
         let before = self.writer.pressure.load(Ordering::Relaxed);
         match self.socket.write(data) {
             Err(e)
@@ -507,7 +533,9 @@ pub(super) fn capture(
 
 struct Verifier {
     decoder: Decoder,
-    peaks: [Duration; 2],
+    max_wait: Duration,
+    max_total: Duration,
+    slowest: Metrics,
     // Jobs are ordered by file. An interrupted writer can omit Seal,
     // so an unresolved group must only pin its own pending name.
     unresolved: Option<u64>,
@@ -517,7 +545,9 @@ impl Verifier {
     fn new(target: Option<&crate::samples::Target>) -> io::Result<Self> {
         Ok(Self {
             decoder: Decoder::new(target)?,
-            peaks: [Duration::ZERO; 2],
+            max_wait: Duration::ZERO,
+            max_total: Duration::ZERO,
+            slowest: Metrics::default(),
             unresolved: None,
         })
     }
@@ -533,12 +563,20 @@ impl Verifier {
         mut publisher: Option<&mut analysis::Publisher>,
     ) -> io::Result<()> {
         let (f, closed, sync) = match job {
+            Job::Prepare => {
+                // Do not stop capture on a speculative launch error. The
+                // checked request still has to succeed after data sync.
+                if let Err(e) = self.decoder.prepare().and_then(|()| index::prepare(db)) {
+                    eprintln!("could not prepare verifier: {e}");
+                }
+                return Ok(());
+            }
             Job::Seal(pending) => return pending.seal(dir, self.unresolved.take()),
             Job::Verify(f, closed, sync) => (f, closed, sync),
         };
         let dequeued = Instant::now();
         let age = dequeued.duration_since(closed);
-        self.peaks[0] = self.peaks[0].max(age);
+        self.max_wait = self.max_wait.max(age);
         if age >= Duration::from_secs(2) {
             eprintln!("verification lag {} ms", age.as_millis());
         }
@@ -579,16 +617,20 @@ impl Verifier {
                 [f.id, f.offset, f.crc.into(), start, end, commit_id],
             )
         });
-        self.peaks[1] = self.peaks[1].max(committed.duration_since(closed));
+        let metrics = Metrics {
+            offer,
+            sync,
+            queue: age,
+            read: checked.duration_since(dequeued),
+            decode: decoded_at.duration_since(checked),
+            index: committed.duration_since(decoded_at),
+        };
+        let total = committed.duration_since(closed);
+        if total > self.max_total {
+            self.max_total = total;
+            self.slowest = metrics;
+        }
         if let Some(monitor) = monitor {
-            let metrics = Metrics {
-                offer,
-                sync,
-                queue: age,
-                read: checked.duration_since(dequeued),
-                decode: decoded_at.duration_since(checked),
-                index: committed.duration_since(decoded_at),
-            };
             monitor.verdict(closed, Some((evidence, metrics)));
         }
         if start.is_multiple_of(90) && end.is_multiple_of(90) {
@@ -750,9 +792,11 @@ pub(super) fn run(
                 }
             }
             eprintln!(
-                "verification peak wait_ms={} total_ms={}",
-                worker.peaks[0].as_millis(),
-                worker.peaks[1].as_millis()
+                "verification peak wait_ms={} total_ms={} total_us={} {}",
+                worker.max_wait.as_millis(),
+                worker.max_total.as_millis(),
+                worker.max_total.as_micros(),
+                worker.slowest
             );
             Ok(())
         });
@@ -760,6 +804,7 @@ pub(super) fn run(
             dir,
             tx: &tx,
             monitor,
+            prepare: Once::new(),
             pressure: AtomicUsize::new(0),
         });
         drop(quit);

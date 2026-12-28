@@ -122,7 +122,7 @@ impl Peer {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) enum Offer {
     #[default]
     Idle,

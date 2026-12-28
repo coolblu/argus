@@ -443,17 +443,13 @@ impl Progress {
                 }
             };
             format!(
-                "{line} offer={offer} media_end_ms={} media_end_90k={} sequence={} picture={picture} repeat={} unchanged_ms={} freshness={freshness} capture_age_ms={capture_age} sync_us={} queue_us={} read_us={} decode_us={} index_us={}\n",
+                "{line} offer={offer} media_end_ms={} media_end_90k={} sequence={} picture={picture} repeat={} unchanged_ms={} freshness={freshness} capture_age_ms={capture_age} {}\n",
                 obs.end / 90,
                 obs.end,
                 obs.sequence,
                 obs.repeat,
                 obs.unchanged / 90,
-                obs.metrics.sync.as_micros(),
-                obs.metrics.queue.as_micros(),
-                obs.metrics.read.as_micros(),
-                obs.metrics.decode.as_micros(),
-                obs.metrics.index.as_micros(),
+                obs.metrics,
             )
         } else {
             format!("{line}\n")

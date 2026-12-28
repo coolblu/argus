@@ -301,16 +301,16 @@ impl Batch {
         } else {
             // A second change displaces the opener. Keep the first
             // change in chronological order without growing a third slot.
-            let mut buf = [0; 16384];
             let mut at = 12 + (len - 12) / 2;
             file.seek(io::SeekFrom::Start(12))?;
             while at < len {
-                let n = usize::try_from(len - at)
-                    .map_err(io::Error::other)?
-                    .min(buf.len());
-                file.read_exact_at(&mut buf[..n], at)?;
-                file.write_all(&buf[..n])?;
-                at += n as u64;
+                let left = usize::try_from(len - at).map_err(io::Error::other)?;
+                let n = rustix::io::retry_on_intr(|| {
+                    rustix::fs::copy_file_range(&*file, Some(&mut at), &*file, None, left)
+                })?;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
             }
         }
         let mut out = io::BufWriter::with_capacity(65536, file);
@@ -551,6 +551,13 @@ impl Decoder {
             target: target.cloned(),
             file: scratch()?,
         })
+    }
+
+    pub(super) fn prepare(&mut self) -> io::Result<()> {
+        if self.child.is_none() {
+            self.child = Some(Process::spawn(self.target.as_ref(), &self.file)?);
+        }
+        Ok(())
     }
 
     pub(super) fn stage(

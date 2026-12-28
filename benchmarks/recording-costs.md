@@ -33,6 +33,117 @@ power consumption or sustained camera count. The worst observed delay
 was higher on the updated build. The measurement includes decoding and
 publication, which the MP4 parser microbenchmark excludes.
 
+## What made the first group slow
+
+The four original maxima above lack stage timings. They cannot identify
+the cause of the 269 ms sample. Repeating the same six-camera experiment
+with temporary per-fragment probes **reversed the order**. The older build
+peaked at 272 and 328 ms. [f067c2b](https://github.com/coolblu/argus/commit/f067c2bf3eeb4943e8ea8a5653c603bf4dd32b41)
+peaked at 259 and 236 ms. All four maxima were the first 1080p H.264
+group. In the 259 ms sample, verification waited 100 µs in the queue,
+spent 455 µs reading and staging, 257,419 µs in the decoder request and
+1,102 µs committing. Within the request, opening and probing took about
+54 ms, processing packets took 144 ms, and observing pictures took 2 ms.
+The remaining 57 ms includes process launch, scheduling, IPC and cleanup.
+
+The live verifier now starts its child and prepares the SQLite statements
+when the first bytes head to the muxer. A silent connection starts no
+decoder. Reconnects reuse the verifier. This overlaps setup with receiving
+video and moves some memory use earlier. Verification still waits for
+media sync, reads the stored bytes back, checks the checksum, independently
+decodes each group and commits it under WAL with `synchronous=FULL`.
+Each group retains its own transaction. Offers follow successful commits.
+
+### Stage comparison
+
+Repeat the same packet-paced 12 s inputs and profiles in the VM above.
+Use release builds with temporary timers at the archive stages, inside
+the worker around format discovery, codec setup, packet processing and
+picture observation. Run updated, f067c2b, f067c2b, updated. The probes
+record after the measured work. Each arm includes 12 first groups and
+60 subsequent groups. Compute p95 by nearest rank across all 72.
+
+| Close to durable index commit | f067c2b | Updated |
+| --- | ---: | ---: |
+| First group median | 198.8 ms | 166.7 ms |
+| Later group median | 129.6 ms | 125.2 ms |
+| All groups p95 | 230.2 ms | 190.9 ms |
+| Maximum | 289.2 ms | 215.1 ms |
+
+The first request's median time outside the timed worker stages fell
+from 54.5 ms to 0.76 ms. Subsequent median packet processing stayed
+near 111–113 ms. Changing FFmpeg's `max_ts_probe` to zero or its byte
+probe to 32 in separate, pinned decoder runs did not reduce 1080p
+discovery time. Both changes were discarded. Decoder CPU, disk stalls
+and scheduling remain important. An earlier paired run saw an 89 ms
+index commit. A few short trials cannot establish a worst-case bound.
+
+### Release builds without the temporary probes
+
+Run the same comparison in reverse order. No CI job shared these four
+trials. The [capture harness](watch.py) matched the complete files and
+each indexed group against source timestamps, durations, decoded sizes
+and pixel checksums. No verification queue filled.
+
+| Run order | Matched pictures | Worker CPU | Sampled peak PSS | Slowest close to verified |
+| --- | ---: | ---: | ---: | ---: |
+| f067c2b | 840 | 4.958 s | 161.4 MiB | 223 ms |
+| Updated | 840 | 4.407 s | 161.3 MiB | 168 ms |
+| Updated | 840 | 4.617 s | 161.3 MiB | 203 ms |
+| f067c2b | 840 | 4.668 s | 161.4 MiB | 238 ms |
+
+On the slowest updated fragment the service reported 37 µs in the
+queue, 7,664 µs reading and staging, 195,021 µs in the decoder and
+763 µs in the index. The 5,446 µs media sync preceded the measured
+203,487 µs. The [shutdown summary](../docs/debian.md) keeps the
+breakdown for the same fragment even if another fragment spent longer
+in the queue. Whole-service CPU and memory varied between comparisons.
+These runs are too short to size the home machine.
+
+### Publication costs
+
+* Open 80 fresh on-disk indexes in alternating pairs, preparing the two
+  cached statements early for half. Time the real first admission, then
+  reopen and check the row count and merged range. Four indexes saw 480
+  admissions each and the rest saw two. Median first admission fell from
+  441 to 328 µs. Early preparation itself cost 115 µs. This shifts work
+  out of the publication path. Later admissions showed no consistent gain.
+* On one VM CPU, stage three generated I420 pictures at 0, 100 and
+  600 ms, then seal the two selected pictures. Check dimensions, timestamps
+  and every output byte after timing. Run old, new, new, old with 28
+  repetitions per resolution per run and exclude the first two. Moving
+  the first change over the opener inside the memory file reduced median
+  staging and sealing from 218 to 200 µs at 640×360, 2,266 to 1,863 µs
+  at 1920×1080 and 13,223 to 12,711 µs at 3840×2160. This only affects
+  a requested selection with two changes. The six-camera timing trials
+  had no analysis subscriber.
+
+### Live delivery and failures
+
+Repeat with starts spaced one third of a second apart, one live reader
+per camera and other VM jobs running. Check the SQLite row and epoch
+upon receipt, require sealed files, and compare selected timestamps,
+sizes and pixel checksums with the source. Both 12 s release runs
+delivered the same 72 pictures in 36 batches. In a separate 48 s run
+during CI the updated build matched **3,360/3,360** archived pictures
+and delivered 288 selected pictures in 144 batches. No queue filled.
+The slowest commit took 216 ms, of which 215 ms was the decoder request.
+These readers checked delivery only. No detector or GPU ran.
+
+The [ingest regression](test_ingest.py) kills the decoder after five
+source pictures, before the first complete group. Nothing was published
+early and playback matched all 40 pictures after replacement. Four
+silent reconnects started no decoder. Four separate four-second SD bursts
+used one decoder and matched all 160 pictures.
+
+The [archive failure drills](archive_faults.py) held a write lock on
+one index while a second camera recorded. No uncommitted coverage became
+visible and each camera ultimately matched 120 pictures. Replaying the
+input after a stalled muxer restored eight seconds. With a forced
+250,000-byte file limit, only the first 20 pictures survived. The
+recorder reported the write failure and kept 2–8 s unknown. Recovering
+unwritten video requires an independent source.
+
 ## Interrupted delivery
 
 A finite session used to succeed if the first picture had reached the

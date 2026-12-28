@@ -200,6 +200,20 @@ pub(super) fn open(dir: &Path, writer: Option<SourceClock>) -> io::Result<Connec
     Ok(db)
 }
 
+const INSERT: &str = "INSERT INTO fragments(id,init,pos,len,crc,start90,end90)
+    VALUES(?,?,?,?,?,?,?)";
+const CHECK: &str = "SELECT commit_id FROM fragments WHERE commit_id=last_insert_rowid()
+    AND (id,init,pos,len,crc,start90,end90)=(?1,?2,?3,?4,?5,?6,?7)
+    AND (SELECT end90 FROM history_ranges WHERE start90<=?6
+         ORDER BY start90 DESC LIMIT 1)>=?7";
+
+pub(super) fn prepare(db: &Connection) -> io::Result<()> {
+    for sql in [INSERT, CHECK] {
+        drop(db.prepare_cached(sql).map_err(io::Error::other)?);
+    }
+    Ok(())
+}
+
 pub(super) fn admit(db: &Connection, f: &Fragment, start: u64, end: u64) -> io::Result<u64> {
     // SQLite's change count excludes trigger side effects. Read the actual
     // row and covering range inside this one fragment's transaction.
@@ -212,9 +226,7 @@ pub(super) fn admit(db: &Connection, f: &Fragment, start: u64, end: u64) -> io::
 pub(super) fn insert(tx: &Transaction<'_>, f: &Fragment, start: u64, end: u64) -> io::Result<u64> {
     let values = rusqlite::params![f.id, f.init, f.offset, f.len, f.crc, start, end];
     let inserted = tx
-        .prepare_cached(
-            "INSERT INTO fragments(id,init,pos,len,crc,start90,end90) VALUES(?,?,?,?,?,?,?)",
-        )
+        .prepare_cached(INSERT)
         .and_then(|mut stmt| stmt.execute(values))
         .map_err(io::Error::other)?;
     if inserted != 1 {
@@ -222,14 +234,9 @@ pub(super) fn insert(tx: &Transaction<'_>, f: &Fragment, start: u64, end: u64) -
             "archive index did not insert the fragment",
         ));
     }
-    tx.prepare_cached(
-        "SELECT commit_id FROM fragments WHERE commit_id=last_insert_rowid()
-             AND (id,init,pos,len,crc,start90,end90)=(?1,?2,?3,?4,?5,?6,?7)
-             AND (SELECT end90 FROM history_ranges WHERE start90<=?6
-                  ORDER BY start90 DESC LIMIT 1)>=?7",
-    )
-    .and_then(|mut stmt| stmt.query_row(values, |r| r.get(0)))
-    .map_err(io::Error::other)
+    tx.prepare_cached(CHECK)
+        .and_then(|mut stmt| stmt.query_row(values, |r| r.get(0)))
+        .map_err(io::Error::other)
 }
 
 pub(crate) fn migrate(dir: &Path) -> io::Result<()> {
