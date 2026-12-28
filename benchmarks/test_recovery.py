@@ -49,6 +49,23 @@ class Recovery(IngestFixture):
         with closing(sqlite3.connect(self.camera / "archive/index.sqlite")) as db:
             return db.execute("SELECT count(*) FROM fragments").fetchone()[0]
 
+    def test_live_fills_the_gap_before_the_download_finishes(self):
+        t = self.since
+        self.start(settings=self.settings)
+        session = self.scan()
+        self.assertEqual(self.offer(session, t), b"get\n")
+        session.write(self.clip[:100])
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", t)
+                                + records(annex_b(self.frames[:40]), 0))
+        self.reconnect()
+        self.assertEqual(self.count(), 3)
+        session.write(self.clip[100:])
+        self.assertEqual(session.readline(), b"covered\n")
+        self.assertEqual(self.count(), 3)
+        self.stop()
+        self.assert_playback(t+4000, [(t, t+1000, 0), (t+1000, t+3000, 10),
+                                      (t+3000, t+4000, 30)], [f"unknown 0..{t} ms"])
+
     def test_outage_missed_notice_late_retry_while_live_then_restart(self):
         t = self.since
         self.start(settings=self.settings)

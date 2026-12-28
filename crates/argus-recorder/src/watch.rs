@@ -15,7 +15,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -697,7 +697,7 @@ fn start_mux(stage: &Path, cfg: &Settings) -> io::Result<(Child, UnixStream)> {
     // A private socket gives the writer a deadline and closes the muxer's
     // input on supervisor death, even if the upstream source is still live.
     let (feed, read_end) = UnixStream::pair()?;
-    let mux = Command::new(std::env::current_exe()?)
+    let mux = crate::worker_command()?
         .current_dir(stage)
         .args(["mux-worker90k", "segments"])
         .arg(cfg.segment_secs.to_string())
@@ -730,7 +730,7 @@ fn cutoff_keeps_the_complete_video_and_interleaved_packets_in_wire_order() -> io
 
     // Video playback alone cannot reveal a lost or reordered table.
     let (mut feed, read_end) = UnixStream::pair()?;
-    let mut sink = Command::new("cat")
+    let mut sink = std::process::Command::new("cat")
         .stdin(Stdio::from(OwnedFd::from(read_end)))
         .stdout(Stdio::piped())
         .spawn()?;

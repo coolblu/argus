@@ -17,7 +17,7 @@ use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 
 pub(super) const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -458,7 +458,7 @@ impl Process {
         }
         let channel = File::from(socket);
         let view = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-        let child = Command::new(std::env::current_exe()?)
+        let child = crate::worker_command()?
             .arg("decode-worker90k")
             .args(target.map(|t| &t.path))
             .args(target.is_some_and(|t| t.adaptive).then_some("adaptive"))

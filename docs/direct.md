@@ -90,6 +90,11 @@ the generated loopback fixture. There is no automatic credential renewal.
   profile requires 1–120 seconds per invocation, an Argus safety choice.
   Do not schedule these sessions back to back. Authorization refusal or
   incompatible setup requires operator review.
+- A scheduled stop succeeds only between complete picture writes after
+  timed video has started. If the deadline interrupts a write, the worker
+  exits with an error. The socket may already contain a partial picture.
+  Check verified archive coverage for any gap. Even a successful write
+  cannot prove that the recorder has committed the picture.
 - Use [recorder settings](debian.md) `source_clock=unix_ms`, matching
   `source_format=h264` or `hevc`, and allow setup and the first sender
   report to complete, for example with `idle_ms=30000`. Only one video

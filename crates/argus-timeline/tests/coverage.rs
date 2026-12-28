@@ -64,3 +64,27 @@ fn empty_and_reversed_ranges_cover_nothing() {
         assert_eq!(recording_gaps(empty, &[]), []);
     }
 }
+
+#[test]
+fn ordered_coverage_allocates_only_for_missing_time() {
+    let clips: Vec<_> = (0_u64..1800).map(|i| i * 2..i * 2 + 2).collect();
+    let complete = allocation_counter::measure(|| {
+        assert_eq!(recording_gaps(0..3600, &clips), []);
+    });
+    assert_eq!(complete.count_total, 0);
+    let missing = allocation_counter::measure(|| {
+        assert_eq!(recording_gaps(0..3600, &clips[1..1799]), [0..2, 3598..3600]);
+    });
+    assert_eq!(missing.count_total, 1);
+}
+
+#[test]
+fn a_late_repair_does_not_copy_an_hour_of_consecutive_footage() {
+    let mut clips: Vec<_> = (0_u64..1800).map(|i| i * 2..i * 2 + 2).collect();
+    let repair = clips.remove(900);
+    clips.push(repair);
+    let budget = allocation_counter::measure(|| {
+        assert_eq!(recording_gaps(0..3600, &clips), []);
+    });
+    assert!(budget.bytes_total <= 128, "{budget:?}");
+}

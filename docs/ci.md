@@ -7,6 +7,10 @@ There is no GitHub Actions workflow, webhook, listener or automatic deploy.
 
 ## Prepare a Debian 13 x86-64 VM
 
+Leave room for build products and fixtures above the recorder's 512 MiB
+free-space reserve on the temporary filesystem. Below that reserve the
+recorder waits before connecting, which can look like a test timeout.
+
 Install `build-essential git ca-certificates pkg-config libclang-dev
 libavformat-dev libavcodec-dev libavutil-dev ffmpeg python3-venv` and
 [rustup](https://rustup.rs/). Use an ordinary user. Supply a full commit

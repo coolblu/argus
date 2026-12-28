@@ -22,16 +22,39 @@ use std::ops::Range;
 /// ```
 #[must_use]
 pub fn recording_gaps<T: Copy + Ord>(window: Range<T>, clips: &[Range<T>]) -> Vec<Range<T>> {
-    let mut spans: Vec<_> = clips
-        .iter()
-        .map(|clip| clip.start.max(window.start)..clip.end.min(window.end))
-        .filter(|span| !span.is_empty())
-        .collect();
-    spans.sort_unstable_by_key(|span| span.start);
+    let mut runs: Vec<Range<T>> = Vec::new();
+    let spans = if clips.is_sorted_by_key(|clip| clip.start) {
+        clips
+    } else {
+        // A late repair can follow hours of consecutive footage. Sort the
+        // connected runs instead of copying every fragment into scratch.
+        for clip in clips {
+            if clip.is_empty() || clip.end <= window.start || clip.start >= window.end {
+                continue;
+            }
+            if let Some(last) = runs.last_mut()
+                && clip.start <= last.end
+                && clip.end >= last.start
+            {
+                last.start = last.start.min(clip.start);
+                last.end = last.end.max(clip.end);
+            } else {
+                runs.push(clip.clone());
+            }
+        }
+        runs.sort_unstable_by_key(|run| run.start);
+        &runs
+    };
 
     let mut gaps = Vec::new();
     let mut cursor = window.start;
     for span in spans {
+        if span.start >= window.end || cursor >= window.end {
+            break;
+        }
+        if span.is_empty() {
+            continue;
+        }
         if cursor < span.start {
             gaps.push(cursor..span.start);
         }

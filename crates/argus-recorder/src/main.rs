@@ -19,8 +19,18 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::ops::Range;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::Duration;
+
+fn worker_command() -> io::Result<Command> {
+    // Linux keeps the running executable reachable even after an atomic
+    // replacement. Its workers must speak the same private protocol.
+    if cfg!(target_os = "linux") {
+        Ok(Command::new("/proc/self/exe"))
+    } else {
+        env::current_exe().map(Command::new)
+    }
+}
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();

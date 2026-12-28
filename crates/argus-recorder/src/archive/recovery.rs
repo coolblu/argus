@@ -10,7 +10,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Seek, Write};
 use std::ops::Range;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -253,7 +253,7 @@ impl<'a> History<'a> {
         mut file: File,
     ) -> io::Result<()> {
         self.guard.repair_room(MAX_BYTES * 2)?;
-        let status = Command::new(std::env::current_exe()?)
+        let status = crate::worker_command()?
             .args(["mux-worker90k", "recover", &span.start.to_string()])
             .stdin(input)
             .stdout(file.try_clone()?)
@@ -273,20 +273,21 @@ impl<'a> History<'a> {
                     .as_micros(),
             )
             .map_err(io::Error::other)?;
-        let Some(Part::Init(init)) = pair(&mut file)? else {
+        let mut scratch = Vec::new();
+        let Some(Part::Init(init)) = pair(&mut file, &mut scratch)? else {
             return Err(invalid("missing recovery header"));
         };
         let mut decoder = Decoder::new(None)?;
         let mut offset = init.len() as u64;
         let mut start = span.start;
         let mut verified = Vec::new();
-        while let Some(part) = pair(&mut file)? {
+        while let Some(part) = pair(&mut file, &mut scratch)? {
             let Part::Media(body) = part else {
                 return Err(invalid("unexpected recovery header"));
             };
-            let f = Fragment::new(id, &init, offset, &body)?;
+            let f = Fragment::new(id, &init, offset, body)?;
             offset += f.len;
-            let times = decoder.verify_clip_part(&init, &body)?;
+            let times = decoder.verify_clip_part(&init, body)?;
             if times.start != start || times.end > span.end {
                 return Err(invalid("unexpected recovery timing"));
             }

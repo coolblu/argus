@@ -20,7 +20,7 @@ cache = {}
 
 
 def trial(client, frames, d, reference):
-    rust = client == "native"
+    rust = client in ("baseline", "native")
     with (socket.socket() as listener, socket.socket(socket.AF_UNIX) as sink,
           ThreadPoolExecutor(max_workers=1) as pool):
         listener.settimeout(10)
@@ -33,7 +33,8 @@ def trial(client, frames, d, reference):
                     codec="h264", step90k=9000, seconds=10,
                     device=dict(_id=7, act="vivint_odc350_camera_device", cda=True,
                                 caip="127.0.0.1", cap=port, cdp="fixture"))
-        cmd = ([os.environ['INGEST'], "live", d] if rust else FF + [
+        binary = "BASELINE_INGEST" if client == "baseline" else "INGEST"
+        cmd = ([os.environ[binary], "live", d] if rust else FF + [
                "-copyts", "-rtsp_transport", "tcp", "-timeout", "3000000",
                "-allowed_media_types", "video", "-buffer_size", "1048576",
                *(["-analyzeduration", "1", "-probesize", "32", "-threads", "1"] if client == "short"
@@ -98,13 +99,14 @@ with tempfile.TemporaryDirectory() as folder:
     reference *= repetitions
     print(json.dumps(dict(input_bytes=video.stat().st_size * repetitions, frames=len(frames))), flush=True)
     results = []
-    for i in range(10):
-        sequence = ["native", "short", "ffmpeg"]
-        for client in sequence[i % 3:] + sequence[:i % 3]:
+    sequence = ["baseline", "native"] if "BASELINE_INGEST" in os.environ else ["native", "short", "ffmpeg"]
+    for i in range(1 + (16 if "baseline" in sequence else 9)):
+        start = i % len(sequence)
+        for client in sequence[start:] + sequence[:start]:
             row = trial(client, frames, d, reference)
             print(json.dumps(dict(run=i, **row)), flush=True)
             if i:
                 results.append(row)
-    for key in ("native", "short", "ffmpeg"):
+    for key in sequence:
         print(json.dumps(dict(client=key, medians={k: statistics.median(
             x[k] for x in results if x["client"] == key) for k in ("cpu_ms", "hwm_kib", "wall_ms")})))

@@ -80,7 +80,7 @@ fn publish(
 }
 
 fn remux(mut input: impl Read, staging: &Path) -> io::Result<()> {
-    let mut mux = Command::new(std::env::current_exe()?)
+    let mut mux = crate::worker_command()?
         .current_dir(staging)
         .args(["mux-worker90k", "clip"])
         .stdin(Stdio::piped())

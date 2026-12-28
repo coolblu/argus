@@ -18,6 +18,7 @@ signal-hook = "0.3"
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["process"] }
+allocation-counter = "0.8.1"
 
 [features]
 archive = ["dep:crc32fast", "rustix/process", "rustix/stdio"]

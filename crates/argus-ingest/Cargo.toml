@@ -12,6 +12,9 @@ futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt", "time", "net", "io-util", "macros"], optional = true }
 url = { version = "2", optional = true }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [features]
 rtsp = ["dep:retina", "dep:futures", "dep:tokio", "dep:url"]
 

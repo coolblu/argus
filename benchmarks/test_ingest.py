@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import resource
 import select
+import shutil
 import signal
 import socket
 import sqlite3
@@ -34,6 +35,7 @@ def ts_pid(data, pos):
 
 class IngestFixture(unittest.TestCase):
     expected_exit = 0
+    recorder = RECORDER
 
     @classmethod
     def setUpClass(cls):
@@ -62,7 +64,7 @@ class IngestFixture(unittest.TestCase):
     def launch(self, idle=10000, settings="", *, stdout=sp.DEVNULL, stderr=sp.PIPE):
         self.config.write_text("volume_id=fixture\nreserve_mib=1\nmax_used_mib=1099511627776\n"
                                f"archive_fragments=2\nidle_ms={idle}\n{settings}")
-        self.worker = sp.Popen([RECORDER, "serve", "alpha", self.config, self.camera.parent,
+        self.worker = sp.Popen([self.recorder, "serve", "alpha", self.config, self.camera.parent,
                                 self.runtime.parent], stdout=stdout, stderr=stderr)
         self.addCleanup(self.stop)
 
@@ -134,6 +136,22 @@ class IngestFixture(unittest.TestCase):
 
 
 class Ingest(IngestFixture):
+
+    def test_running_recorder_keeps_its_workers_when_the_binary_is_replaced(self):
+        epoch = 1_750_000_000_000
+        path = self.runtime / "source.ts"
+        fixture(path, "sd", 2)
+        self.reference = pictures(path, {})
+        self.recorder = self.runtime.parent / "recorder"
+        shutil.copy(RECORDER, self.recorder)
+        self.start(settings=UNIX)
+        # The recorder has connected but cannot spawn its muxer until it
+        # receives the source clock. Replace only this test's private copy.
+        replacement = self.runtime.parent / "next"
+        replacement.write_bytes(b"pending build")
+        replacement.replace(self.recorder)
+        self.connection.sendall(b"ARGUS01\n" + struct.pack("<Q", epoch) + path.read_bytes())
+        self.assert_archive(epoch+2000, [(epoch, epoch+2000, 0)], [f"unknown 0..{epoch} ms"])
 
     def test_concealed_slice_is_not_verified_video(self):
         # Destroy the middle of one predicted picture without touching the

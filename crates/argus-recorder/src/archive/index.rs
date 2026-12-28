@@ -320,3 +320,48 @@ pub(crate) fn migrate(dir: &Path) -> io::Result<()> {
         .map_err(io::Error::other)?;
     finish(tx, clock)
 }
+
+#[cfg(test)]
+#[test]
+fn live_and_repair_orders_match_playable_ticks() -> Result<(), Box<dyn std::error::Error>> {
+    use argus_timeline::recording_gaps;
+
+    // Include late bridges, overlaps, nested clips and repeated deliveries.
+    // Every prefix is also a possible stop before the next commit.
+    let spans = [1..3, 5..7, 3..5, 2..6, 2..3, 0..2];
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch(CREATE)?;
+    finish(db.transaction()?, SourceClock::UnixMs)?;
+    for mut sequence in 0..spans.len().pow(4) {
+        let tx = db.transaction()?;
+        let mut clips = Vec::new();
+        for id in 1..=4 {
+            let span = spans[sequence % spans.len()].clone();
+            sequence /= spans.len();
+            let fragment = Fragment::new(id, b"init", 4, b"body")?;
+            insert(&tx, &fragment, span.start, span.end)?;
+            clips.push(span);
+
+            let history = tx
+                .prepare_cached("SELECT start90,end90 FROM history_ranges ORDER BY start90")?
+                .query_map([], |row| Ok(row.get::<_, u64>(0)?..row.get::<_, u64>(1)?))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let gaps = recording_gaps(0..8, &clips);
+            for ranges in [&history, &gaps] {
+                assert!(ranges.iter().all(|r| !r.is_empty() && r.end <= 8));
+                assert!(ranges.windows(2).all(|w| w[0].end < w[1].start));
+            }
+            for tick in 0..8 {
+                let played = clips.iter().any(|clip| clip.contains(&tick));
+                assert_eq!(
+                    history.iter().any(|r| r.contains(&tick)),
+                    played,
+                    "{clips:?}"
+                );
+                assert_eq!(gaps.iter().any(|r| r.contains(&tick)), !played, "{clips:?}");
+            }
+        }
+        tx.rollback()?;
+    }
+    Ok(())
+}

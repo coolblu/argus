@@ -23,7 +23,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
@@ -31,19 +31,25 @@ use std::time::{Duration, Instant, SystemTime};
 
 // Bound allocations even for a damaged size field or a missing keyframe.
 const MAX_BYTES: u64 = 64 << 20;
+const RETAIN_BYTES: usize = 1 << 20;
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg.to_owned())
 }
 
-enum Part {
+enum Part<'a> {
     Init(Vec<u8>),
-    Media(Vec<u8>),
+    Media(&'a [u8]),
 }
 
 // An EOF between boxes is clean only at a fragment boundary.
-fn pair(input: &mut impl Read) -> io::Result<Option<Part>> {
-    let mut buf = Vec::new();
+fn pair<'a>(input: &mut impl Read, buf: &'a mut Vec<u8>) -> io::Result<Option<Part<'a>>> {
+    // Release unusual bursts before waiting for another group. Keep the
+    // initialized prefix for normal groups, even after a smaller one.
+    if buf.capacity() > RETAIN_BYTES {
+        *buf = Vec::new();
+    }
+    let mut end = 0;
     let mut tail = [0; 4];
     for i in 0..2 {
         let mut size = [0; 4];
@@ -56,13 +62,17 @@ fn pair(input: &mut impl Read) -> io::Result<Option<Part>> {
             input.read_exact(&mut size)?;
         }
         let n = u32::from_be_bytes(size) as usize;
-        if n < 8 || n as u64 + buf.len() as u64 > MAX_BYTES {
+        if n < 8 || n as u64 + end as u64 > MAX_BYTES {
             return Err(invalid("invalid MP4 box size"));
         }
-        let start = buf.len();
-        buf.extend_from_slice(&size);
-        buf.resize(start + n, 0);
-        input.read_exact(&mut buf[start + 4..])?;
+        let start = end;
+        end += n;
+        if end > buf.len() {
+            buf.reserve_exact(end - buf.len());
+            buf.resize(end, 0);
+        }
+        buf[start..start + 4].copy_from_slice(&size);
+        input.read_exact(&mut buf[start + 4..end])?;
         match (i, &buf[start + 4..start + 8]) {
             (0, b"ftyp") => tail = *b"moov",
             (0, b"moof") => tail = *b"mdat",
@@ -71,9 +81,11 @@ fn pair(input: &mut impl Read) -> io::Result<Option<Part>> {
         }
     }
     Ok(Some(if tail == *b"moov" {
-        Part::Init(buf)
+        buf.truncate(end);
+        buf.shrink_to_fit();
+        Part::Init(std::mem::take(buf))
     } else {
-        Part::Media(buf)
+        Part::Media(&buf[..end])
     }))
 }
 
@@ -324,13 +336,14 @@ impl Write for MuxInput<'_> {
 
 fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::Result<()> {
     let Writer { dir, monitor, .. } = *writer;
-    let Some(first) = pair(&mut input)? else {
+    let mut scratch = Vec::new();
+    let Some(first) = pair(&mut input, &mut scratch)? else {
         return Ok(());
     };
     let Part::Init(mut init) = first else {
         return Err(invalid("missing initialization"));
     };
-    while let Some(part) = pair(&mut input)? {
+    while let Some(part) = pair(&mut input, &mut scratch)? {
         let mut body = match part {
             Part::Init(header) => {
                 init = header;
@@ -357,9 +370,8 @@ fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::
         file.write_all(&init)?;
         let mut offset = init.len() as u64;
         for i in 1..=limit {
-            let frag = Fragment::new(id, &init, offset, &body)?;
-            file.write_all(&body)?;
-            drop(body);
+            let frag = Fragment::new(id, &init, offset, body)?;
+            file.write_all(body)?;
             let written = Instant::now();
             file.sync_data()?;
             let closed = Instant::now();
@@ -368,7 +380,7 @@ fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::
             if i == limit {
                 break;
             }
-            let Some(part) = pair(&mut input)? else {
+            let Some(part) = pair(&mut input, &mut scratch)? else {
                 break;
             };
             // A new independent movie after a transport error must
@@ -453,7 +465,7 @@ pub(super) fn capture(
     let (socket, peer) = UnixStream::pair()?;
     socket.set_write_timeout(Some(idle))?;
     let mut feed = MuxInput { socket, writer };
-    let mut mux = Command::new(std::env::current_exe()?)
+    let mut mux = crate::worker_command()?
         .arg("mux-worker90k")
         .arg(epoch_ms.to_string())
         .args(source_format)
@@ -617,17 +629,17 @@ fn reconcile(dir: &Path, db: &Connection) -> io::Result<()> {
         file.sync_data()?;
         let pending = Pending::new(id, path, &file)?;
         let mut scan = || -> io::Result<()> {
-            let Some(Part::Init(init)) = pair(&mut file)? else {
+            let mut scratch = Vec::new();
+            let Some(Part::Init(init)) = pair(&mut file, &mut scratch)? else {
                 return Err(invalid("missing initialization"));
             };
             pending.retain(dir)?;
             let mut offset = init.len() as u64;
-            while let Some(part) = pair(&mut file)? {
+            while let Some(part) = pair(&mut file, &mut scratch)? {
                 let Part::Media(body) = part else {
                     return Err(invalid("unexpected second initialization"));
                 };
-                let f = Fragment::new(id, &init, offset, &body)?;
-                drop(body);
+                let f = Fragment::new(id, &init, offset, body)?;
                 offset += f.len;
                 let existing = db
                     .query_row(
@@ -1152,4 +1164,40 @@ fn unreadable_prior_cannot_hide_a_valid_replay() -> io::Result<()> {
         Replay::Distinct
     ));
     fs::remove_dir_all(dir)
+}
+
+#[cfg(test)]
+#[test]
+fn smaller_fragments_reuse_storage_without_exposing_old_bytes() -> io::Result<()> {
+    let big = b"\0\0\0\x08moof\0\0\0\x10mdatabcdefgh";
+    let small = b"\0\0\0\x08moof\0\0\0\x09mdatZ";
+    let input = [&big[..], &small[..], &big[..], &small[..16]].concat();
+    let mut reader = input.as_slice();
+    let mut scratch = Vec::new();
+    assert!(matches!(pair(&mut reader, &mut scratch)?, Some(Part::Media(b)) if b == big));
+    let budget = allocation_counter::measure(|| {
+        for expected in [&small[..], &big[..]] {
+            assert!(
+                matches!(pair(&mut reader, &mut scratch), Ok(Some(Part::Media(b))) if b == expected)
+            );
+        }
+    });
+    assert_eq!(budget.count_total, 0);
+    assert!(
+        matches!(pair(&mut reader, &mut scratch), Err(e) if e.kind() == ErrorKind::UnexpectedEof)
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_large_keyframe_does_not_pin_its_buffer_while_idle() -> io::Result<()> {
+    let mut scratch = Vec::new();
+    let mut input = b"\0\0\0\x08moof\0\x10\0\0mdat".chain(io::repeat(42));
+    assert!(
+        matches!(pair(&mut input, &mut scratch)?, Some(Part::Media(b)) if b.len() == (1<<20) + 8)
+    );
+    assert!(pair(&mut io::empty(), &mut scratch)?.is_none());
+    assert_eq!(scratch.capacity(), 0);
+    Ok(())
 }

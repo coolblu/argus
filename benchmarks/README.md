@@ -1,5 +1,8 @@
 # Reproduce the VM media experiments
 
+See [recording and recovery checks](recording-costs.md) for paired Rust
+builds, memory allocation budgets and bounded coverage checks.
+See [Phase 5.2](phase52.md) for direct home camera ingestion.
 See [Phase 4.9](phase49.md) for picture boundaries and packet loss before recording.
 See [Phase 4.8](phase48.md) for exact timestamps, recovery per camera
 and sharing verification pictures with local analysis.
