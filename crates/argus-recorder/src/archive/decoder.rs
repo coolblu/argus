@@ -439,7 +439,14 @@ impl Process {
         }
         let channel = File::from(socket);
         let view = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-        let child = crate::worker_command()?
+        let mut command = crate::worker_command()?;
+        // Each fragment frees large picture planes. glibc otherwise raises
+        // the mmap threshold and retains those pages between decode bursts.
+        #[cfg(target_env = "gnu")]
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+            command.env("MALLOC_MMAP_THRESHOLD_", "32768");
+        }
+        let child = command
             .arg("decode-worker90k")
             .args(target.map(|t| &t.path))
             .args(target.is_some_and(|t| t.adaptive).then_some("adaptive"))

@@ -647,6 +647,15 @@ impl Verifier {
                 f.id, f.offset
             ));
         }
+        // At 6–7 pages per fragment, SQLite's automatic 1,000-page
+        // checkpoint can make a committing camera pay for two extra syncs.
+        // Move that work after publication. PASSIVE never waits for a reader
+        // and SQLite retains its normal limit if a snapshot pins the WAL.
+        if commit_id.is_multiple_of(128)
+            && let Err(error) = db.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+        {
+            eprintln!("event=archive_checkpoint_failed {error}");
+        }
         Ok(())
     }
 }

@@ -1,5 +1,8 @@
 # Reproduce the VM media experiments
 
+See [reconstruction and publication](reconstruction.md) for the custom Rust
+prediction experiment, recorder memory and checkpoint measurements.
+
 See [native decoding](native-decoding.md) for the Rust header reader, safe
 frame threading, Rust codec trials and paired payload-loss tests.
 See [decoder comparisons](decoder-costs.md) for buffer reuse, SIMD,

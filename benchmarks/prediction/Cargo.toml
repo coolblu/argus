@@ -1,0 +1,33 @@
+[package]
+name = "argus-prediction-bench"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "predict"
+path = "main.rs"
+
+[dependencies]
+rust_h264 = { version = "=0.6.1", features = ["dev-internals"] }
+rusty_h264-common = "=1.0.0"
+rusty_h264-decoder = "=1.0.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"

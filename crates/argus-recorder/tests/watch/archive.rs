@@ -1597,3 +1597,50 @@ fn archive_pages_shrink_only_for_new_indexes() -> Result<(), Box<dyn std::error:
     }
     Ok(())
 }
+
+#[test]
+fn live_archive_recycles_the_wal_without_losing_the_next_group()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = scratch("live-checkpoint")?;
+    let input = super::video_for("0", 260)?;
+    let (mut worker, socket) = start(&dir, &["--archive-fragments", "30"])?;
+    let stdout = worker.0.stdout.take().ok_or("missing notifications")?;
+    let mut out = BufReader::new(stdout);
+    let stream = connect(&socket)?;
+    std::thread::scope(|scope| -> io::Result<()> {
+        let sender = scope.spawn(move || {
+            let mut stream = stream;
+            stream.write_all(&input)
+        });
+        let mut line = String::new();
+        for n in 0..130 {
+            line.clear();
+            if out.buffer().is_empty() {
+                readable(out.get_ref())?;
+            }
+            out.read_line(&mut line)?;
+            assert!(
+                line.ends_with(&format!(" {} {}\n", n * 2000, (n + 1) * 2000)),
+                "{line}"
+            );
+        }
+        sender
+            .join()
+            .map_err(|_| io::Error::other("sender failed"))?
+    })?;
+    let db = rusqlite::Connection::open(dir.join("archive/index.sqlite"))?;
+    // NOOP reads the log counters without checkpointing on the reader's behalf.
+    let pages: u32 = db.query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| row.get(1))?;
+    assert!(pages < 100, "{pages} WAL pages after 130 fragments");
+    drop(db);
+    worker.0.kill()?;
+    worker.0.wait()?;
+    recover(&dir)?;
+    let report = coverage(&dir, "0", "260000")?;
+    let expected: Vec<_> = (0..130)
+        .map(|i| format!("{}-{}", i * 2000, (i + 1) * 2000))
+        .collect();
+    assert_eq!(ranges(&report), expected);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
