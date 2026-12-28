@@ -1,5 +1,10 @@
 # Reproduce the VM media experiments
 
+- [Phone startup, playback and large catalogs](phone.md)
+- [Recording across a service crash](soak.md)
+- [Frame scheduling and publication latency](recorder.md)
+- [Parallel Rust H.264 experiments](adaptive-decoding.md)
+
 See [reconstruction and publication](reconstruction.md) for the custom Rust
 prediction experiment, recorder memory and checkpoint measurements.
 

@@ -1,21 +1,23 @@
-//! Single-reference, progressive Baseline H.264 prediction for the VM benchmark.
+//! Single-reference, progressive H.264 prediction for the VM benchmark.
+mod cabac;
 use rust_h264::{
     pps::{Pps, parse_pps},
     sps::{Sps, parse_sps},
 };
 use rusty_h264_common::{
-    BitReader, YuvFrame,
+    BitReader, BitWriter, YuvFrame,
     cavlc::{decode_residual_block_into, read_cbp_inter},
     deblock::{BlockInfo, MbBs, filter_frame_rows_pre, intra_mb_bs},
     inter::{MvNeighbor, mc_chroma, mc_luma, predict_mv},
-    nal::{emulation_unprevent, split_annex_b},
+    nal::{emulation_prevent_into, emulation_unprevent, split_annex_b},
     predict::{
         I16Mode, add_4x4_scan_at, chroma_mode_available, chroma_qp, chroma8x8_pred, luma16x16_pred,
+        nc_from_neighbors,
     },
     transform::{DequantQp, inverse_quant_chroma_dc, inverse_quant_luma_dc_scan},
 };
 
-pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[derive(Default)]
 pub(crate) struct Chain {
     state: Option<(Sps, Pps, u32)>,
@@ -32,8 +34,12 @@ pub(crate) struct Chain {
 struct Cell {
     mv: (i32, i32),
     intra: bool,
-    patch: Option<usize>,
-    counts: [u8; 24],
+    skipped: bool,
+    chroma: u8,
+    mvd: [u8; 2],
+    cbp: u8,
+    patch: Option<std::num::NonZeroU32>,
+    counts: [u8; 27],
 }
 struct Patch {
     x: usize,
@@ -66,16 +72,20 @@ fn headers(au: &[u8], prev: Option<(Sps, Pps, u32)>) -> Result<(bool, &[u8], Sps
     let (s, p, expected) = if key {
         let s = sps.ok_or("no SPS")?;
         let p = pps.ok_or("no PPS")?;
-        if s.profile_idc != 66
+        if !matches!(s.profile_idc, 66 | 77)
+            || (s.profile_idc == 66 && p.entropy_coding_mode_flag)
             || !s.frame_mbs_only_flag
             || s.max_num_ref_frames != 1
+            || s.frame_crop_left_offset != 0
+            || s.frame_crop_right_offset != 0
+            || s.frame_crop_top_offset != 0
+            || s.height() == 0
             || s.pic_order_cnt_type != 2
             || !(-12..=12).contains(&p.chroma_qp_index_offset)
             || p.chroma_qp_index_offset != p.second_chroma_qp_index_offset
             || s.log2_max_frame_num_minus4 > 12
             || p.seq_parameter_set_id != s.seq_parameter_set_id
             || p.num_slice_groups_minus1 != 0
-            || p.entropy_coding_mode_flag
             || p.weighted_pred_flag
             || p.redundant_pic_cnt_present_flag
             || p.constrained_intra_pred_flag
@@ -94,8 +104,40 @@ fn headers(au: &[u8], prev: Option<(Sps, Pps, u32)>) -> Result<(bool, &[u8], Sps
     Ok((key, payload, s, p, expected))
 }
 
+// The IDR library returns display pixels. The last coded row is still a
+// prediction source, e.g. 1088 lines for a 1080-line camera. Supply the
+// same progressive Baseline/Main SPS without display cropping or VUI;
+// leave every slice byte unchanged. Only the caller trims output planes.
+fn coded_opener(au: &[u8], s: &Sps) -> Vec<u8> {
+    let mut data = Vec::with_capacity(au.len());
+    for nal in split_annex_b(au) {
+        data.extend_from_slice(&[0, 0, 0, 1]);
+        if nal[0] & 31 != 7 {
+            data.extend_from_slice(nal);
+            continue;
+        }
+        data.push(nal[0]);
+        let mut bits = BitWriter::new();
+        bits.write_aligned_bytes(&nal[1..4]);
+        bits.write_ue(s.seq_parameter_set_id);
+        bits.write_ue(s.log2_max_frame_num_minus4);
+        bits.write_ue(s.pic_order_cnt_type);
+        bits.write_ue(s.max_num_ref_frames);
+        bits.write_bit(s.gaps_in_frame_num_value_allowed_flag);
+        bits.write_ue(s.pic_width_in_mbs_minus1);
+        bits.write_ue(s.pic_height_in_map_units_minus1);
+        bits.write_bit(s.frame_mbs_only_flag);
+        bits.write_bit(s.direct_8x8_inference_flag);
+        bits.write_bit(false);
+        bits.write_bit(false);
+        bits.rbsp_trailing_bits();
+        emulation_prevent_into(bits.as_bytes(), &mut data);
+    }
+    data
+}
+
 impl Chain {
-    pub(crate) fn picture(&mut self, au: &[u8]) -> Result<&YuvFrame> {
+    pub(crate) fn picture(&mut self, au: &[u8]) -> Result<(&YuvFrame, usize)> {
         let prev = self.state.take();
         let (key, payload, s, p, expected) = headers(au, prev)?;
         // The IDR decoder below reads the whole unit. Only parse its bounded
@@ -123,12 +165,13 @@ impl Chain {
                 return Err("long-term reference".into());
             }
             let mut decoder = rusty_h264_decoder::Decoder::new();
+            let opener = s.frame_cropping_flag.then(|| coded_opener(au, &s));
             let frame = decoder
-                .decode(au)
+                .decode(opener.as_deref().unwrap_or(au))
                 .map_err(|e| format!("{e:?}"))?
                 .ok_or("no opener")?;
             if frame.width != s.width() as usize
-                || frame.height != s.height() as usize
+                || frame.height != (s.pic_height_in_map_units_minus1 as usize + 1) * 16
                 || frame.width == 0
                 || frame.height == 0
             {
@@ -144,6 +187,11 @@ impl Chain {
             if refs != 0 || r.read_bit()? || r.read_bit()? {
                 return Err("modified or multiple references".into());
             }
+            let model = if p.entropy_coding_mode_flag {
+                Some(r.read_ue()?)
+            } else {
+                None
+            };
             let delta = r.read_se()?;
             let qp = 26i32
                 .checked_add(p.pic_init_qp_minus26)
@@ -153,29 +201,36 @@ impl Chain {
             if !(0..=51).contains(&qp) {
                 return Err("bad quantizer".into());
             }
-            if s.frame_cropping_flag {
-                // A complete skip run has no residual, no displacement and
-                // zero boundary strength, including at cropped edges.
-                let count =
-                    (s.pic_width_in_mbs_minus1 + 1) * (s.pic_height_in_map_units_minus1 + 1);
-                if r.read_ue()? != count {
-                    return Err("coded slice requires uncropped planes".into());
-                }
-                trailing(&mut r)?;
+            if let Some(model) = model {
+                let mut reader = cabac::Slice::new(&mut r, qp, model)?;
+                self.inter(&mut reader, qp, p.chroma_qp_index_offset, filter)?;
             } else {
-                self.inter(&mut r, qp, p.chroma_qp_index_offset, filter)?;
+                let skips = r.read_ue()?;
+                if skips == (s.pic_width_in_mbs_minus1 + 1) * (s.pic_height_in_map_units_minus1 + 1)
+                {
+                    trailing(&mut r)?;
+                } else {
+                    self.inter(
+                        &mut Cavlc {
+                            reader: r,
+                            skips: Some(skips),
+                        },
+                        qp,
+                        p.chroma_qp_index_offset,
+                        filter,
+                    )?;
+                }
             }
         }
         let next = (expected + 1) % (1 << (s.log2_max_frame_num_minus4 + 4));
+        let height = s.height() as usize;
         self.state = Some((s, p, next));
-        self.picture
-            .as_ref()
-            .ok_or_else(|| "missing reference".into())
+        Ok((self.picture.as_ref().ok_or("missing reference")?, height))
     }
 
     fn inter(
         &mut self,
-        reader: &mut BitReader,
+        reader: &mut impl Syntax,
         mut qp: i32,
         offset: i32,
         filter: Option<(i32, i32)>,
@@ -183,80 +238,67 @@ impl Chain {
         let reference = self.picture.as_mut().ok_or("no reference")?;
         let cols = reference.width / 16;
         let total = cols * (reference.height / 16);
-        self.changes.clear();
+        let mut changed = 0;
         self.strengths.clear();
         self.quantizers.clear();
         self.grid.clear();
-        let mut addr = 0;
         let mut shift = (0, 0);
-        while addr < total {
-            let end = addr + reader.read_ue()? as usize;
-            if end > total {
-                return Err("skip beyond picture".into());
+        for addr in 0..total {
+            let (x, y) = (addr % cols, addr / cols);
+            let mode = reader.mode(&self.grid, cols)?;
+            let Prediction { cell, intra } = prediction(mode, &self.grid, cols)?;
+            let (dx, dy) = cell.mv;
+            let cbp = u32::from(cell.cbp);
+            self.grid.push(cell);
+            // Use a single axis translation only when it is integral on
+            // all three planes. Reconstruct every exception separately.
+            if addr == 0 && ((dx % 8 == 0 && dy == 0) || (dy % 8 == 0 && dx == 0)) {
+                shift = (dx, dy);
             }
-            if addr == 0 && end == total {
-                return trailing(reader);
-            }
-            while addr < total && addr <= end {
-                let skipped = addr < end;
-                let x = addr % cols;
-                let y = addr / cols;
-                let Prediction {
-                    mv: (dx, dy),
-                    cbp,
-                    intra,
-                } = prediction(reader, &self.grid, cols, skipped)?;
-                self.grid.push(Cell {
-                    mv: (dx, dy),
-                    intra: intra.is_some(),
-                    patch: None,
-                    counts: [0; 24],
-                });
-                // Use a single axis translation only when it is integral on
-                // all three planes. Reconstruct every exception separately.
-                if addr == 0 && ((dx % 8 == 0 && dy == 0) || (dy % 8 == 0 && dx == 0)) {
-                    shift = (dx, dy);
-                }
-                self.moved += u64::from((dx, dy) != (0, 0));
-                if (dx, dy) != shift || cbp != 0 || intra.is_some() {
-                    let mut patch = Patch {
+            self.moved += u64::from((dx, dy) != (0, 0));
+            if (dx, dy) != shift || cbp != 0 || intra.is_some() {
+                if changed == self.changes.len() {
+                    self.changes.push(Patch {
                         x,
                         y,
                         pixels: [0; 384],
+                    });
+                }
+                let (older, next) = self.changes.split_at_mut(changed);
+                let patch = &mut next[0];
+                patch.x = x;
+                patch.y = y;
+                if let Some((luma, chroma)) = intra {
+                    let context = Context {
+                        reference,
+                        grid: &self.grid,
+                        changes: older,
+                        cols,
+                        shift,
                     };
-                    if let Some((luma, chroma)) = intra {
-                        let context = Context {
-                            reference,
-                            grid: &self.grid,
-                            changes: &self.changes,
-                            cols,
-                            shift,
-                        };
-                        patch.predict(&context, luma, chroma);
-                    } else {
-                        patch.motion(reference, dx, dy);
-                    }
-                    if cbp != 0 || intra.is_some() {
-                        self.residuals += 1;
-                        let delta = reader.read_se()?;
-                        if !(-26..=25).contains(&delta) {
-                            return Err("invalid QP delta".into());
-                        }
-                        qp = (qp + delta).rem_euclid(52);
-                        patch.residual(reader, &mut self.grid, cols, cbp, qp, offset)?;
-                    }
-                    self.grid[addr].patch = Some(self.changes.len());
-                    self.changes.push(patch);
+                    patch.predict(&context, luma, chroma);
+                } else {
+                    patch.motion(reference, dx, dy);
                 }
-                if filter.is_some() {
-                    self.quantizers.push(u8::try_from(qp)?);
-                    self.strengths.push(strength(&self.grid, cols));
+                if cbp != 0 || intra.is_some() {
+                    self.residuals += 1;
+                    let delta = reader.qp_delta()?;
+                    if !(-26..=25).contains(&delta) {
+                        return Err("invalid QP delta".into());
+                    }
+                    qp = (qp + delta).rem_euclid(52);
+                    patch.residual(reader, &mut self.grid, cols, cbp, qp, offset)?;
                 }
-                addr += 1;
+                changed += 1;
+                self.grid[addr].patch = std::num::NonZeroU32::new(changed.try_into()?);
             }
+            if filter.is_some() {
+                self.quantizers.push(u8::try_from(qp)?);
+                self.strengths.push(strength(&self.grid, cols));
+            }
+            reader.end(addr + 1 == total, cbp != 0 || intra.is_some())?;
         }
-        trailing(reader)?;
-        apply(reference, shift, &self.changes);
+        apply(reference, shift, &self.changes[..changed]);
         if let Some(offsets) = filter {
             deblock(
                 reference,
@@ -276,18 +318,107 @@ fn add_delta(predicted: i32, delta: i32) -> i32 {
     i16::from_le_bytes([lo, hi]).into()
 }
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Skip,
+    Inter { delta: (i32, i32), cbp: u8 },
+    Intra { mode: u32, chroma: u8 },
+}
+
+#[derive(Clone, Copy)]
+enum Category {
+    LumaDc,
+    LumaAc,
+    Luma,
+    ChromaDc,
+    ChromaAc,
+}
+
+trait Syntax {
+    fn uses_dc_flags(&self) -> bool;
+    fn mode(&mut self, grid: &[Cell], cols: usize) -> Result<Mode>;
+    fn qp_delta(&mut self) -> Result<i32>;
+    fn levels<const MAX: usize, const N: usize>(
+        &mut self,
+        category: Category,
+        intra: bool,
+        left: Option<u8>,
+        top: Option<u8>,
+        out: &mut [i32; N],
+    ) -> Result<u8>;
+    fn end(&mut self, last: bool, has_delta: bool) -> Result<()>;
+}
+
+struct Cavlc<'a> {
+    reader: BitReader<'a>,
+    skips: Option<u32>,
+}
+
+impl Syntax for Cavlc<'_> {
+    fn uses_dc_flags(&self) -> bool {
+        false
+    }
+    fn mode(&mut self, _: &[Cell], _: usize) -> Result<Mode> {
+        let run = if let Some(left) = self.skips.take() {
+            left
+        } else {
+            self.reader.read_ue()?
+        };
+        if run > 0 {
+            self.skips = Some(run - 1);
+            return Ok(Mode::Skip);
+        }
+        match self.reader.read_ue()? {
+            0 => Ok(Mode::Inter {
+                delta: (self.reader.read_se()?, self.reader.read_se()?),
+                cbp: read_cbp_inter(&mut self.reader)?.try_into()?,
+            }),
+            kind @ 6..=29 => Ok(Mode::Intra {
+                mode: kind - 6,
+                chroma: self.reader.read_ue()?.try_into()?,
+            }),
+            kind => Err(format!("unsupported P partition {kind}").into()),
+        }
+    }
+    fn qp_delta(&mut self) -> Result<i32> {
+        Ok(self.reader.read_se()?)
+    }
+    fn levels<const MAX: usize, const N: usize>(
+        &mut self,
+        category: Category,
+        _: bool,
+        left: Option<u8>,
+        top: Option<u8>,
+        out: &mut [i32; N],
+    ) -> Result<u8> {
+        let nc = if matches!(category, Category::ChromaDc) {
+            -1
+        } else {
+            nc_from_neighbors(left, top)
+        };
+        Ok(decode_residual_block_into::<MAX, N>(
+            &mut self.reader,
+            nc,
+            out,
+        )?)
+    }
+    fn end(&mut self, last: bool, _: bool) -> Result<()> {
+        if last {
+            if self.skips.is_some_and(|rest| rest > 0) {
+                return Err("skip beyond picture".into());
+            }
+            trailing(&mut self.reader)?;
+        }
+        Ok(())
+    }
+}
+
 struct Prediction {
-    mv: (i32, i32),
-    cbp: u32,
+    cell: Cell,
     intra: Option<(I16Mode, u8)>,
 }
 
-fn prediction(
-    reader: &mut BitReader,
-    grid: &[Cell],
-    cols: usize,
-    skipped: bool,
-) -> Result<Prediction> {
+fn prediction(mode: Mode, grid: &[Cell], cols: usize) -> Result<Prediction> {
     let addr = grid.len();
     let (x, y) = (addr % cols, addr / cols);
     let mv = |i: usize| MvNeighbor {
@@ -314,48 +445,39 @@ fn prediction(
     } else {
         MvNeighbor::NONE
     };
-    let (mut dx, mut dy) = predict_mv(left, top, diagonal, 0);
+    let mut cell = Cell::default();
     let mut intra = None;
-    let mut cbp = 0;
-    if skipped {
-        let zero = |v: MvNeighbor| !v.available || (v.ref_idx == 0 && v.mv == (0, 0));
-        if zero(left) || zero(top) {
-            dx = 0;
-            dy = 0;
+    match mode {
+        Mode::Skip => {
+            cell.skipped = true;
+            let zero = |v: MvNeighbor| !v.available || (v.ref_idx == 0 && v.mv == (0, 0));
+            if !zero(left) && !zero(top) {
+                cell.mv = predict_mv(left, top, diagonal, 0);
+            }
         }
-    } else {
-        match reader.read_ue()? {
-            0 => {
-                dx = add_delta(dx, reader.read_se()?);
-                dy = add_delta(dy, reader.read_se()?);
-                cbp = read_cbp_inter(reader)?;
+        Mode::Inter { delta, cbp } => {
+            let (dx, dy) = predict_mv(left, top, diagonal, 0);
+            cell.mv = (add_delta(dx, delta.0), add_delta(dy, delta.1));
+            // Only the thresholds 3 and 33 matter for the next CABAC context.
+            cell.mvd = [delta.0, delta.1]
+                .map(|v| u8::try_from(v.unsigned_abs()).unwrap_or(u8::MAX).min(33));
+            cell.cbp = cbp;
+        }
+        Mode::Intra { mode, chroma } => {
+            let luma = I16Mode::from_id(mode);
+            if !luma.available(y != 0, x != 0)
+                || chroma > 3
+                || !chroma_mode_available(chroma, y != 0, x != 0)
+            {
+                return Err("invalid intra mode".into());
             }
-            kind @ 6..=29 => {
-                let mode = kind - 6;
-                let luma = I16Mode::from_id(mode);
-                let chroma = u8::try_from(reader.read_ue()?)?;
-                if !luma.available(y != 0, x != 0)
-                    || chroma > 3
-                    || !chroma_mode_available(chroma, y != 0, x != 0)
-                {
-                    return Err("invalid intra mode".into());
-                }
-                intra = Some((luma, chroma));
-                cbp = 15 * (mode / 12) + 16 * ((mode / 4) % 3);
-                dx = 0;
-                dy = 0;
-            }
-            kind => {
-                return Err(format!("unsupported P partition {kind} at {addr}").into());
-            }
+            cell.chroma = chroma;
+            cell.intra = true;
+            cell.cbp = u8::try_from(15 * (mode / 12) + 16 * ((mode / 4) % 3))?;
+            intra = Some((luma, chroma));
         }
     }
-
-    Ok(Prediction {
-        mv: (dx, dy),
-        cbp,
-        intra,
-    })
+    Ok(Prediction { cell, intra })
 }
 
 fn apply(reference: &mut YuvFrame, shift: (i32, i32), changes: &[Patch]) {
@@ -400,17 +522,9 @@ fn apply(reference: &mut YuvFrame, shift: (i32, i32), changes: &[Patch]) {
         }
     }
     for patch in changes {
-        for (dst, src, n) in [
-            (&mut reference.y, &patch.pixels[..256], 16),
-            (&mut reference.u, &patch.pixels[256..320], 8),
-            (&mut reference.v, &patch.pixels[320..], 8),
-        ] {
-            let stride = cols * n;
-            let at = patch.y * n * stride + patch.x * n;
-            for (row, source) in src.chunks_exact(n).enumerate() {
-                dst[at + row * stride..][..n].copy_from_slice(source);
-            }
-        }
+        patch.put::<16>(&mut reference.y, cols, 0);
+        patch.put::<8>(&mut reference.u, cols, 256);
+        patch.put::<8>(&mut reference.v, cols, 320);
     }
 }
 
@@ -434,7 +548,7 @@ impl Context<'_> {
         let pixel = |px: usize, py: usize| {
             let cell = &self.grid[(py / N) * self.cols + px / N];
             if let Some(index) = cell.patch {
-                return self.changes[index].pixels[base + (py % N) * N + px % N];
+                return self.changes[index.get() as usize - 1].pixels[base + (py % N) * N + px % N];
             }
             let width = self.cols * N;
             let units = if N == 16 { 4 } else { 8 };
@@ -466,6 +580,14 @@ impl Context<'_> {
 }
 
 impl Patch {
+    fn put<const N: usize>(&self, dst: &mut [u8], cols: usize, start: usize) {
+        let stride = cols * N;
+        let at = self.y * N * stride + self.x * N;
+        for row in 0..N {
+            dst[at + row * stride..][..N].copy_from_slice(&self.pixels[start + row * N..][..N]);
+        }
+    }
+
     fn motion(&mut self, reference: &YuvFrame, dx: i32, dy: i32) {
         let (x, y) = (self.x, self.y);
         let (w, h) = (reference.width, reference.height);
@@ -513,9 +635,37 @@ impl Patch {
         }
     }
 
+    fn luma_dc(
+        &self,
+        reader: &mut impl Syntax,
+        grid: &mut [Cell],
+        cols: usize,
+        qy: u8,
+    ) -> Result<[i32; 16]> {
+        let addr = grid.len() - 1;
+        let mut luma = [0; 16];
+        if grid[addr].intra {
+            let mut scan = [0; 16];
+            let dc_index = if reader.uses_dc_flags() {
+                (24, 24)
+            } else {
+                (3, 12)
+            };
+            grid[addr].counts[24] = reader.levels::<16, 16>(
+                Category::LumaDc,
+                true,
+                (self.x != 0).then(|| grid[addr - 1].counts[dc_index.0]),
+                (self.y != 0).then(|| grid[addr - cols].counts[dc_index.1]),
+                &mut scan,
+            )?;
+            luma = inverse_quant_luma_dc_scan(&scan, qy, None);
+        }
+        Ok(luma)
+    }
+
     fn residual(
         &mut self,
-        reader: &mut BitReader,
+        reader: &mut impl Syntax,
         grid: &mut [Cell],
         cols: usize,
         cbp: u32,
@@ -525,16 +675,7 @@ impl Patch {
         let addr = grid.len() - 1;
         let qy = u8::try_from(qp)?;
         let intra = grid[addr].intra;
-        let mut luma = [0; 16];
-        if intra {
-            let nc = neighbors(
-                (self.x != 0).then(|| grid[addr - 1].counts[3]),
-                (self.y != 0).then(|| grid[addr - cols].counts[12]),
-            );
-            let mut scan = [0; 16];
-            decode_residual_block_into::<16, 16>(reader, nc, &mut scan)?;
-            luma = inverse_quant_luma_dc_scan(&scan, qy, None);
-        }
+        let luma = self.luma_dc(reader, grid, cols, qy)?;
         let mut dc = [[0; 4]; 2];
         let qc = chroma_qp(u8::try_from((qp + offset).clamp(0, 51))?);
         let luma_pattern = cbp & 0x0f;
@@ -546,8 +687,15 @@ impl Patch {
                 break;
             }
             if plane == 1 && cbp >= 16 {
-                for dc_value in &mut dc {
-                    decode_residual_block_into::<4, 4>(reader, -1, dc_value)?;
+                for (component, dc_value) in dc.iter_mut().enumerate() {
+                    let slot = 25 + component;
+                    grid[addr].counts[slot] = reader.levels::<4, 4>(
+                        Category::ChromaDc,
+                        intra,
+                        (self.x != 0).then(|| grid[addr - 1].counts[slot]),
+                        (self.y != 0).then(|| grid[addr - cols].counts[slot]),
+                        dc_value,
+                    )?;
                     *dc_value = inverse_quant_chroma_dc(dc_value, qc);
                 }
             }
@@ -584,11 +732,20 @@ impl Patch {
                     } else {
                         None
                     };
-                    let nc = neighbors(left, top);
                     grid[addr].counts[block] = if plane == 0 && !intra {
-                        decode_residual_block_into::<16, 16>(reader, nc, &mut scan)?
+                        reader.levels::<16, 16>(Category::Luma, intra, left, top, &mut scan)?
                     } else {
-                        decode_residual_block_into::<15, 16>(reader, nc, &mut scan)?
+                        reader.levels::<15, 16>(
+                            if plane == 0 {
+                                Category::LumaAc
+                            } else {
+                                Category::ChromaAc
+                            },
+                            intra,
+                            left,
+                            top,
+                            &mut scan,
+                        )?
                     };
                 }
                 if grid[addr].counts[block] == 0 && dc_value == 0 {
@@ -618,13 +775,6 @@ fn trailing(r: &mut BitReader) -> Result<()> {
         return Err("invalid stop bit".into());
     }
     Ok(())
-}
-
-fn neighbors(left: Option<u8>, top: Option<u8>) -> i32 {
-    match (left, top) {
-        (Some(l), Some(t)) => (l + t).div_ceil(2).into(),
-        (l, t) => l.or(t).unwrap_or(0).into(),
-    }
 }
 
 fn filter_offsets(reader: &mut BitReader, pps: &Pps) -> Result<Option<(i32, i32)>> {

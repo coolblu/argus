@@ -1417,9 +1417,11 @@ fn adaptive_preview_keeps_two_short_appearances_and_resets_on_a_quiet_fragment()
     let path = dir.join("preview.sock");
     let rx = UnixDatagram::bind(&path)?;
     rx.set_read_timeout(Some(Duration::from_secs(10)))?;
+    // The opening keyframe dominates the first group's byte count.
+    // Its only change is the very last predicted picture.
     let input = success(Command::new("ffmpeg").args([
-        "-v","error","-f","lavfi","-i","color=black:s=160x90:r=10:d=4",
-        "-vf","drawbox=10:10:60:60:white:t=fill:enable='between(n,4,5)',drawbox=90:10:60:60:white:t=fill:enable='between(n,9,10)'",
+        "-v","error","-f","lavfi","-i","color=black:s=160x90:r=10:d=6",
+        "-vf","drawbox=10:10:60:60:white:t=fill:enable='eq(n,19)+between(n,24,25)',drawbox=90:10:60:60:white:t=fill:enable='between(n,29,30)'",
         "-threads","1","-c:v","libx264","-g","20","-bf","0","-sc_threshold","0","-mpegts_copyts","1","-f","mpegts","pipe:1"
     ]).output()?);
     let (mut worker, socket) = start(
@@ -1433,28 +1435,31 @@ fn adaptive_preview_keeps_two_short_appearances_and_resets_on_a_quiet_fragment()
     )?;
     connect(&socket)?.write_all(&input)?;
     let mut packet = vec![0; 172_817];
-    assert_eq!(rx.recv(&mut packet)?, 172_816);
-    for (offset, pts, left, right) in [(0, 400_u64, true, false), (86408, 900, false, true)] {
-        assert_eq!(&packet[offset..offset + 8], &pts.to_le_bytes());
-        let row = offset + 8 + 60 * 320;
-        assert_eq!(packet[row + 60] > 200, left);
-        assert_eq!(packet[row + 220] > 200, right);
+    for pair in [[0_u64, 1900], [2400, 2900]] {
+        assert_eq!(rx.recv(&mut packet)?, 172_816);
+        for (offset, pts) in [0, 86408].into_iter().zip(pair) {
+            assert_eq!(&packet[offset..offset + 8], &pts.to_le_bytes());
+            let row = offset + 8 + 60 * 320;
+            assert_eq!(packet[row + 60] > 200, matches!(pts, 1900 | 2400));
+            assert_eq!(packet[row + 220] > 200, pts == 2900);
+        }
     }
     assert_eq!(rx.recv(&mut packet)?, 86408);
-    assert_eq!(&packet[..8], &2000_u64.to_le_bytes());
+    assert_eq!(&packet[..8], &4000_u64.to_le_bytes());
     assert!(packet[8..57608].iter().all(|&v| v < 30));
     let _idle = connect(&socket)?;
     kill_process(Pid::from_child(&worker.0), Signal::TERM)?;
     assert!(worker.0.wait()?.success());
     assert_eq!(
-        ranges(&coverage(&dir, "0", "4000")?),
-        ["0-2000", "2000-4000"]
+        ranges(&coverage(&dir, "0", "6000")?),
+        ["0-2000", "2000-4000", "4000-6000"]
     );
     // Compare review against the known transition times, including
     // the opener that must be retained on a quiet fragment.
     for (start, end, times) in [
-        ("0", "2000", &[400_u64, 900][..]),
-        ("2000", "4000", &[2000][..]),
+        ("0", "2000", &[0_u64, 1900][..]),
+        ("2000", "4000", &[2400, 2900][..]),
+        ("4000", "6000", &[4000][..]),
     ] {
         let output = success(
             Command::new(RECORDER)
@@ -1470,8 +1475,8 @@ fn adaptive_preview_keeps_two_short_appearances_and_resets_on_a_quiet_fragment()
         assert_eq!(frames.len(), RECORD * times.len());
         for (frame, time) in frames.as_chunks::<RECORD>().0.iter().zip(times) {
             assert_eq!(&frame[..8], &time.to_le_bytes());
-            assert_eq!(frame[8 + 30 * 160 + 30] > 200, *time == 400);
-            assert_eq!(frame[8 + 30 * 160 + 110] > 200, *time == 900);
+            assert_eq!(frame[8 + 30 * 160 + 30] > 200, matches!(time, 1900 | 2400));
+            assert_eq!(frame[8 + 30 * 160 + 110] > 200, *time == 2900);
         }
     }
     fs::remove_dir_all(dir)?;

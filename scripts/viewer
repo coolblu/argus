@@ -1,0 +1,174 @@
+#!/usr/bin/python3 -I
+"""Build a private, read-only review of whole Argus archive fragments."""
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess as sp
+import tempfile
+
+WEB = Path(__file__).resolve().parents[1] / "web"
+
+
+@dataclass
+class Clip:
+    path: str
+    init: int
+    pos: int
+    limit: int
+    start: int
+    end: int
+
+
+def ranges(report, start, end):
+    """A selected fragment is indivisible. Never widen a user's export window."""
+    clips = []
+    gaps = []
+    missing = []
+    cursor = start
+    for line in report.splitlines():
+        if match := re.fullmatch(r"unknown (\d+)\.\.(\d+) ticks90k", line):
+            gaps.append(tuple(map(int, match.groups())))
+            continue
+        fields = line.split()
+        if len(fields) != 7 or fields[0] != "fragment90k" or not re.fullmatch(
+            r"archive/\d+\.mp4", fields[1]
+        ):
+            raise ValueError("unexpected archive response")
+        path = fields[1]
+        init, pos, size, lo, hi = map(int, fields[2:])
+        if lo < start or hi > end:
+            raise ValueError("select whole fragments using the boundaries from verify --ticks90k")
+        if not (cursor <= lo < hi and 0 < init <= pos and size > 0):
+            raise ValueError("ambiguous, overlapping or invalid archive ranges")
+        if cursor < lo:
+            missing.append((cursor, lo))
+        previous = clips[-1] if clips else None
+        if previous and (previous.path, previous.init, previous.limit, previous.end) == (
+            path, init, pos, lo,
+        ):
+            previous.limit = pos + size
+            previous.end = hi
+        else:
+            clips.append(Clip(path, init, pos, pos + size, lo, hi))
+        cursor = hi
+    if cursor < end:
+        missing.append((cursor, end))
+    if missing != gaps:
+        raise ValueError("incomplete archive response")
+    return clips
+
+
+def transfer(source, output, begin, remaining):
+    source.seek(begin)
+    while remaining:
+        block = source.read(min(remaining, 256 * 1024))
+        if not block:
+            raise ValueError("short archive read")
+        output.write(block)
+        remaining -= len(block)
+
+
+def remux(source, clip, dest):
+    # Feed just the initialization and the contiguous, selected media bytes.
+    with sp.Popen([
+        "ffmpeg", "-v", "error", "-xerror", "-nostdin", "-threads", "1", "-filter_threads", "1",
+        "-i", "pipe:0", "-map", "0:v:0", "-map_metadata", "-1", "-c:v", "copy",
+        "-video_track_timescale", "90000", "-movflags", "+faststart", dest,
+        "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=480:-2", "-threads", "1",
+        "-q:v", "3", "-update", "1", dest.with_suffix(".jpg"),
+    ], stdin=sp.PIPE) as process:
+        with process.stdin as pipe:
+            transfer(source, pipe, 0, clip.init)
+            transfer(source, pipe, clip.pos, clip.limit - clip.pos)
+        if process.wait():
+            raise ValueError("could not prepare playback")
+    stream, = json.loads(sp.check_output([
+        "ffprobe", "-v", "error", "-show_streams", "-of", "json", dest,
+    ]))["streams"]
+    if stream["codec_name"] != "h264":
+        raise ValueError("phone export currently requires H.264")
+    if (stream["time_base"], stream["start_pts"], stream["duration_ts"]) != ("1/90000", 0, clip.end - clip.start):
+        raise ValueError("playback timing changed during remux")
+    return stream["width"], stream["height"]
+
+
+def export(recorder, directory, start, end, output, prefix):
+    def inspect(command):
+        return sp.check_output([
+            recorder, command, directory, "--ticks90k", str(start), str(end),
+        ], text=True)
+
+    report = inspect("coverage")
+    selected = ranges(report, start, end)
+    clips = []
+    versions = {}
+    for i, clip in enumerate(selected):
+        path = directory / clip.path
+        if path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("use a local archive without symlinks")
+        stem = f"{prefix}-{i}"
+        with path.open("rb") as source:
+            versions.setdefault(path, os.fstat(source.fileno()).st_ctime_ns)
+            width, height = remux(source, clip, output / f"{stem}.mp4")
+        # Numeric tuples keep large indexes small. Filenames follow
+        # camera and clip order, so paths never enter the page.
+        clips.append((clip.start - start, clip.end - start, width, height))
+
+    # Recheck the exact ranges and the input files after copying. Reject a
+    # concurrent write or recovery rather than publish a mixed snapshot.
+    if inspect("verify") != report or any(p.stat().st_ctime_ns != t for p, t in versions.items()):
+        raise ValueError("archive changed during export, retry with a closed interval")
+    return clips
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("recorder", type=Path)
+    parser.add_argument("camera", type=Path)
+    parser.add_argument("start", type=int, help="inclusive source time in milliseconds")
+    parser.add_argument("end", type=int, help="exclusive source time in milliseconds")
+    parser.add_argument("output", type=Path, help="new private directory")
+    parser.add_argument("--ticks90k", action="store_true", help="use 90 kHz source ticks instead")
+    parser.add_argument("--name", default="Camera")
+    parser.add_argument("--add", nargs=2, action="append", default=[], metavar=("NAME", "CAMERA_DIR"))
+    args = parser.parse_args()
+    scale = 1 if args.ticks90k else 90
+    start, end = args.start * scale, args.end * scale
+    if not 0 <= start < end < 2**63 or end - start >= 2**53:
+        parser.error("choose an increasing interval with exact 90 kHz offsets")
+    os.umask(0o077)
+    recorder = args.recorder.resolve(strict=True)
+    if args.output.exists():
+        parser.error("output already exists")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    cameras = []
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:
+        out = Path(temp)
+        for i, (name, path) in enumerate([(args.name, args.camera), *args.add]):
+            if not name.strip() or any(cam["name"] == name for cam in cameras):
+                raise ValueError("choose distinct, nonempty camera names")
+            clips = export(recorder, Path(path), start, end, out, i)
+            cameras.append(dict(name=name, clips=clips))
+        data = json.dumps(dict(
+            start=str(start), duration=end - start, cameras=cameras,
+            created=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        ), separators=(",", ":")).replace("<", r"\u003c")
+        template = (WEB / "index.html").read_text()
+        (out / "index.html").write_text(template.replace("<!--ARCHIVE-->", data))
+        for asset in ("app.js", "style.css", "icon.svg", "touch.png", "app.webmanifest"):
+            shutil.copyfile(WEB / asset, out / asset)
+        out.rename(args.output)
+    print(f"Verified playback export in {args.output}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, sp.SubprocessError, ValueError) as error:
+        raise SystemExit(f"Export failed: {error}") from None

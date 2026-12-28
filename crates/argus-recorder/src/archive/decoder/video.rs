@@ -7,6 +7,7 @@ use std::io;
 pub(super) struct Video {
     pub(super) id: Id,
     pub(super) config: Vec<u8>,
+    pub(super) pixels: u32,
     prefix: usize,
 }
 
@@ -80,9 +81,14 @@ impl Video {
             return Err(invalid("invalid codec configuration"));
         }
         let prefix = usize::from(config[length_offset] & 3) + 1;
+        // VisualSampleEntry dimensions are a scheduling hint only. The
+        // decoder and picture checks still use the actual coded dimensions.
+        let width = u16::from_be_bytes([entry[24], entry[25]]);
+        let height = u16::from_be_bytes([entry[26], entry[27]]);
         Ok(Self {
             id,
             config: config.to_vec(),
+            pixels: u32::from(width) * u32::from(height),
             prefix,
         })
     }

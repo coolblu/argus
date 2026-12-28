@@ -85,6 +85,20 @@ impl<'a> Run<'a> {
         })
     }
 
+    // When the opener outweighs all following H.264 pictures, frame
+    // threads can cost more than they save. Long or high-resolution
+    // groups still benefit from parallel reconstruction even at low rates.
+    pub(super) fn start(&mut self) -> io::Result<(Option<Packet>, usize)> {
+        let pixels = u64::from(self.video.pixels) * u64::from(self.unsent);
+        let opener = self.packet()?;
+        let serial = self.video.id == ffmpeg_next::codec::Id::H264
+            && (1..=20 * 1920 * 1080).contains(&pixels)
+            && opener
+                .as_ref()
+                .is_some_and(|p| p.size() as u64 >= self.end - self.offset);
+        Ok((opener, if serial { 1 } else { 2 }))
+    }
+
     pub(super) fn packet(&mut self) -> io::Result<Option<Packet>> {
         if self.unsent == 0 {
             if self.offset != self.end {

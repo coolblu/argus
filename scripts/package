@@ -37,6 +37,7 @@ version="$base+git$SOURCE_DATE_EPOCH.$(printf %.12s "$revision")"
 pkg="debian/$name"
 mkdir -p "$pkg/DEBIAN"
 install -D -m 0755 "target/release/$name" "$pkg/usr/bin/$name"
+install -D -m 0755 scripts/smoke "$pkg/usr/bin/argus-smoke"
 install -D -m 0755 deploy/debian/host_check.py "$pkg/usr/sbin/argus-host-check"
 install -D -m 0755 deploy/debian/verify_copy.py "$pkg/usr/sbin/argus-verify-copy"
 install -D -m 0644 deploy/debian/sshd.conf "$pkg/usr/share/argus/sshd.conf"
@@ -47,10 +48,14 @@ install -D -m 0644 deploy/debian/argus.tmpfiles "$pkg/usr/lib/tmpfiles.d/argus.c
 install -m 0755 deploy/debian/preinst deploy/debian/postinst deploy/debian/prerm "$pkg/DEBIAN/"
 printf 'Source: %s\n' "$name" > debian/control
 deps=$(dpkg-shlibdeps -O -e"$pkg/usr/bin/$name")
+# Like dpkg-gencontrol, charge one KiB per directory and round each installed file up.
+installed_kib=$(find "$pkg" -printf '%y %s\n' |
+    awk '{kib += ($1 == "d" ? 1 : int(($2 + 1023) / 1024))} END {print kib}')
 cat > "$pkg/DEBIAN/control" <<EOF
 Package: $name
 Version: $version
 X-Argus-Revision: $revision
+Installed-Size: $installed_kib
 Section: video
 Priority: optional
 Architecture: amd64
@@ -63,6 +68,8 @@ file="${name}_${version}_amd64.deb"
 dpkg-deb --root-owner-group --threads-max=1 --build "$pkg" "$work/$file"
 dpkg-deb --extract "$work/$file" "$work/check"
 cmp "$pkg/usr/bin/$name" "$work/check/usr/bin/$name"
+minimum_kib=$(du --apparent-size -k "$work/check/usr/bin/$name" | cut -f1)
+test "$(dpkg-deb --field "$work/$file" Installed-Size)" -ge "$minimum_kib"
 cd "$work"
 sha256sum "$file" > "$file.sha256"
 mv "$file" "$file.sha256" "$out/"

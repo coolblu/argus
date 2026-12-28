@@ -21,6 +21,10 @@ python=${PYTHON:-target/vision-test/bin/python}
 "$python" -B benchmarks/test_host.py -v
 cargo build --locked -p argus-recorder --features archive
 export ARGUS_RECORDER="${CARGO_TARGET_DIR:-target}/debug/argus-recorder"
+smoke=$(mktemp -d)
+trap 'rm -rf "$smoke"' EXIT
+./scripts/smoke "$ARGUS_RECORDER" "$smoke/recordings"
+"$python" -B benchmarks/test_viewer.py "$smoke/recordings"
 "$python" -B benchmarks/test_ingest.py -v
 "$python" -B benchmarks/test_source.py -v
 cargo build --locked -p argus-ingest --features rtsp

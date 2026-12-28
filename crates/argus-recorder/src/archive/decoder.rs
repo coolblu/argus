@@ -98,6 +98,7 @@ fn decode(
 ) -> Result<Range<u64>, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
     let mut run = timing::Run::read(&file)?;
+    let (mut packet, threads) = run.start()?;
     let codec = decoder::find(run.video.id).ok_or("missing video decoder")?;
     let mut ctx = codec::context::Context::new_with_codec(codec).decoder();
     ctx.set_extradata(Some(&run.video.config));
@@ -105,13 +106,12 @@ fn decode(
     ctx.check(decoder::Check::CRC | decoder::Check::EXPLODE);
     ctx.set_threading(codec::threading::Config {
         kind: codec::threading::Type::Frame,
-        count: 2,
+        count: threads,
     });
     let mut video = ctx.video()?;
     let mut timing = FrameClock::default();
     let mut first = true;
     loop {
-        let packet = run.packet()?;
         let eof = packet.is_none();
         if let Some(packet) = packet {
             video.send_packet(&packet)?;
@@ -140,6 +140,7 @@ fn decode(
         if eof {
             break;
         }
+        packet = run.packet()?;
     }
     let span = timing.ticks()?;
     run.finish(&span)?;

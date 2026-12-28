@@ -17,27 +17,13 @@ import time
 from detectors import COCO, cv2, detector, np, score
 from media import FF, PROFILES, RECORDER, ROOT
 from scenes import EVENTS, SECONDS, fixture, triggered
-from watch import capture
+from watch import boundaries, capture
 
 SHORT = [(8+47*i, 8+47*i+d, h) for i, (d, h) in enumerate([
     (1, 80), (2, 50), (3, 112), (4, 64), (6, 92), (2, 36),
     (7, 54), (1, 96), (3, 72), (2, 120), (4, 46), (9, 88)])]
 SCENES = ('day', 'rain', 'dim') * 2
 VIDEO = {key: (*map(int, size.split('x')), fps) for key, (size, _, fps, _) in PROFILES.items()}
-
-
-def boundaries(path, seconds=SECONDS, fps=10):
-    # Byte pacing is biased toward quiet stretches in a variable-rate encode.
-    args = ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_packets',
-            '-show_entries', 'packet=pts,pos,duration', '-of', 'json', path]
-    packets = json.loads(sp.check_output(args, timeout=max(20, seconds//10)))['packets']
-    ends = [int(p['pos']) for p in packets[1:]] + [path.stat().st_size]
-    duration = 90000//fps
-    if (len(packets) != seconds*fps or any((p['pts'], p['duration']) != (duration*i, duration)
-                                     for i, p in enumerate(packets))
-            or any(b <= a or b % 188 for a, b in zip([0]+ends[:-1], ends))):
-        raise ValueError('expected complete fixed-rate TS without reordering')
-    return ends
 
 
 def predict(detect, frame):
@@ -325,7 +311,7 @@ def trial(folder, root, pause, rate, mixed):
             events = [((a*fps+9)//10, (b*fps+9)//10, h) for a, b, h in events]
             truth = {t: truth[t*10//fps] for t in range(SECONDS*fps) if t*10//fps in truth}
         labels.append((events, truth))
-        inputs[str(i)] = path, boundaries(path, fps=fps)
+        inputs[str(i)] = path, boundaries(path, SECONDS, fps)
     recording, live, times = run_live(folder, root, inputs, rates, SECONDS, pause, rate)
     detect = detector(folder, 'nano', 'ort')
     rows = [audit(root, i, inputs[str(i)][0], frames, detect, *labels[i], profile=profiles[i])

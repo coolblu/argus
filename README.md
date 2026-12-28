@@ -5,9 +5,12 @@ archives video from trusted local producers, checks playback and reports
 gaps on a per-camera timeline. Its Debian service is validated with synthetic
 feeds. An optional Rust worker pulls qualified direct RTSP video. The
 recorder can request and verify missed footage from a private history
-provider. Vendor login, device qualification, real history providers,
-production inference and a web server are still pending.
+provider. A mobile viewer plays verified H.264 archive snapshots in
+English and Vietnamese. Vendor login, device qualification, real history
+providers, production inference and live camera viewing are still pending.
 
+- [Record, reconnect and check playback](docs/debian.md#first-local-run) without a camera or service installation.
+- [Open a private archive on iPhone](docs/phone.md) and review clips and gaps.
 - [Run an isolated Debian recorder](docs/debian.md) and check its storage and readiness.
 - [Inspect and import a completed MP4](docs/clip-import.md) on its own relative timeline.
 - [Consume verified pictures](docs/analysis.md) and resume unfinished analysis per camera.
@@ -196,8 +199,11 @@ No database service is required.
 
 The optional `archive` feature keeps a Rust verification process alive per
 camera. Rust reads the movie header, checks the sample table and validates
-each length-prefixed H.264 or HEVC unit. A fresh libavcodec context with
-two frame threads reconstructs each group from independently owned packets. Use
+each length-prefixed H.264 or HEVC unit. A fresh libavcodec context
+reconstructs each group from independently owned packets. Small H.264 groups
+dominated by their opener use one thread. Other groups retain two frame
+threads. The [scheduling measurements](benchmarks/recorder.md) describe
+the thresholds and results. Use
 Linux with procfs, a local filesystem supporting hard links and SQLite WAL,
 and a fresh camera directory.
 

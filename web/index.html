@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f8f8">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Argus · Playback</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="apple-touch-icon" href="touch.png">
+  <link rel="manifest" href="app.webmanifest">
+  <link rel="stylesheet" href="style.css">
+  <script id="archive" type="application/json"><!--ARCHIVE--></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true">
+    <symbol id="play" viewBox="0 0 24 24"><path stroke-linejoin="round" fill="currentColor" d="M6 4 20 12 6 20Z"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14m8-14v14"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5"/></symbol>
+    <symbol id="save" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="gap" viewBox="0 0 24 24"><path d="m3 3 18 18M6 6H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12M11 6h4a1 1 0 0 1 1 1v3l5-3v10l-2-1"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5ZM8.5 11.5l2.5 2.4 4.5-5"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-5 4-5 14 0 18 5-4 5-14 0-18Z"/></symbol>
+    <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.2"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  </svg>
+  <header>
+    <img width="33" height="33" src="icon.svg" alt="">
+    <strong>Argus</strong>
+    <button id="language"><svg><use href="#globe"/></svg><span>EN</span></button>
+    <button id="infoButton"><svg><use href="#info"/></svg></button>
+  </header>
+  <main>
+    <section class="heading">
+      <h1>
+        <span id="name"></span><svg id="chevron"><use href="#down"/></svg>
+        <select id="camera"></select>
+      </h1>
+      <span id="verified"><svg><use href="#check"/></svg><span data-text="verified"></span></span>
+    </section>
+    <section class="review">
+      <div id="stage">
+        <video id="video" muted playsinline preload="none"></video>
+        <button id="toggle"><svg><use href="#play"/></svg></button>
+        <div class="tools">
+          <span id="position"></span><span id="length"></span>
+          <button id="fullscreen"><svg><use href="#expand"/></svg></button>
+        </div>
+        <div id="notice" role="status" hidden>
+          <svg><use href="#gap"/></svg>
+          <b></b><span></span>
+          <button id="next" data-text="next"></button>
+        </div>
+      </div>
+      <div class="timeline">
+        <div class="section-title">
+          <h2 data-text="timeline"></h2>
+          <output id="clock" for="scrubber" aria-live="off"></output>
+        </div>
+        <div class="seek">
+          <div id="track">
+            <canvas width="1024" height="1" aria-hidden="true"></canvas>
+            <span id="highlight"></span>
+          </div>
+          <input type="range" min="0" step="1" value="0" id="scrubber">
+        </div>
+        <div id="ticks" aria-hidden="true"></div>
+        <div class="legend">
+          <span id="recorded"></span><span id="missing"></span>
+        </div>
+      </div>
+    </section>
+    <section class="recordings">
+      <div class="section-title"><h2 data-text="clips"></h2><span id="count"></span></div>
+      <div id="list"></div>
+      <div id="pages" hidden>
+        <button id="earlier" data-text="earlier"></button>
+        <span></span>
+        <button id="later" data-text="later"></button>
+      </div>
+    </section>
+  </main>
+  <footer><span data-text="snapshot"></span> · <time></time></footer>
+  <dialog aria-labelledby="detailsTitle">
+    <form method="dialog"><button id="closeButton"><svg><use href="#close"/></svg></button></form>
+    <h2 id="detailsTitle" data-text="detail"></h2>
+    <p data-text="about"></p>
+    <dl>
+      <dt data-text="prepared"></dt><dd id="created"></dd>
+      <dt data-text="bounds"></dt><dd id="bounds"></dd>
+      <dt data-text="selection"></dt><dd id="selection"></dd>
+    </dl>
+    <p data-text="privacy"></p>
+  </dialog>
+  <template id="row">
+    <div class="row">
+      <button class="select">
+        <img alt="" loading="lazy" decoding="async" fetchpriority="low">
+        <span><b></b><small></small></span>
+      </button>
+      <a download><svg><use href="#save"/></svg></a>
+    </div>
+  </template>
+  <template id="break">
+    <button class="break"><svg><use href="#gap"/></svg><span></span></button>
+  </template>
+  <noscript>Enable JavaScript for archive playback.</noscript>
+</body>
+</html>

@@ -114,5 +114,13 @@ binary from a pull request. Keep builds internal pending licensing review.
 Reproducible builds here require the same toolchain and system libraries.
 Different Debian updates can change both generated code and dependencies.
 Follow [the Debian runbook](debian.md) for installation and rollback.
+Before installing, run the [unprivileged package test](debian.md#install-a-reviewed-build)
+against the extracted recorder. This catches missing runtime libraries
+and exercises actual synthetic recording and playable MP4s without a camera.
 Repeat the guest boot and fault tests for changes to systemd units, account
 policy, package scripts, storage or shutdown handling.
+
+The offline suite also exports the two recordings and exercises the
+[phone viewer](phone.md) against altered media and timeline errors.
+For changes to playback or rendering, run the [browser checks](../benchmarks/phone.md#repeat)
+separately with Chromium and Playwright on synthetic footage.

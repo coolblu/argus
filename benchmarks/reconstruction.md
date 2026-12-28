@@ -1,5 +1,9 @@
 # Decoder memory, latency and picture integrity
 
+This report describes the earlier Baseline measurements at `4309e23`.
+See the [follow-up measurements](adaptive-decoding.md) for the Main
+profile subset, cropped output and parallel playback checks.
+
 Keep the recorder on its existing full decoder. The [Rust experiment](prediction/predict.rs)
 now reconstructs moving pictures, including intra blocks inside predicted pictures.
 The VM results justify further work on that decoder. Its tested H.264 subset

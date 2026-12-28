@@ -10,6 +10,56 @@ guest. The physical host, disk firmware, network, UPS and GPU each need
 separate qualification. Keep existing alarms and recording systems running
 independently.
 
+## First local run
+
+Start with the recorder alone. The [smoke test](../scripts/smoke) runs as
+an ordinary user on a local Linux filesystem. It needs Python 3, FFmpeg
+with libx264, a new output directory and more than 512 MiB free after
+building. It uses private Unix sockets and leaves service and disk
+configuration unchanged. No GPU driver, network, model or camera is required.
+
+From a reviewed checkout on a Debian 13 amd64 build VM, provision
+`build-essential git ca-certificates ffmpeg libclang-dev pkg-config
+libavformat-dev libavcodec-dev libavutil-dev python3` and
+[rustup](https://rustup.rs/). The checkout pins the Rust toolchain.
+Fetch once on the build VM, then disconnect it and run the remaining
+commands offline. A complete release also needs the [CI checks](ci.md).
+
+```sh
+cargo fetch --locked
+cargo build --offline --locked --release -p argus-recorder --features archive
+./scripts/smoke ./target/release/argus-recorder ./recordings/smoke
+```
+
+Expect live `ready=1` on both connections, four verified two-second
+fragments, exactly `unknown 4000..5000 ms` and a final `PASS 80 pictures`
+line. The reconnect message and gap are deliberate. The check starts
+the actual `serve` process, reconnects a synthetic H.264 feed, drains it and
+scrubs the archive. FFmpeg separately decodes the inputs, stored video
+and two fast-start previews. All 80 picture hashes and timestamps must
+match, allowing each preview to start at zero. Reuse of an existing
+output path fails. Inspect errors before retrying in a fresh directory.
+
+```sh
+./target/release/argus-recorder history ./recordings/smoke/fixture 0 9000
+./target/release/argus-recorder verify ./recordings/smoke/fixture 0 9000
+# Optional, on a machine with a display
+ffplay -autoexit ./recordings/smoke/0-4000.mp4
+ffplay -autoexit ./recordings/smoke/5000-9000.mp4
+```
+
+For [iPhone playback](phone.md), export the verified archive from the
+checkout. Keep the archive, its database and the recorder sockets private.
+
+```sh
+./scripts/viewer ./target/release/argus-recorder ./recordings/smoke/fixture 0 9000 ./recordings/view --name 'Test camera'
+```
+
+This tests a short CPU-only recording. Camera support, inference performance
+and physical power-loss durability still need separate validation. Keep
+the test directories separate from camera archives. Leave services
+disabled for this test.
+
 ## Prepare the host
 
 - Confirm the release, architecture, disk layout, free space and time
@@ -51,21 +101,45 @@ package including `./`, and `expected` to that digest.
 ```
 
 Stop on any mismatch. Check the revision, dependencies and paths before
-installing. Use a directory writable only by the trusted operator. Recheck
-the digest immediately before installation.
+installing. Use a directory writable only by the trusted operator.
+
+For a first test on the recorder, transfer just the approved package
+and use its own smoke check before installing it. With the listed runtime
+dependencies already present, this works offline without a compiler,
+Git checkout, root access or systemd changes. The new directory under
+`$HOME` holds both the extracted package and the test output.
+
+```sh
+(
+    set -eu
+    stage=$(mktemp -d "$HOME/argus-test.XXXXXXXX")
+    printf 'Test directory %s\n' "$stage"
+    dpkg-deb --extract "${deb:?missing package}" "$stage"
+    "$stage/usr/bin/argus-smoke" "$stage/usr/bin/argus-recorder" "$stage/recordings"
+)
+```
+
+Require the same results as the [first local run](#first-local-run).
+An extracted package leaves the package database and service configuration
+untouched. For an installation, recheck the digest immediately beforehand.
 
 ```sh
 (
     set -eu
     printf '%s  %s\n' "${expected:?missing digest}" "${deb:?missing package}" | sha256sum --check -
+    revision=$(dpkg-deb --field "$deb" X-Argus-Revision)
+    test -n "$revision"
     sudo apt install "$deb"
-    dpkg-query -W -f='${X-Argus-Revision}\n' argus-recorder
+    test "$(dpkg-query -W -f='${X-Argus-Revision}' argus-recorder)" = "$revision"
     sudo systemd-analyze verify argus-recorder@fixture.service
 )
 ```
 
-The Debian package uses systemd-sysusers and
-tmpfiles to establish the non-login `argus` account, private state under
+The package installs the recorder, smoke check, service template and
+host utilities. The optional [RTSP worker](direct.md) and
+[phone export](phone.md) run separately from the checkout. The package
+uses systemd-sysusers and tmpfiles to establish the non-login `argus`
+account, private state under
 `/var/lib/argus`, root-managed configuration and recording roots.
 A conflicting account, group or shared local numeric identity blocks
 installation. Resolve collisions administratively. Do not adopt a login
@@ -124,7 +198,14 @@ margin. Never trigger a simulated shutdown on a live recorder. Test USB
 loss, battery replacement and recovery during a dedicated maintenance
 window with independent protection.
 
-The recording service uses CPU decoding and has no GPU requirement.
+The Debian recorder uses the system FFmpeg libraries for CPU decoding.
+The [compact build](../benchmarks/compact.md) and experimental Rust
+decoder benchmarks are separate. Some damaged streams can still decode
+without errors, so retain upstream loss information and verify known
+intervals. In the [damaged group tests](../benchmarks/recorder.md#reliability-checks)
+the stock decoder accepted two shortened CABAC groups with altered pixels.
+Preserve the independent recorder. No CUDA driver is needed to record
+or replay this fixture.
 For a separate NVIDIA workload, use a supported
 [packaged driver](https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/debian.html)
 with the open kernel modules for Blackwell and matching userspace and
@@ -137,25 +218,38 @@ the ability to record when the driver is unavailable.
 ## Configure an SSD for synthetic capture
 
 Use a fresh empty directory under `/srv/argus/recordings`. Confirm its
-backing device with `findmnt -T /srv/argus/recordings`. An SSD directory
+backing device with `sudo findmnt -T /srv/argus/recordings`. An SSD directory
 on the OS filesystem is permitted. For a separate volume, mount it
 **before** creating the marker and camera directories. Use the persistent
 filesystem UUID in `/etc/fstab`. Require the mount and check it on boot.
 The marker is an additional guard against writing to the underlying path.
 
-The following is an example for an initial 1 TB SSD. Use a unique opaque
-ID generated locally, for example from `/proc/sys/kernel/random/uuid`.
-Place that ID alone on one line in `/srv/argus/recordings/.argus-volume`.
-Use UTF-8 for both files. Set the marker and `/etc/argus/recorder.conf`
-to root:argus, mode 0640.
-Use the same ID in the configuration.
+This one-time setup is for the **first installation** on a 1 TB SSD,
+after checking the actual filesystem size. It gives the volume and
+configuration a matching local ID. Review the limits below first.
+Stop if a fixture directory, marker or configuration already exists. Preserve
+existing state and diagnose partial setup before continuing.
 
-```ini
-volume_id=replace-with-a-fresh-id
-reserve_mib=196608
-max_used_mib=715255
-idle_ms=10000
-archive_fragments=60
+```sh
+sudo sh -eu <<'SH'
+set -C
+umask 077
+volume=/srv/argus/recordings
+config=/etc/argus/recorder.conf
+for path in "$config" "$volume/.argus-volume" "$volume/fixture" /run/argus/fixture
+do
+    if test -e "$path" || test -L "$path"; then
+        echo "Existing path $path" >&2
+        exit 1
+    fi
+done
+id=$(cat /proc/sys/kernel/random/uuid)
+printf '%s\n' "$id" > "$volume/.argus-volume"
+printf '%s\n' "volume_id=$id" reserve_mib=196608 max_used_mib=715255 > "$config"
+chown root:argus "$volume/.argus-volume" "$config"
+chmod 0640 "$volume/.argus-volume" "$config"
+install -d -o argus -g argus -m 0700 "$volume/fixture"
+SH
 ```
 
 | Setting | Meaning |
@@ -178,11 +272,12 @@ and can cost video. No footage is automatically deleted. At 12 Mbit/s
 aggregate, video alone uses about 129.6 GB/day. Estimate days from the
 remaining budget and observed **on-disk** growth, including the index.
 
+### Run the installed unit once
+
 ```sh
-sudo install -d -o argus -g argus -m 0700 /srv/argus/recordings/fixture
-sudo -u argus argus-recorder check-config /etc/argus/recorder.conf
-sudo -u argus argus-recorder storage /etc/argus/recorder.conf /srv/argus/recordings
-sudo systemctl start argus-recorder@fixture.service
+sudo -u argus argus-recorder check-config /etc/argus/recorder.conf &&
+sudo -u argus argus-recorder storage /etc/argus/recorder.conf /srv/argus/recordings &&
+sudo systemctl start argus-recorder@fixture.service &&
 sudo -u argus argus-recorder health /run/argus/fixture
 ```
 
@@ -190,8 +285,42 @@ The unit can start before the status socket exists. If the first probe
 cannot connect, retry once the socket appears. Check the unit and journal
 if it stays unreachable. A disconnected fixture should report
 `ready=0 state=waiting` and exit 3.
-A trusted producer must listen on `/run/argus/fixture/source.sock`,
-accept reconnects and send the configured format. It owns cleanup of
+
+On that fresh fixture **only**, send eight seconds of generated video,
+then drain the service. This uses FFmpeg's Unix socket listener. Never
+run it against an existing producer or reuse this synthetic time origin
+in a nonempty archive.
+
+```sh
+sudo -u argus ffmpeg -nostdin -v error -xerror \
+  -f lavfi -i testsrc2=size=320x192:rate=10:duration=8 \
+  -c:v libx264 -threads 1 -preset veryfast -bf 0 -g 20 -sc_threshold 0 \
+  -mpegts_copyts 1 -omit_video_pes_length 0 -f mpegts \
+  -listen 1 -timeout 30000 unix:/run/argus/fixture/source.sock
+sudo systemctl stop argus-recorder@fixture.service
+sudo -u argus argus-recorder history /srv/argus/recordings/fixture 0 8000
+sudo -u argus argus-recorder verify /srv/argus/recordings/fixture 0 8000
+```
+
+Check every exit status. Expect `indexed 0..8000 ms` followed by four
+two-second `fragment` rows and **no** `unknown` rows. A valid gap query
+can still exit successfully. Check `sudo journalctl -u argus-recorder@fixture.service`
+if these differ. Leave this fixture stopped and disabled. The package
+and test data can remain in place during evaluation.
+
+To undo a **fixture-only** installation, confirm no other instances or
+manual workers are in use. Stop the fixture, then run `sudo apt remove
+argus-recorder`. This leaves the configuration, service identity, index
+and recordings in place. Reinstalling uses the existing state. For an
+upgrade, follow the [rollback procedure](#operate-stop-and-roll-back)
+with a compatible package and archive snapshot.
+
+### Supply an ongoing source
+
+Choose a new camera ID and private recording directory for a qualified
+source. For an instance named `front`, a trusted producer must listen on
+`/run/argus/front/source.sock`, accept reconnects and send the configured
+format. It owns cleanup of
 that path. The recorder owns `health.sock` and the optional local
 [`analysis.sock`](analysis.md). The private runtime directory
 survives a service restart, then disappears on reboot. Coordinate lifetimes
@@ -228,12 +357,13 @@ origin. A healthy service tells you that it can receive new footage.
 It cannot establish continuity of the preceding recording.
 
 ```sh
-sudo systemctl status argus-recorder@fixture.service
-sudo journalctl -u argus-recorder@fixture.service -n 40
-sudo -u argus argus-recorder verify /srv/argus/recordings/fixture 0 8000
+sudo systemctl status argus-recorder@front.service
+sudo journalctl -u argus-recorder@front.service -n 40
+sudo -u argus argus-recorder verify /srv/argus/recordings/front 0 8000
 sudo /usr/sbin/argus-host-check --disk /dev/nvme0n1 --gpu
 ```
 
+Use the actual media or UTC interval in place of `0 8000`.
 Replace the example disk with the actual **whole disk**. Repeat `--disk`
 for each device. Omit `--gpu` for CPU-only commissioning. This read-only
 check reports labels, never raw account names, peers or SMART output.

@@ -22,12 +22,17 @@ SEGMENT = ['-f', 'segment', '-segment_time', '2', '-segment_format', 'mp4',
            '-segment_format_options', 'movie_timescale=90000:video_track_timescale=90000']
 
 
-def fixture(path, profile, seconds, gop_seconds=2):
+def fixture(path, profile, seconds, gop_seconds=2, *, quiet_first=False):
     size, encoder, fps, rate = PROFILES[profile]
     flags = (['-x265-params', 'pools=none:frame-threads=1:log-level=error:open-gop=0']
              if encoder == 'libx265' else [])
-    sp.run(FF + ['-f', 'lavfi', '-i', f'testsrc2=size={size}:rate={fps}:duration={seconds}',
-                 '-c:v', encoder, '-preset', 'veryfast', '-threads', '2', '-b:v', rate,
+    source = f'testsrc2=size={size}:rate={fps}:duration={seconds}'
+    if quiet_first:
+        source += f',tpad=start_mode=clone:start={fps*gop_seconds},trim=end_frame={fps*seconds}'
+    # Bitrate control can spend a quiet group refining the same still.
+    quality = ['-qp', '22'] if quiet_first else ['-b:v', rate]
+    sp.run(FF + ['-f', 'lavfi', '-i', source,
+                 '-c:v', encoder, '-preset', 'veryfast', '-threads', '2', *quality,
                  '-g', str(fps * gop_seconds), '-bf', '0', '-sc_threshold', '0', *flags,
                  '-mpegts_copyts', '1', path], check=True, timeout=120)
 
