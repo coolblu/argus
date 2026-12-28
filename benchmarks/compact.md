@@ -13,9 +13,10 @@ plus NASM, binutils, patch, xz-utils and a populated Cargo cache. Provide the
 [upstream 9.1 source archive](https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_9.1.orig.tar.xz)
 locally. The [script](../scripts/build-compact) checks the SHA-256 from
 [Debian's manifest](https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_9.1-3.dsc)
-before extraction. It applies a [small HEVC change](../scripts/hevc-end.patch)
-to reject a missing final slice marker in strict mode. Run the integrity
-check with the resulting recorder before using this build.
+before extraction. The [strict slice checks](../scripts/slice-end.patch)
+reject missing termination and unread nonzero data beyond CABAC lookahead
+in H.264 and HEVC. See the [loss experiments](native-decoding.md) for
+the remaining limits. Run the integrity check before using this build.
 
 ```sh
 cargo build --offline --locked --release -p argus-recorder --features archive

@@ -9,7 +9,7 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp -- "$1" "$work/source.tar.xz"
-cp -- "$(dirname "$0")/hevc-end.patch" "$work/end.patch"
+cp -- "$(dirname "$0")/slice-end.patch" "$work/end.patch"
 (
     cd "$work"
     echo '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  source.tar.xz' | sha256sum -c -

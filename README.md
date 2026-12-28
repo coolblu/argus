@@ -195,14 +195,16 @@ No database service is required.
 ## Experimental Linux archive
 
 The optional `archive` feature keeps a Rust verification process alive per
-camera and uses FFmpeg libraries for independent fragment decoding. Use
+camera. Rust reads the movie header, checks the sample table and validates
+each length-prefixed H.264 or HEVC unit. A fresh libavcodec context with
+two frame threads reconstructs each group from independently owned packets. Use
 Linux with procfs, a local filesystem supporting hard links and SQLite WAL,
 and a fresh camera directory.
 
 The optional [compact build](benchmarks/compact.md) links a reduced
-FFmpeg and [checks HEVC slice termination](benchmarks/decoder-costs.md).
+FFmpeg and [checks H.264 and HEVC slice termination](benchmarks/native-decoding.md).
 It requires manual security updates. Normal builds use system libraries
-and can accept some truncated HEVC pictures even with strict decoding.
+and can accept damaged pictures from either codec even with strict decoding.
 
 ```sh
 cargo build --release --locked --features archive

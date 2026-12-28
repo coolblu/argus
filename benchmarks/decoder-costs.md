@@ -1,5 +1,9 @@
 # Decoder reuse, SIMD and HEVC integrity
 
+These are historical results for [65e715c](https://github.com/coolblu/argus/commit/65e715ca2bad30170cbae096f3e2fbe8d2bdcb38).
+[Native decoding](native-decoding.md) supersedes the single-packet design,
+stream discovery and compact slice checks described below.
+
 The previous [packet reader](packet-reader.md) already reused stream
 information. This round compares against [3f3737e](https://github.com/coolblu/argus/commit/3f3737ea53bcac55a37ca22e6d3a2bbd2c412ee5).
 All inputs were generated in a Debian 13 VM with an AMD EPYC 9V74,
@@ -117,7 +121,7 @@ error checks enabled.
 The [compact build](compact.md) now pins FFmpeg 9.1. In the unmodified
 [HEVC coding tree](https://github.com/FFmpeg/FFmpeg/blob/n9.1/libavcodec/hevc/hevcdec.c),
 reaching the picture dimensions can end decoding even when the final
-coding tree block says the slice continues. The [patch](../scripts/hevc-end.patch)
+coding tree block says the slice continues. The [original patch](https://github.com/coolblu/argus/blob/65e715ca2bad30170cbae096f3e2fbe8d2bdcb38/scripts/hevc-end.patch)
 requires the end flag at that location under `AV_EF_EXPLODE`. See
 [ITU-T H.265](https://www.itu.int/rec/T-REC-H.265), slice segment data
 syntax and the semantics of `end_of_slice_segment_flag`.

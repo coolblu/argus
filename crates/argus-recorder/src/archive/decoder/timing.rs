@@ -1,5 +1,6 @@
 //! One fixed-cadence track run in the recorder's fragmented MP4 layout.
 use super::super::{MAX_BYTES, invalid};
+use super::video::{Video, after_dates, child, only};
 use ffmpeg_next::{Packet, Rational};
 use std::fs::File;
 use std::io::{self, BufReader, Read};
@@ -7,8 +8,7 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 
 pub(super) struct Run<'a> {
-    pub(super) track: u32,
-    pub(super) init: usize,
+    pub(super) video: Video,
     start: u64,
     duration: u32,
     pts: u64,
@@ -18,7 +18,6 @@ pub(super) struct Run<'a> {
     offset: u64,
     end: u64,
     unsent: u32,
-    packet: Packet,
 }
 
 impl<'a> Run<'a> {
@@ -32,8 +31,9 @@ impl<'a> Run<'a> {
         let brand = take(&mut input, &mut left, *b"ftyp")?;
         input.seek_relative(i64::from(brand))?;
         let movie = take(&mut input, &mut left, *b"moov")?;
-        let (mut defaults, origin) = movie_defaults(&mut input, movie)?;
-        let init = (brand + movie + 16) as usize;
+        let mut bytes = vec![0; movie as usize];
+        input.read_exact(&mut bytes)?;
+        let (mut defaults, origin, video) = movie_defaults(&bytes)?;
 
         let mut moof = take(&mut input, &mut left, *b"moof")?;
         // default-base-is-moof, including the moof and mdat box headers.
@@ -72,8 +72,7 @@ impl<'a> Run<'a> {
             return Err(invalid("sample sizes differ from payload"));
         }
         Ok(Self {
-            track: defaults.track,
-            init,
+            video,
             start,
             duration: defaults.duration,
             pts: start,
@@ -83,11 +82,10 @@ impl<'a> Run<'a> {
             offset: end - u64::from(bytes),
             end,
             unsent: count,
-            packet: Packet::empty(),
         })
     }
 
-    pub(super) fn packet(&mut self) -> io::Result<Option<&Packet>> {
+    pub(super) fn packet(&mut self) -> io::Result<Option<Packet>> {
         if self.unsent == 0 {
             if self.offset != self.end {
                 return Err(invalid("unclaimed video bytes"));
@@ -116,21 +114,14 @@ impl<'a> Run<'a> {
             return Err(invalid("expected contiguous fixed-rate video"));
         }
         let pts = i64::try_from(self.pts).map_err(|_| invalid("sample timestamp overflow"))?;
-        // The synchronous decoder has finished with the previous bytes.
-        // Reserve one spare byte so even a smaller sample can request
-        // positive growth without reallocating. The binding discards the
-        // status, so check the size before shrinking and writing padding.
-        let packet = &mut self.packet;
-        let writable = (size as usize).max(packet.size()) + 1;
-        packet.grow(writable - packet.size());
-        if packet.size() != writable {
-            return Err(io::ErrorKind::OutOfMemory.into());
-        }
-        packet.shrink(size as usize);
+        // Frame threads may still read a previous packet after receive_frame
+        // reports EAGAIN. Each sample needs its own ref-counted backing.
+        let mut packet = Packet::new(size as usize);
         let data = packet
             .data_mut()
             .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
         self.table.get_ref().read_exact_at(data, self.offset)?;
+        self.video.check(data)?;
         packet.set_pts(Some(pts));
         packet.set_dts(Some(pts));
         packet.set_duration(self.duration.into());
@@ -175,7 +166,7 @@ fn wide(input: &mut impl Read) -> io::Result<u64> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-fn header(input: &mut impl Read, left: &mut u32) -> io::Result<([u8; 4], u32)> {
+pub(super) fn header(input: &mut impl Read, left: &mut u32) -> io::Result<([u8; 4], u32)> {
     let size = word(input)?;
     if !(8..=*left).contains(&size) {
         return Err(invalid("invalid nested box length"));
@@ -202,106 +193,62 @@ struct Defaults {
 
 // The recorder writes a normal-speed edit from media zero, optionally
 // preceded by one empty edit carrying the source or Unix origin.
-fn track_origin(input: &mut BufReader<&File>, mut left: u32) -> io::Result<u64> {
-    let mut origin = None;
-    while left != 0 {
-        let (tag, mut size) = header(input, &mut left)?;
-        if &tag != b"edts" {
-            input.seek_relative(i64::from(size))?;
-            continue;
-        }
-        let edits = take(input, &mut size, *b"elst")?;
-        if origin.is_some() || size != 0 {
-            return Err(invalid("expected a single edit list"));
-        }
-        let version = word(input)?;
-        let count = word(input)?;
-        let (width, empty) = match version {
-            0 => (12, u64::from(u32::MAX)),
-            0x0100_0000 => (20, u64::MAX),
-            _ => return Err(invalid("invalid edit version")),
-        };
-        if !(1..=2).contains(&count) || edits != 8 + count * width {
-            return Err(invalid("invalid edit list length"));
-        }
-        let mut shift = 0;
-        for remaining in (0..count).rev() {
-            let (duration, time) = if width == 12 {
-                (u64::from(word(input)?), u64::from(word(input)?))
-            } else {
-                (wide(input)?, wide(input)?)
-            };
-            if word(input)? != 1 << 16 {
-                return Err(invalid("invalid edit rate"));
-            }
-            match remaining {
-                1 if time == empty => shift = duration,
-                0 if duration == 0 && time == 0 => {}
-                _ => return Err(invalid("invalid media edit")),
-            }
-        }
-        origin = Some(shift);
+fn track_origin(track: &[u8]) -> io::Result<u64> {
+    let mut list = only(child(track, *b"edts")?, *b"elst")?;
+    let edits = list.len();
+    let input = &mut list;
+    let version = word(input)?;
+    let count = word(input)?;
+    let (width, empty) = match version {
+        0 => (12, u64::from(u32::MAX)),
+        0x0100_0000 => (20, u64::MAX),
+        _ => return Err(invalid("invalid edit version")),
+    };
+    if !(1..=2).contains(&count) || edits != (8 + count * width) as usize {
+        return Err(invalid("invalid edit list length"));
     }
-    origin.ok_or_else(|| invalid("missing edit list"))
+    let mut shift = 0;
+    for remaining in (0..count).rev() {
+        let (duration, time) = if width == 12 {
+            (u64::from(word(input)?), u64::from(word(input)?))
+        } else {
+            (wide(input)?, wide(input)?)
+        };
+        if word(input)? != 1 << 16 {
+            return Err(invalid("invalid edit rate"));
+        }
+        match remaining {
+            1 if time == empty => shift = duration,
+            0 if duration == 0 && time == 0 => {}
+            _ => return Err(invalid("invalid media edit")),
+        }
+    }
+    Ok(shift)
 }
 
-fn movie_defaults(input: &mut BufReader<&File>, mut left: u32) -> io::Result<(Defaults, u64)> {
-    let mut defaults = None;
-    let mut scale = None;
-    let mut origin = None;
-    while left != 0 {
-        let (tag, mut size) = header(input, &mut left)?;
-        if &tag == b"mvhd" {
-            let skip = match word(input)? {
-                0 => 8,
-                0x0100_0000 => 16,
-                _ => return Err(invalid("invalid movie header")),
-            };
-            if scale.is_some() || size < skip + 8 {
-                return Err(invalid("invalid movie timescale"));
-            }
-            input.seek_relative(i64::from(skip))?;
-            scale = Some(word(input)?);
-            input.seek_relative(i64::from(size - skip - 8))?;
-            continue;
-        }
-        if &tag == b"trak" {
-            if origin.is_some() {
-                return Err(invalid("expected a single track"));
-            }
-            origin = Some(track_origin(input, size)?);
-            continue;
-        }
-        if &tag != b"mvex" {
-            input.seek_relative(i64::from(size))?;
-            continue;
-        }
-        if defaults.is_some()
-            || take(input, &mut size, *b"trex")? != 24
-            || size != 0
-            || word(input)? != 0
-        {
-            return Err(invalid("expected one track default"));
-        }
-        let track = word(input)?;
-        if track == 0 || word(input)? != 1 {
-            return Err(invalid("invalid track default"));
-        }
-        defaults = Some(Defaults {
-            track,
-            duration: word(input)?,
-            size: word(input)?,
-        });
-        input.seek_relative(4)?;
-    }
-    let origin = origin.ok_or_else(|| invalid("missing track"))?;
-    if scale.is_none_or(|s| s == 0 || (origin != 0 && s != 90_000)) {
+fn movie_defaults(movie: &[u8]) -> io::Result<(Defaults, u64, Video)> {
+    let scale = after_dates(child(movie, *b"mvhd")?)?;
+    let track_box = child(movie, *b"trak")?;
+    let origin = track_origin(track_box)?;
+    if scale == 0 || (origin != 0 && scale != 90_000) {
         return Err(invalid("expected exact edit timescale"));
     }
-    Ok((
-        defaults.ok_or_else(|| invalid("missing track default"))?,
-        origin,
-    ))
+    let track = after_dates(child(track_box, *b"tkhd")?)?;
+    let mut trex = only(child(movie, *b"mvex")?, *b"trex")?;
+    if track == 0
+        || trex.len() != 24
+        || word(&mut trex)? != 0
+        || word(&mut trex)? != track
+        || word(&mut trex)? != 1
+    {
+        return Err(invalid("invalid track default"));
+    }
+    let defaults = Defaults {
+        track,
+        duration: word(&mut trex)?,
+        size: word(&mut trex)?,
+    };
+    Ok((defaults, origin, Video::read(track_box)?))
 }
 
 impl Defaults {

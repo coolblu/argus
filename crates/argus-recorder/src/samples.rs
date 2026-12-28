@@ -76,10 +76,21 @@ impl Change {
         };
         // One-based row of the last included change in each column.
         let mut last = [0; 80];
-        for (i, (&prev, &now)) in a.iter().zip(b).enumerate() {
-            let delta = now.abs_diff(prev);
-            if delta > 10 {
-                let (x, y) = (i % 80, i / 80);
+        // Most rows contain only sensor noise. Let LLVM compare the full
+        // row with SIMD before tracking individual positions and neighbors.
+        for (y, (before, after)) in a.chunks(80).zip(b.chunks(80)).enumerate() {
+            let peak = before
+                .iter()
+                .zip(after)
+                .fold(0, |max, (&x, &y)| u8::max(max, x.abs_diff(y)));
+            if peak <= 10 {
+                continue;
+            }
+            for (x, (&prev, &now)) in before.iter().zip(after).enumerate() {
+                let delta = now.abs_diff(prev);
+                if delta <= 10 {
+                    continue;
+                }
                 if exclude.is_some_and(|r| {
                     x + 1 >= r.left && x <= r.right + 1 && y + 1 >= r.top && y <= r.bottom + 1
                 }) {
@@ -493,6 +504,21 @@ mod tests {
             }
             assert_eq!(Motion::grid(&frame), expected, "{w}x{h}");
         }
+    }
+
+    #[test]
+    fn quiet_rows_cannot_join_scattered_changes() {
+        let start = [80_u8; 80 * 45];
+        let mut end = [90_u8; 80 * 45];
+        // Eight strong changes span the scene. The two at the right edge
+        // need to touch for this to be a coherent change.
+        for x in [0, 9, 18, 27, 36, 45, 79] {
+            end[x] = 50;
+        }
+        end[2 * 80 + 79] = 110;
+        assert!(!Change::between(&start, &end, None).visible());
+        end.swap(2 * 80 + 79, 80 + 79);
+        assert!(Change::between(&start, &end, None).visible());
     }
 
     #[test]

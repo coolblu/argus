@@ -557,6 +557,10 @@ class Ingest(IngestFixture):
         clock = init.index(b"mdhd") + 16
         self.assertEqual(struct.unpack_from(">I", init, clock), (90000,))
         struct.pack_into(">I", changed, clock, 45000)
+        extra_description = bytearray(init)
+        count = init.index(b"stsd") + 8
+        self.assertEqual(struct.unpack_from(">I", init, count), (1,))
+        struct.pack_into(">I", extra_description, count, 2)
         # The last sample still decodes, but the table no longer describes
         # the entire payload. A complete-looking suffix must not be ignored.
         extra = last + b"\0"
@@ -577,11 +581,41 @@ class Ingest(IngestFixture):
                 endpoint.sendall(b"\x02")
                 return struct.unpack_from("<QQ", endpoint.recv(22))
 
-            for damaged in (changed + last, init + extra):
+            for damaged in (changed + last, extra_description + last, init + extra):
                 self.assertEqual(inspect(first), (0, 90000))
                 self.assertEqual(inspect(damaged), (0, 0))
                 self.assertEqual(inspect(init + last), (90000, 180000))
         self.assertEqual(child.returncode, 0)
+
+    def test_damaged_access_unit_delimiter_cannot_certify_the_group(self):
+        for profile, delimiter in [("sd", b"\x09\xf0"), ("hevc", b"\x46\x01\x50")]:
+            with self.subTest(profile=profile):
+                path = self.runtime / f"{profile}.ts"
+                fixture(path, profile, 2)
+                clean = sp.check_output([RECORDER, "mux-worker90k", "0"],
+                                        input=path.read_bytes(), timeout=10)
+                prefix = len(delimiter).to_bytes(4, "big") + delimiter
+                pos = clean.rindex(prefix) + 4
+                self.assertGreater(pos, clean.index(b"mdat") + 8)
+                damaged = bytearray(clean)
+                # A receiver can signal a damaged NAL with forbidden_zero_bit.
+                # The adjacent slice still decodes to the original picture.
+                if profile == "hevc":
+                    damaged[pos+1] = 0  # invalid nuh_temporal_id_plus1
+                else:
+                    damaged[pos] |= 0x80
+                camera = self.runtime / profile
+                (camera / "archive").mkdir(parents=True)
+                sp.run([RECORDER, "recover", camera], check=True, timeout=10)
+                for serial, data in enumerate((damaged, clean), 1):
+                    (camera / f".capture-watch/{serial}.pending").write_bytes(data)
+                    sp.run([RECORDER, "recover", camera], check=True, timeout=10)
+                    result = sp.check_output([RECORDER, "verify", camera, "0", "2000"], timeout=10)
+                    if serial == 1:
+                        self.assertEqual(result, b"unknown 0..2000 ms\n")
+                    else:
+                        self.assertIn(b"archive/2.mp4", result)
+                        self.assertEqual(pictures(camera / "archive/2.mp4", {}), pictures(path, {}))
 
     def test_in_band_rate_change_cannot_set_the_next_groups_duration(self):
         # The middle group supplies its own 15 fps sequence header. The final

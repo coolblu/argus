@@ -449,7 +449,17 @@ fn damage_picture(clip: &Path, index: usize, count: usize) -> io::Result<()> {
     let offset: usize = offset.parse().map_err(io::Error::other)?;
     assert!(size > 10);
     let mut bytes = fs::read(clip)?;
-    bytes[offset + 5..offset + size].fill(0);
+    let sample = &mut bytes[offset..offset + size];
+    // The TS muxer adds an access unit delimiter. Preserve it and the
+    // following length so this fault reaches the slice decoder.
+    let slice = if sample[4] & 31 == 9 {
+        assert_eq!(sample[..4], 2_u32.to_be_bytes());
+        &mut sample[6..]
+    } else {
+        sample
+    };
+    assert_eq!(slice[4] & 31, 1);
+    slice[5..].fill(0);
     fs::write(clip, bytes)?;
     assert_eq!(packets(clip)?, before.as_bytes());
     Ok(())

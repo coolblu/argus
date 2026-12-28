@@ -1,5 +1,7 @@
 # Reproduce the VM media experiments
 
+See [native decoding](native-decoding.md) for the Rust header reader, safe
+frame threading, Rust codec trials and paired payload-loss tests.
 See [decoder comparisons](decoder-costs.md) for buffer reuse, SIMD,
 threading, alternative decoders and the compact HEVC regression.
 See [archive packet reads](packet-reader.md) for the Rust sample reader,
