@@ -140,13 +140,26 @@ function select(index, time = segments[index].start) {
   showTime(time);
 }
 
+// Native lazy loading can request a whole page before the first video
+// frame. Limit the queue to thumbnails near the visible part of the list.
+const thumbnails = new IntersectionObserver(entries => {
+  for (const {target, isIntersecting} of entries) {
+    if (!isIntersecting || !target.isConnected) continue;
+    target.src = target.dataset.poster;
+    thumbnails.unobserve(target);
+  }
+}, {rootMargin: "64px"});
+
 function makeRow(item, index) {
   const clip = Boolean(item.file);
   const range = clock(item.start, true) + " – " + clock(item.end, true);
   const fragment = $(clip ? "#row" : "#break").content.cloneNode(true);
   const span = duration(item.end - item.start);
   if (clip) {
-    fragment.querySelector("img").src = item.file + ".jpg";
+    const image = fragment.querySelector("img");
+    image.dataset.poster = item.file + ".jpg";
+    if (index === pageStart) image.src = image.dataset.poster;
+    else thumbnails.observe(image);
     fragment.querySelector("b").textContent = range;
     fragment.querySelector("small").textContent = span + "  ·  " + item.width + " × " + item.height;
     const save = fragment.querySelector("a");
@@ -165,6 +178,7 @@ function makeRow(item, index) {
 }
 
 function drawPage(first) {
+  thumbnails.disconnect();
   pageStart = first;
   const end = Math.min(segments.length, first + pageSize);
   const page = document.createDocumentFragment();
@@ -180,7 +194,7 @@ function drawPage(first) {
 function loadCamera() {
   const cam = archive.cameras[camera.selectedIndex];
   $("#name").textContent = cam.name;
-  $("#count").textContent = cam.clips.length;
+  let count = 0;
   $("#verified").hidden = !cam.clips.length;
   segments = [];
   recorded = 0;
@@ -198,12 +212,18 @@ function loadCamera() {
     const left = Math.floor(cursor * scale);
     ctx.clearRect(left, 0, Math.ceil(end * scale) - left, 1);
   }
-  cam.clips.forEach(([start, end, width, height], i) => {
+  for (const [start, end, width, height, repeat = 1] of cam.clips) {
     gap(start);
     recorded += end - start;
-    segments.push({start, end, width, height, file: camera.selectedIndex + "-" + i});
+    const step = (end - start) / repeat;
+    for (let i = 0; i < repeat; i++) {
+      const at = start + i * step;
+      const file = camera.selectedIndex + "-" + count++;
+      segments.push({start: at, end: at + step, width, height, file});
+    }
     cursor = end;
-  });
+  }
+  $("#count").textContent = count;
   gap(archive.duration);
   active = -1;
   drawLegend();

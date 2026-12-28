@@ -98,6 +98,18 @@ def remux(source, clip, dest):
     return stream["width"], stream["height"]
 
 
+def append_clip(clips, start, end, width, height):
+    # Collapse only adjacent, equal-duration clips with the same dimensions.
+    # Store the repeat count only for runs. The media files stay independent.
+    if clips:
+        a, b, w, h, *repeat = clips[-1]
+        count = repeat[0] if repeat else 1
+        if (b, w, h) == (start, width, height) and b - a == count * (end - start):
+            clips[-1] = (a, end, w, h, count + 1)
+            return
+    clips.append((start, end, width, height))
+
+
 def export(recorder, directory, start, end, output, prefix):
     def inspect(command):
         return sp.check_output([
@@ -118,7 +130,7 @@ def export(recorder, directory, start, end, output, prefix):
             width, height = remux(source, clip, output / f"{stem}.mp4")
         # Numeric tuples keep large indexes small. Filenames follow
         # camera and clip order, so paths never enter the page.
-        clips.append((clip.start - start, clip.end - start, width, height))
+        append_clip(clips, clip.start - start, clip.end - start, width, height)
 
     # Recheck the exact ranges and the input files after copying. Reject a
     # concurrent write or recovery rather than publish a mixed snapshot.
@@ -160,6 +172,9 @@ def main():
             created=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         ), separators=(",", ":")).replace("<", r"\u003c")
         template = (WEB / "index.html").read_text()
+        first = cameras[0]["clips"]
+        poster = '<link rel="preload" as="image" href="0-0.jpg" fetchpriority="high">'
+        template = template.replace("<!--POSTER-->", poster if first and first[0][0] == 0 else "")
         (out / "index.html").write_text(template.replace("<!--ARCHIVE-->", data))
         for asset in ("app.js", "style.css", "icon.svg", "touch.png", "app.webmanifest"):
             shutil.copyfile(WEB / asset, out / asset)

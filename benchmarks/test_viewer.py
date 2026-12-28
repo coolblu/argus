@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess as sp
 import sys
@@ -65,6 +66,21 @@ class Review(unittest.TestCase):
                 self.assertEqual(row["clips"][j][2:], [320, 192])
                 self.assertTrue((self.site / f"{stem}.jpg").read_bytes().startswith(b"\xff\xd8"))
                 self.assertEqual(frames(self.site / f"{stem}.mp4"), frames(SMOKE / f"{source}.mp4"))
+
+    def test_equal_sessions_share_one_entry_but_keep_distinct_media(self):
+        smoke = runpy.run_path(str(VIEWER.with_name("smoke")))
+        root = self.root / "recordings"
+        self.camera = root / "fixture"
+        self.camera.mkdir(parents=True)
+        with tempfile.TemporaryDirectory() as runtime:
+            streams = {t: smoke["generate"](t) for t in (0, 4, 9)}
+            smoke["record"](RECORDER, root, Path(runtime) / "fixture", streams)
+        site = self.export(0, 11000)
+        self.assertEqual(site["cameras"][0]["clips"],
+                         [[0, 720000, 320, 192, 2], [810000, 990000, 320, 192]])
+        self.assertEqual(frames(self.site / "0-0.mp4"), frames(SMOKE / "0-4000.mp4"))
+        self.assertEqual(frames(self.site / "0-1.mp4"), frames(SMOKE / "5000-9000.mp4"))
+        self.assertEqual(frames(self.site / "0-2.mp4"), frames(SMOKE / "5000-9000.mp4")[:20])
 
     def test_only_requested_fragments_are_exposed(self):
         site = self.export(180000, 630000, "--ticks90k")

@@ -7,7 +7,7 @@ are attached to the player on demand. A binary search locates a time in
 the sorted intervals. Dragging previews the time and updates the list
 on release. Gaps are selectable and never stand for a quiet scene.
 
-## Measured in a Linux VM
+## First rendering comparison through 2d9b632
 
 Chromium 156.0.8078.79, 393 × 852 CSS pixels, touch, 2× scale, loopback
 HTTP with byte ranges, three logical CPUs on a shared EPYC 9V74 VM.
@@ -33,8 +33,8 @@ time was 0.4 and 0.5 ms respectively. Median release handling took 0.5
 and 2.35 ms (max 0.7 and 9.6 ms). These measure JavaScript execution,
 excluding subsequent paint, network waits and media seeks. A separate
 drag across the end of a playing clip reproduced an unwanted automatic
-advance. Playback now pauses during the drag and preserves the selected
-time on release.
+advance. Automatic advance and clock updates are suspended during the
+drag so the user keeps the selected time on release.
 
 The large catalog repeats the two real synthetic four-second H.264 smoke
 clips at distinct URLs with a one-second gap in the middle. It exercises
@@ -42,6 +42,46 @@ the browser, not concurrent cameras, export cost or a year of media.
 Catalog transfer and JSON parsing still scale with the selected window.
 Real iPhones, wireless links and a private HTTPS connection need their
 own measurements. There is no latency guarantee from this sample.
+
+## Reducing startup traffic on a slower link
+
+A second VM test introduced an 80 ms delay per HTTP response and paced
+4 KiB writes at a shared 1,000,000 bytes/s. It excludes DNS, TLS, packet
+loss and Tailscale. Five alternating runs per build, 393 × 852 Chromium
+touch contexts, three logical CPUs. Each trial opens the same 10,000
+entry catalog, plays the first clip for one second, then seeks to two
+seconds inside the last clip.
+
+| Median | Paged version 2d9b632 | Compact runs and nearby posters |
+| --- | ---: | ---: |
+| Ready | 750.8 ms | 408.3 ms |
+| Play to first frame | 166.5 ms | 145.9 ms |
+| Seek to browser seeked event | 237.8 ms | 235.5 ms |
+| HTML bytes | 318,935 | 5,245 |
+| Response body bytes through first pause | 613,392 | 191,743 |
+
+The two-clip control opened in 369.6 ms versus 476.6 ms, but median
+first frame took 159.3 ms versus 145.8 ms and seek took 168.4 versus
+165.8 ms. Its body cost grew by 828 bytes through the first pause.
+Local startup numbers also varied with CPU contention. The first
+rendering comparison above predates this network optimization.
+
+Consecutive clips with equal lengths and dimensions now share a catalog
+entry. An optional fifth integer is the number of separate files covered
+by that entry. A gap, a size change or even one tick of different duration
+starts a new entry. Regular recording is the best case. Irregular events
+can still require one entry per file. Clip contents and the export's file
+count are unchanged. The exporter test records three distinct sessions,
+then compares the individual video frames and times on each side of a gap.
+
+Loading the initial poster early and packing the catalog alone left
+native lazy loading competing with playback. Its first test fetched
+the whole page of thumbnails and median first frame time rose from
+167.2 to 267.9 ms. An intersection observer now loads thumbnails near
+the viewport, with the first row loaded directly. The large case fetched
+five initial posters instead of twelve. The player waits for a user
+action before requesting video. These measurements model a link. Actual
+phone performance depends on the network and browser.
 
 ## Repeat
 
@@ -55,6 +95,6 @@ python3 benchmarks/phone.py ./recordings/view --repeat 6
 
 The harness serves only these synthetic assets on loopback. It checks
 a gap seek, navigation, pagination, the selected file and actual playback.
-It fails above 16 initial rows or on any initial MP4 fetch. Use
+It fails above 16 initial rows, above six poster requests or on any initial MP4 fetch. Use
 `--compare ./previous-view` for a matching earlier export. Compare times
 on the same machine. Shared VM scheduling makes fixed time gates brittle.

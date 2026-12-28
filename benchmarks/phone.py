@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import runpy
 import shutil
 from threading import Thread
 from urllib.parse import urlsplit
@@ -14,7 +15,7 @@ from playwright.sync_api import expect, sync_playwright
 
 
 @contextmanager
-def site(folder, count):
+def site(folder, count, *, comparison=False):
     # Give each catalog entry a distinct URL but serve the two real smoke
     # clips on demand. No archive, camera data or external network needed.
     if count < 2:
@@ -26,10 +27,15 @@ def site(folder, count):
     samples = camera["clips"]
     if [tuple(s[:2]) for s in samples] != [(0, 360000), (450000, 810000)]:
         raise ValueError("expected a verified smoke export")
+    append_clip = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/viewer"))["append_clip"]
     clips = []
     for n in range(count):
         start = 360000 * n + (90000 if n >= count // 2 else 0)
-        clips.append([start, start + 360000, *samples[n % 2][2:]])
+        clip = [start, start + 360000, *samples[n % 2][2:]]
+        if comparison:
+            clips.append(clip)
+        else:
+            append_clip(clips, *clip)
     camera["clips"] = clips
     data["duration"] = clips[-1][1]
     document = (html[:manifest.start(1)] + json.dumps(data, separators=(",", ":")).replace("<", r"\u003c")
@@ -42,6 +48,7 @@ def site(folder, count):
 
     class Handler(BaseHTTPRequestHandler):
         videos = 0
+        posters = 0
 
         def log_message(self, *args):
             pass
@@ -53,6 +60,8 @@ def site(folder, count):
                 movie = suffix == "mp4"
                 if movie:
                     Handler.videos += 1
+                else:
+                    Handler.posters += 1
                 mime = "video/mp4" if movie else "image/jpeg"
                 content = (folder / f"0-{int(index) % 2}.{suffix}").read_bytes()
             elif path in assets:
@@ -92,7 +101,7 @@ def site(folder, count):
 
 
 def run(browser, folder, count, comparison):
-    with site(folder, count) as (url, requests):
+    with site(folder, count, comparison=comparison) as (url, requests):
         page = browser.new_page(viewport={"width": 393, "height": 852}, device_scale_factor=2,
                                 is_mobile=True, has_touch=True, locale="en-US")
         errors = []
@@ -109,6 +118,7 @@ def run(browser, folder, count, comparison):
           };
         }""")
         stats["video_requests_before_play"] = requests.videos
+        stats["posters"] = requests.posters
         expect(page.locator("#count")).to_have_text(str(count))
         expect(page.locator("#missing")).to_have_text("1s unknown")
         stats["seek_ms"] = page.evaluate("""gap => {
@@ -132,9 +142,15 @@ def run(browser, folder, count, comparison):
                 expect(page.locator("#pages")).to_be_visible()
                 page.locator("#earlier").tap()
                 page.locator("#later").tap()
-            if stats["rows"] > 16 or stats["video_requests_before_play"]:
+            if stats["rows"] > 16 or stats["video_requests_before_play"] or stats["posters"] > 6:
                 raise AssertionError(stats)
             expect(page.locator(".row.current a")).to_have_attribute("href", expected)
+            if count >= 24:
+                last = page.locator("#list img").last
+                last.scroll_into_view_if_needed()
+                expect(last).to_have_attribute("src", re.compile(r"0-\d+\.jpg"))
+                last.evaluate("image => image.decode()")
+                page.locator("#toggle").scroll_into_view_if_needed()
             page.evaluate("""() => {
               document.querySelector('#toggle').addEventListener('click', () => {
                 const start = performance.now();
