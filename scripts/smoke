@@ -45,7 +45,7 @@ def record(recorder, root, runtime, streams):
     config.write_text(f"volume_id=smoke\nreserve_mib=512\nmax_used_mib={capacity}\nidle_ms=60000\n")
     (root / ".argus-volume").write_text("smoke\n")
     sp.run([recorder, "storage", config, root], check=True, timeout=10)
-    runtime.mkdir()
+    runtime.mkdir(mode=0o700)
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(runtime / "source.sock"))
         listener.listen()
