@@ -1,0 +1,14 @@
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -2715,6 +2715,11 @@
+                (1 << (sps->log2_ctb_size))) ||
+              (y0 + cb_size >= sps->height))) {
+             int end_of_slice_flag = ff_hevc_end_of_slice_flag_decode(lc);
++            // H.265 slice_segment_data(): the last CTB must end the slice.
++            // A truncated payload can otherwise decode to the picture edge.
++            if (!end_of_slice_flag && x0 + cb_size >= sps->width &&
++                y0 + cb_size >= sps->height && (s->avctx->err_recognition & AV_EF_EXPLODE))
++                return AVERROR_INVALIDDATA;
+             return !end_of_slice_flag;
+         } else {
+             return 1;

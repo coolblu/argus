@@ -3,20 +3,22 @@
 # target separate so neither can accidentally pick up the reduced libraries.
 set -eu
 if [ "$#" -ne 1 ]; then
-    echo "Usage: $0 PATH/ffmpeg_7.1.5.orig.tar.xz" >&2
+    echo "Usage: $0 PATH/ffmpeg_9.1.orig.tar.xz" >&2
     exit 2
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp -- "$1" "$work/source.tar.xz"
+cp -- "$(dirname "$0")/hevc-end.patch" "$work/end.patch"
 (
     cd "$work"
-    echo 'de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f  source.tar.xz' | sha256sum -c -
+    echo '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  source.tar.xz' | sha256sum -c -
     tar -xf source.tar.xz --strip-components=1
+    patch --batch --forward --fuzz=0 -p1 < end.patch
     ./configure --prefix=/usr --disable-autodetect \
         --disable-everything --disable-network --disable-doc --disable-debug \
         --disable-programs --disable-avdevice --disable-avfilter \
-        --disable-swresample --disable-swscale --disable-postproc \
+        --disable-swresample --disable-swscale \
         --enable-static --disable-shared --enable-pic --enable-protocol=file,pipe \
         --enable-demuxer=mpegts,mov,h264,hevc --enable-muxer=mp4,segment \
         --enable-decoder=h264,hevc --enable-parser=h264,hevc \

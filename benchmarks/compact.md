@@ -9,17 +9,20 @@ the normal Debian package so it continues to receive system updates.
 ## Build and boundaries
 
 Use the [Debian build prerequisites](../README.md#record-and-play-a-synthetic-stream)
-plus NASM, binutils, xz-utils and a populated Cargo cache. Provide the
-[upstream 7.1.5 source archive](https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_7.1.5.orig.tar.xz)
+plus NASM, binutils, patch, xz-utils and a populated Cargo cache. Provide the
+[upstream 9.1 source archive](https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_9.1.orig.tar.xz)
 locally. The [script](../scripts/build-compact) checks the SHA-256 from
-[Debian's manifest](https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_7.1.5-0+deb13u1.dsc)
-before extraction. A wrong input failed that check in the VM.
+[Debian's manifest](https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_9.1-3.dsc)
+before extraction. It applies a [small HEVC change](../scripts/hevc-end.patch)
+to reject a missing final slice marker in strict mode. Run the integrity
+check with the resulting recorder before using this build.
 
 ```sh
 cargo build --offline --locked --release -p argus-recorder --features archive
-./scripts/build-compact /path/to/ffmpeg_7.1.5.orig.tar.xz
+./scripts/build-compact /path/to/ffmpeg_9.1.orig.tar.xz
 export ARGUS_RECORDER="${CARGO_TARGET_DIR:-target}/compact/release/argus-recorder"
 readelf -d "$ARGUS_RECORDER" | grep NEEDED
+python3 -B benchmarks/compact_integrity.py -v
 python3 -B benchmarks/test_recovery.py -v
 ```
 
@@ -28,7 +31,8 @@ FFmpeg handles MPEG-TS, MOV/MP4 and raw H.264 and HEVC input, software
 decoding and video remuxing. It excludes network protocols, hardware
 acceleration and encoders. Direct RTSP runs in the separate ingest worker.
 Keep the system FFmpeg CLI for commands that invoke it and for independent
-playback checks. The executable grew from 3,699,120 to 7,609,360 bytes.
+playback checks. The [decoder comparison](decoder-costs.md) covers the
+current build, the limits of the check and the unmodified library.
 
 This uses the upstream source without Debian packaging patches. Track
 security fixes, update the pin and rebuild explicitly. Cargo audit does
@@ -36,7 +40,11 @@ not cover these C libraries. Configure reported LGPL 2.1 or later.
 Review [FFmpeg licensing](https://ffmpeg.org/legal.html), including source
 and relinking obligations, before distributing a statically linked build.
 
-## Measurements
+## Earlier measurements with unmodified FFmpeg 7.1.5
+
+Use the [original script](https://github.com/coolblu/argus/blob/3f3737ea53bcac55a37ca22e6d3a2bbd2c412ee5/scripts/build-compact)
+with [the matching source](https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_7.1.5.orig.tar.xz)
+to reproduce these historical numbers.
 
 Debian 13 VM, AMD EPYC 9V74, four-core quota, Rust 1.101.0, FFmpeg
 7.1.5, release builds. Baseline is

@@ -199,9 +199,10 @@ camera and uses FFmpeg libraries for independent fragment decoding. Use
 Linux with procfs, a local filesystem supporting hard links and SQLite WAL,
 and a fresh camera directory.
 
-The [compact build experiment](benchmarks/compact.md) measures the memory
-and startup savings of linking a reduced FFmpeg into the recorder. It
-requires manual security updates. Normal builds use system libraries.
+The optional [compact build](benchmarks/compact.md) links a reduced
+FFmpeg and [checks HEVC slice termination](benchmarks/decoder-costs.md).
+It requires manual security updates. Normal builds use system libraries
+and can accept some truncated HEVC pictures even with strict decoding.
 
 ```sh
 cargo build --release --locked --features archive

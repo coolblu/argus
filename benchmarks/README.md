@@ -1,5 +1,7 @@
 # Reproduce the VM media experiments
 
+See [decoder comparisons](decoder-costs.md) for buffer reuse, SIMD,
+threading, alternative decoders and the compact HEVC regression.
 See [archive packet reads](packet-reader.md) for the Rust sample reader,
 frame-rate checks and the remaining cost of H.264 and HEVC decoding.
 See [compact recorder measurements](compact.md) for live memory, recovery

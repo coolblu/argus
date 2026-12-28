@@ -165,7 +165,12 @@ impl Motion {
                     reason = "the mean of bytes fits in a byte"
                 )]
                 {
-                    *cell = ((usize::from(sum) + area / 2) / area) as u8;
+                    // Give LLVM a vectorizable shift for full 8x8 grids.
+                    *cell = if area == 64 {
+                        ((sum + 32) / 64) as u8
+                    } else {
+                        ((usize::from(sum) + area / 2) / area) as u8
+                    };
                 }
             }
         }
@@ -185,6 +190,9 @@ impl Motion {
             self.opening.extend_from_slice(&grid);
             self.previous.clone_from(&self.opening);
             return true;
+        }
+        if self.previous == grid {
+            return false;
         }
         let mut change = Change::between(&self.previous, &grid, None);
         self.previous.copy_from_slice(&grid);
@@ -448,6 +456,43 @@ mod tests {
         }
         assert!(!next(&mut slots, &mut cursor, io::sink())?);
         Ok(())
+    }
+
+    #[test]
+    fn grid_uses_cell_midpoints_and_rounds_half_up() {
+        // Mark only the eight columns and rows that belong to each cell.
+        // The 540-line crop alternates a two-line step with a one-line step.
+        let unit = [0, 1, 2, 3, 4, 5, 6, 7];
+        let double = [1, 3, 5, 7, 9, 11, 13, 15];
+        let triple = [1, 4, 7, 10, 13, 16, 19, 22];
+        for (w, h, xs, ys) in [
+            (640, 360, unit, unit),
+            (1280, 720, double, double),
+            (1920, 1080, triple, triple),
+            (1280, 540, double, [0, 2, 3, 5, 6, 8, 9, 11]),
+        ] {
+            let mut frame = frame::Video::new(Pixel::YUV420P, w, h);
+            let stride = frame.stride(0);
+            let pixels = frame.data_mut(0);
+            pixels.fill(255);
+            let mut expected = [0; 80 * 45];
+            for (cell, value) in expected.iter_mut().enumerate() {
+                let start =
+                    (cell / 80) * (h as usize / 45) * stride + (cell % 80) * (w as usize / 80);
+                let shade = if (cell + cell / 80).is_multiple_of(2) {
+                    32
+                } else {
+                    196
+                };
+                for (i, y) in ys.iter().enumerate() {
+                    for x in xs {
+                        pixels[start + y * stride + x] = shade + u8::from(i < 4);
+                    }
+                }
+                *value = shade + 1;
+            }
+            assert_eq!(Motion::grid(&frame), expected, "{w}x{h}");
+        }
     }
 
     #[test]

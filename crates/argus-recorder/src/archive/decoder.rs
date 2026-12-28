@@ -144,6 +144,9 @@ fn decode(
     let mut ctx = codec::context::Context::from_parameters(params.clone())?.decoder();
     ctx.set_packet_time_base(av::Rational(1, 90000));
     ctx.check(decoder::Check::CRC | decoder::Check::EXPLODE);
+    // Run reuses one packet after draining this synchronous decoder. Frame
+    // threads can still read earlier packets after EAGAIN and need separate
+    // storage for every in-flight packet.
     ctx.set_threading(codec::threading::Config::count(1));
     let mut video = ctx.video()?;
     let mut timing = FrameClock::default();
@@ -152,7 +155,7 @@ fn decode(
         let packet = run.packet()?;
         let eof = packet.is_none();
         if let Some(packet) = packet {
-            video.send_packet(&packet)?;
+            video.send_packet(packet)?;
         } else {
             video.send_eof()?;
         }

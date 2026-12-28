@@ -18,6 +18,7 @@ pub(super) struct Run<'a> {
     offset: u64,
     end: u64,
     unsent: u32,
+    packet: Packet,
 }
 
 impl<'a> Run<'a> {
@@ -82,10 +83,11 @@ impl<'a> Run<'a> {
             offset: end - u64::from(bytes),
             end,
             unsent: count,
+            packet: Packet::empty(),
         })
     }
 
-    pub(super) fn packet(&mut self) -> io::Result<Option<Packet>> {
+    pub(super) fn packet(&mut self) -> io::Result<Option<&Packet>> {
         if self.unsent == 0 {
             if self.offset != self.end {
                 return Err(invalid("unclaimed video bytes"));
@@ -114,7 +116,17 @@ impl<'a> Run<'a> {
             return Err(invalid("expected contiguous fixed-rate video"));
         }
         let pts = i64::try_from(self.pts).map_err(|_| invalid("sample timestamp overflow"))?;
-        let mut packet = Packet::new(size as usize);
+        // The synchronous decoder has finished with the previous bytes.
+        // Reserve one spare byte so even a smaller sample can request
+        // positive growth without reallocating. The binding discards the
+        // status, so check the size before shrinking and writing padding.
+        let packet = &mut self.packet;
+        let writable = (size as usize).max(packet.size()) + 1;
+        packet.grow(writable - packet.size());
+        if packet.size() != writable {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        packet.shrink(size as usize);
         let data = packet
             .data_mut()
             .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
