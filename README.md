@@ -6,6 +6,7 @@ gaps on a per-camera timeline. Its Debian service is validated with synthetic
 feeds. There is no vendor adapter, inference service or web server yet.
 
 - [Run an isolated Debian recorder](docs/debian.md) and check its storage and readiness.
+- [Inspect and import a completed MP4](docs/clip-import.md) on its own relative timeline.
 - [Consume verified pictures](docs/analysis.md) and resume unfinished analysis per camera.
 - [Choose a source format](docs/debian.md#picture-and-packet-inputs) and [inspect the VM loss tests](benchmarks/phase49.md).
 - [Compare camera integration paths](docs/camera-research.md) and outstanding device tests.

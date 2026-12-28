@@ -20,6 +20,38 @@ pub(super) fn hour(clip: &Range<Duration>) -> String {
 }
 
 pub(super) fn record(dir: &Path, input: impl Read) -> io::Result<()> {
+    publish(dir, |staging| {
+        remux(input, staging)?;
+        Ok(None)
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn check_clip() -> io::Result<()> {
+    let bounds = crate::mux::read_clip(None)?.bounds()?;
+    writeln!(
+        io::stdout().lock(),
+        "packet_duration_ms={}",
+        bounds.end.as_millis()
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn import_clip(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    // Export time, event time and the first picture can all differ. Keep
+    // each import on a private relative clock, never a live camera's clock.
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+    publish(&dir.canonicalize()?, |staging| {
+        crate::mux::read_clip(Some(&staging.join(crate::mux::CLIP))).map(Some)
+    })
+}
+
+fn publish(
+    dir: &Path,
+    capture: impl FnOnce(&Path) -> io::Result<Option<FrameClock>>,
+) -> io::Result<()> {
     // A crash can leave staging files. Only a fully decoded, closed MP4 gets
     // a public name. A hard link also refuses to replace existing evidence.
     let nonce = SystemTime::now()
@@ -30,8 +62,15 @@ pub(super) fn record(dir: &Path, input: impl Read) -> io::Result<()> {
     fs::create_dir(&staging)?;
     let partial = staging.join(crate::mux::CLIP);
     let result = (|| {
-        remux(input, &staging)?;
-        let clip = decode(&partial)?;
+        let declared = capture(&staging)?;
+        let decoded = decode_frames(&partial)?;
+        if declared.is_some_and(|clock| clock != decoded) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "playback differs from exported timing",
+            ));
+        }
+        let clip = decoded.bounds()?;
         let name = filename(&clip);
         fs::hard_link(&partial, dir.join(&name))?;
         writeln!(io::stdout().lock(), "recorded {name}")
@@ -71,6 +110,10 @@ fn remux(mut input: impl Read, staging: &Path) -> io::Result<()> {
 }
 
 pub(super) fn decode(path: &Path) -> io::Result<Range<Duration>> {
+    decode_frames(path)?.bounds()
+}
+
+fn decode_frames(path: &Path) -> io::Result<FrameClock> {
     // wrapped_avframe hands the decoded frame to framecrc by reference.
     // Only timing is consumed here. The independent playback benchmark
     // checks raw pixels. Never stream-copy or fill missing frames here.
@@ -126,7 +169,7 @@ pub(super) fn decode(path: &Path) -> io::Result<Range<Duration>> {
     Ok(bounds)
 }
 
-fn frame_bounds(frames: impl BufRead) -> io::Result<Range<Duration>> {
+fn frame_bounds(frames: impl BufRead) -> io::Result<FrameClock> {
     let mut clock = FrameClock::default();
     for line in frames.lines() {
         let line = line?;
@@ -143,10 +186,10 @@ fn frame_bounds(frames: impl BufRead) -> io::Result<Range<Duration>> {
         };
         clock.observe(tick()?, tick()?)?;
     }
-    clock.bounds()
+    Ok(clock)
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) struct FrameClock {
     frame_ticks: Option<u64>,
     first: Option<u64>,

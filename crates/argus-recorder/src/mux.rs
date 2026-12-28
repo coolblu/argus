@@ -1,6 +1,10 @@
 //! Copy the first video track without the `FFmpeg` CLI's discontinuity
 //! correction. Even with `-copyts` it can move a picture to the predicted
 //! next DTS at rollover, hiding a loss and shifting every later picture.
+#[cfg(target_os = "linux")]
+mod export;
+#[cfg(target_os = "linux")]
+pub(super) use export::read_clip;
 mod rtp;
 mod transport;
 mod units;
@@ -106,7 +110,6 @@ fn output(
     target: &Target,
     n: u64,
 ) -> io::Result<Movie> {
-    let id = params.id();
     let (mut out, segment) = match target {
         Target::Archive => (format::output_as("pipe:1", "mp4")?, None),
         Target::Clip => (file(CLIP)?, None),
@@ -115,21 +118,7 @@ fn output(
             (file(&name)?, Some(name))
         }
     };
-    // A TS codec tag is invalid in MP4. Use the codec option to clear
-    // it when copying the headers. No packets go through this context.
-    let ctx = codec::context::Context::from_parameters(params)?;
     let mut options = av::Dictionary::new();
-    options.set("codec_tag", "0");
-    options.set("threads", "1");
-    let opened = ctx.decoder().open_as_with(av::decoder::find(id), options)?;
-    let mut track = out.add_stream_with(&opened)?;
-    track.set_time_base(CLOCK);
-    track.set_avg_frame_rate(avg);
-    track.set_rate(rate);
-
-    let mut options = av::Dictionary::new();
-    options.set("movie_timescale", "90000");
-    options.set("video_track_timescale", "90000");
     match target {
         Target::Archive => options.set(
             "movflags",
@@ -139,12 +128,40 @@ fn output(
         Target::Segments { .. } => {}
     }
     options.set("flush_packets", "1");
+    write_header(&mut out, params, rate, avg, options)?;
+    Ok(Movie { out, segment })
+}
+
+fn write_header(
+    out: &mut Output,
+    params: codec::Parameters,
+    rate: Rational,
+    avg: Rational,
+    mut options: av::Dictionary<'_>,
+) -> io::Result<()> {
+    let id = params.id();
+    // A TS codec tag is invalid in MP4. Use the codec option to clear
+    // it when copying the headers. No packets go through this context.
+    let ctx = codec::context::Context::from_parameters(params)?;
+    let mut decoder_options = av::Dictionary::new();
+    decoder_options.set("codec_tag", "0");
+    decoder_options.set("threads", "1");
+    let opened = ctx
+        .decoder()
+        .open_as_with(av::decoder::find(id), decoder_options)?;
+    let mut track = out.add_stream_with(&opened)?;
+    track.set_time_base(CLOCK);
+    track.set_avg_frame_rate(avg);
+    track.set_rate(rate);
+
+    options.set("movie_timescale", "90000");
+    options.set("video_track_timescale", "90000");
     if out.write_header_with(options)?.iter().next().is_some()
         || out.stream(0).is_none_or(|s| s.time_base() != CLOCK)
     {
         return Err(invalid("unsupported MP4 settings"));
     }
-    Ok(Movie { out, segment })
+    Ok(())
 }
 
 struct Clock {

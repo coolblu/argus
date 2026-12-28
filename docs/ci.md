@@ -53,6 +53,8 @@ documentation, commissioning and migration policy, actual decoded playback,
 and offline vision tests. The [source tests](../benchmarks/test_source.py)
 exercise intact and interrupted H.264, HEVC and H.264 RTP through the
 private socket, archive and independent playback checks.
+The [export tests](../benchmarks/test_clip.py) compare compressed video and
+decoded pictures, then exercise incomplete, damaged and ambiguous MP4 files.
 The host checks use synthetic inputs in CI. They
 never consult the recorder's accounts, disks or devices.
 The [session suite](../benchmarks/sessions.md) also uses a synthetic

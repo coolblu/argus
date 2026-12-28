@@ -159,6 +159,13 @@ rights. A direct WebRTC media path can still depend on Google signaling.
 
 ## Where to connect the home sources
 
+For apps with a **save original** or **download clip** action, check whether
+it produces a local video file or just a sharing link. The
+[offline importer](clip-import.md) can inspect a completed MP4 without a
+vendor account. A playable Vivint event does not establish DVR access.
+An eufy export does not establish a continuous stream or coverage before
+wake. Keep the original file local and separate from live recording.
+
 The [VM trials](../benchmarks/phase49.md) cover two points at which
 an authorized adapter can [hand off original video](debian.md#picture-and-packet-inputs).
 These are media contracts. The camera integrations still need to prove

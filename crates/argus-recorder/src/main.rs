@@ -73,6 +73,10 @@ fn main() -> io::Result<()> {
             fs::create_dir_all(dir)?;
             media::record(Path::new(dir), io::stdin().lock())
         }
+        #[cfg(target_os = "linux")]
+        [action] if action == "check-clip" => media::check_clip(),
+        #[cfg(target_os = "linux")]
+        [action, dir] if action == "import-clip" => media::import_clip(Path::new(dir)),
         #[cfg(unix)]
         [action, dir, socket, options @ ..] if action == "watch" => {
             watch::run(Path::new(dir), Path::new(socket), options)
@@ -103,7 +107,7 @@ fn main() -> io::Result<()> {
             query(Path::new(dir), action, args)
         }
         _ => Err(io::Error::other(
-            "usage: argus-recorder demo NEW_DIR | record DIR < stream.ts | verify DIR START_MS END_MS | watch DIR SOCKET [--segment-seconds N | --archive-fragments N [--sample-socket PATH | --adaptive-socket PATH]] [--idle-ms N] [--reserve-mib N] [--queue N] | recover DIR | migrate DIR | feed DIR STATE_DIR [--live CAMERA_RUNTIME] | (history|coverage|verify|review) DIR [--ticks90k] (START END | --stdin) | schedule PRIVATE_DIR COUNT | serve CAMERA CONFIG VOLUME RUNTIME | check-config CONFIG | storage CONFIG VOLUME | health CAMERA_RUNTIME",
+            "usage: argus-recorder demo NEW_DIR | record DIR < stream.ts | check-clip < export.mp4 | import-clip NEW_DIR < export.mp4 | verify DIR START_MS END_MS | watch DIR SOCKET [--segment-seconds N | --archive-fragments N [--sample-socket PATH | --adaptive-socket PATH]] [--idle-ms N] [--reserve-mib N] [--queue N] | recover DIR | migrate DIR | feed DIR STATE_DIR [--live CAMERA_RUNTIME] | (history|coverage|verify|review) DIR [--ticks90k] (START END | --stdin) | schedule PRIVATE_DIR COUNT | serve CAMERA CONFIG VOLUME RUNTIME | check-config CONFIG | storage CONFIG VOLUME | health CAMERA_RUNTIME",
         )),
     }
 }
