@@ -53,6 +53,10 @@ documentation, commissioning and migration policy, actual decoded playback,
 and offline vision tests. The [source tests](../benchmarks/test_source.py)
 exercise intact and interrupted H.264, HEVC and H.264 RTP through the
 private socket, archive and independent playback checks.
+The [adapter tests](../benchmarks/test_adapter.py) use generated station messages,
+the Rust replay example and these same recorder checks. The optional
+[upstream comparisons](../benchmarks/adapters/README.md) run separately.
+CI requires neither a vendor library nor Node.
 The [export tests](../benchmarks/test_clip.py) compare compressed video and
 decoded pictures, then exercise incomplete, damaged and ambiguous MP4 files.
 The host checks use synthetic inputs in CI. They

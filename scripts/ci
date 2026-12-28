@@ -23,6 +23,9 @@ cargo build --locked -p argus-recorder --features archive
 export ARGUS_RECORDER="${CARGO_TARGET_DIR:-target}/debug/argus-recorder"
 "$python" -B benchmarks/test_ingest.py -v
 "$python" -B benchmarks/test_source.py -v
+cargo build --locked -p argus-ingest --example replay
+export REPLAY="${CARGO_TARGET_DIR:-target}/debug/examples/replay"
+"$python" -B benchmarks/test_adapter.py -v
 "$python" -B benchmarks/test_clip.py -v
 "$python" -B benchmarks/test_feed.py -v
 "$python" -B benchmarks/test_sessions.py -v

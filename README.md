@@ -3,13 +3,16 @@
 Argus is a local-first video intelligence project written in Rust. The recorder
 archives video from trusted local producers, checks playback and reports
 gaps on a per-camera timeline. Its Debian service is validated with synthetic
-feeds. There is no vendor adapter, inference service or web server yet.
+feeds. Rust code can process camera events and completed station transfers
+offline. Vendor login, live access, unattended network retrieval, production
+inference and a web server are still pending.
 
 - [Run an isolated Debian recorder](docs/debian.md) and check its storage and readiness.
 - [Inspect and import a completed MP4](docs/clip-import.md) on its own relative timeline.
 - [Consume verified pictures](docs/analysis.md) and resume unfinished analysis per camera.
 - [Choose a source format](docs/debian.md#picture-and-packet-inputs) and [inspect the VM loss tests](benchmarks/phase49.md).
 - [Compare camera integration paths](docs/camera-research.md) and outstanding device tests.
+- [Reproduce the Vivint and HomeBase 3 comparisons](benchmarks/adapters/README.md).
 
 ## Record and play a synthetic stream
 

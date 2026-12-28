@@ -2,8 +2,9 @@
 
 Research snapshot, December 2026. These are public device families and
 pinned upstream implementations. No real camera, account, private stream
-or alarm panel was used. **Argus has no vendor adapter yet.** Public
-implementation evidence alone cannot establish firmware support, access
+or alarm panel was used. [Native ingestion tests](../benchmarks/adapters/README.md)
+start with delivered messages and transfers. Vendor sessions and unattended
+network retrieval are still pending. Public code alone cannot establish firmware support, access
 rights, entitlement, or the ability to keep a stream running.
 
 ## Decide which sources can supply evidence
@@ -23,14 +24,45 @@ every gap. Report the reason when known, such as sleep, refusal, throttling
 or invalid timing. A successful login alone establishes none of these
 media capabilities.
 
+## Can a second reader coexist with vendor recording?
+
+Prefer one authorized camera-to-Argus feed when it leaves the existing
+recorder, official app and alarm untouched. Share compressed pictures inside
+Argus for the rolling buffer, playback and analysis. Keep Argus out of the
+vendor recording path. Even a direct local feed can still need an account or
+hub to start or renew it. An app that plays clips remotely cannot establish
+where those clips live.
+
+For later device qualification, compare the app and vendor event recordings
+with Argus absent, one reader present and that reader stopped. Check both
+cameras together, the start and end of each event, picture quality, stalls,
+reconnects and battery trend. Stop if official operation degrades. Separate
+established-stream continuity from cold start after losing vendor access.
+Simulate outages in an isolated lab. Never interrupt a monitored home for
+this check. Do not re-pair a camera or publish an endpoint automatically.
+
+With a stable powered feed, buffer a short history locally before committing
+an event. A sleeping camera cannot send its prior pictures retrospectively
+through a new live view. Query its separately recorded history where allowed.
+Without either source, the beginning of an event remains unknown.
+
 ## Vivint
 
+- Use [camera updates](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/vivintpy/devices/camera.py#L292-L311)
+  to prompt a history read. [VintLens](https://github.com/RobbieSanders/vintlens/blob/e9a47663408ba44ff67a1e060e3e48e862783a2e/plugins/vivint/src/vivint.ts#L504-L583)
+  shows a bounded panel history query and a separate permission check and
+  clip lookup. Revisit recent history on startup and after interruptions.
+  An unavailable listing, an empty page and a clip awaiting finalization have
+  different meanings. A bounded history can age out during a long outage.
+  Prove the usable window and actual download rights before relying on it.
 - [vivintpy's device mapping](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/vivintpy/devices/camera.py#L26-L46)
   names ODC350. Its [stream selection](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/vivintpy/devices/camera.py#L182-L245)
   depends on the advertised direct capability and actual type. It distinguishes
   high and standard definitions, local camera RTSP, panel access and external
   endpoints that can require TLS. A private IP does not establish reachability
-  from another LAN segment. Never put a credential-bearing URL in a process
+  from another LAN segment. In synthetic ODC350 records the upstream client
+  selected the camera for both resolutions only with direct access reported.
+  This checks route selection alone. Never put a credential-bearing URL in a process
   argument, environment dump or log.
 - The [MIT client](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/LICENSE) shows an authenticated account,
   [PubNub device updates and panel state](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/README.md#L21-L91) and
@@ -51,6 +83,14 @@ media capabilities.
 
 ## eufy
 
+- Identify the station and where *each camera* records. A
+  [T8170 on a T8030 with an SSD](https://github.com/mega-yfue/eufy-sdk/issues/710#issuecomment-7389834779)
+  reportedly delivered 589 H.265 pictures in about 6.4 seconds after a
+  storage-path correction. The [current path checks](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/src/transport/p2p/recording-download.ts#L155-L183)
+  cover internal and drive storage. Query the station archive, serialize
+  transfers per station and require a matching camera and finish signal.
+  Keep live wake-up independent of history. The [download matrix](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/docs/live-media.md#L374-L455)
+  documents a different HomeBase 2 path and lacks a standalone S340 download.
 - The [archived client](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/README.md#L4-L7)
   points to [eufy-sdk](https://github.com/mega-yfue/eufy-sdk/blob/f590e122f3f5400c18c30b42985f653be12d1fad/README.md#L26-L53).
   Check capabilities on each device. [Native camera RTSP](https://github.com/mega-yfue/eufy-sdk/blob/f590e122f3f5400c18c30b42985f653be12d1fad/docs/rtsp.md#L3-L15)
@@ -72,10 +112,20 @@ media capabilities.
   presets. [Detection settings](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/http/device.ts#L1206-L1220)
   distinguish human, vehicle and other motion. The device still needs to
   return the expected events and complete each advertised operation.
-- The S340 property table lacks the RTSP switch. An example
-  [HomeBase-dependent RTSP addition](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/http/device.ts#L1730-L1749)
-  targets a different model. A generic RTSP function in the library is
-  insufficient evidence for this camera.
+- The older property table lacks a switch. The newer
+  [SDK catalog](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/src/model/capabilities/things-catalog.generated.json)
+  includes T8170 under `nas_stream_switch` and `hb_connect_nas_switch`.
+  [Actual capability detection](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/src/model/capabilities/rtsp.ts#L296-L303)
+  requires device evidence. With synthetic paired and standalone T8170
+  records, the SDK reported RTSP when the stream switch was present, even
+  when off. It omitted RTSP for the same records without that field.
+  The [SDK's RTSP notes](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/docs/rtsp.md#L27-L44)
+  place the endpoint on the station when paired and on the camera when
+  standalone. They [report one publication per station and battery drain](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/docs/rtsp.md#L93-L108).
+  This limits the case for two continuous RTSP feeds. It does not establish a
+  universal firmware limit or rule out [concurrent P2P sessions](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/docs/live-media.md#L35-L55).
+  Check the actual topology and [battery budget](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/docs/live-media.md#L552-L568)
+  before considering sustained viewing. Keep any permitted streams private.
 - The [MIT library](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/package.json#L1-L30) implements
   [account access](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/eufysecurity.ts#L1199-L1220) and
   [station-controlled live sessions](https://github.com/bropat/eufy-security-client/blob/3bfef130bdcbff8f2f68286a5f63ec7e48177202/src/eufysecurity.ts#L1307-L1347).
