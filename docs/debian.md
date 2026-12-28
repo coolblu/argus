@@ -198,6 +198,10 @@ survives a service restart, then disappears on reboot. Coordinate lifetimes
 and remove a stale producer socket only when no producer owns it.
 The [media contract](../README.md#experimental-linux-archive) requires a
 stable time origin, supported cadence and decodable independent GOPs.
+Check the rate signaled by the encoded video as well as the container
+timestamps. The [archive verifier](../benchmarks/packet-reader.md)
+requires the decoder to report a matching rate. In particular a playable
+HEVC export with no encoded timing can leave an unknown interval.
 For the default 188-byte MPEG-TS packets, use a single picture per PES
 on a stable video PID. Include the
 length where possible. Keep the six-byte prefix in the first packet and

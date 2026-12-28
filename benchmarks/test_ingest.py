@@ -538,23 +538,56 @@ class Ingest(IngestFixture):
         history = sp.check_output([RECORDER, "history", self.camera, "0", "4000"], timeout=5)
         self.assertEqual(history, b"indexed 0..4000 ms\n")
 
+    def groups(self, rate, repeat):
+        movie = sp.check_output(FF + [
+            "-f", "lavfi", "-i", f"testsrc2=size=160x96:rate={rate}:duration=2",
+            "-threads", "1", "-c:v", "libx264", "-g", str(rate), "-sc_threshold", "0",
+            "-bf", "0", "-x264-params", f"repeat-headers={repeat}", "-movie_timescale",
+            "90000", "-video_track_timescale", "90000", "-movflags",
+            "+frag_keyframe+delay_moov+default_base_moof+skip_trailer", "-f", "mp4", "-",
+        ], timeout=10)
+        self.assertEqual(movie.count(b"moof"), 2)
+        split = movie.rindex(b"moof") - 4
+        return movie[:split], bytearray(movie[split:])
+
+    def test_warm_decoder_rechecks_the_track_clock_and_entire_sample_extent(self):
+        first, last = self.groups(10, 0)
+        init = first[:first.index(b"moof")-4]
+        changed = bytearray(init)
+        clock = init.index(b"mdhd") + 16
+        self.assertEqual(struct.unpack_from(">I", init, clock), (90000,))
+        struct.pack_into(">I", changed, clock, 45000)
+        # The last sample still decodes, but the table no longer describes
+        # the entire payload. A complete-looking suffix must not be ignored.
+        extra = last + b"\0"
+        size = last.index(b"mdat") - 4
+        struct.pack_into(">I", extra, size, len(extra)-size)
+        endpoint, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        endpoint.settimeout(10)
+        with (tempfile.TemporaryFile() as src,
+              sp.Popen([RECORDER, "decode-worker90k"], stdin=src, stdout=peer) as child,
+              endpoint, peer):
+            peer.close()
+
+            def inspect(data):
+                src.seek(0)
+                src.write(data)
+                src.truncate()
+                src.flush()
+                endpoint.sendall(b"\x02")
+                return struct.unpack_from("<QQ", endpoint.recv(22))
+
+            for damaged in (changed + last, init + extra):
+                self.assertEqual(inspect(first), (0, 90000))
+                self.assertEqual(inspect(damaged), (0, 0))
+                self.assertEqual(inspect(init + last), (90000, 180000))
+        self.assertEqual(child.returncode, 0)
+
     def test_in_band_rate_change_cannot_set_the_next_groups_duration(self):
         # The middle group supplies its own 15 fps sequence header. The final
         # one must use the 10 fps movie header again, even in a warm worker.
-        def groups(rate, repeat):
-            movie = sp.check_output(FF + [
-                "-f", "lavfi", "-i", f"testsrc2=size=160x96:rate={rate}:duration=2",
-                "-threads", "1", "-c:v", "libx264", "-g", str(rate), "-sc_threshold", "0",
-                "-bf", "0", "-x264-params", f"repeat-headers={repeat}", "-movie_timescale",
-                "90000", "-video_track_timescale", "90000", "-movflags",
-                "+frag_keyframe+delay_moov+default_base_moof+skip_trailer", "-f", "mp4", "-",
-            ], timeout=10)
-            self.assertEqual(movie.count(b"moof"), 2)
-            split = movie.rindex(b"moof") - 4
-            return movie[:split], bytearray(movie[split:])
-
-        first, last = groups(10, 0)
-        _, middle = groups(15, 1)
+        first, last = self.groups(10, 0)
+        _, middle = self.groups(15, 1)
         struct.pack_into(">I", last, last.index(b"mfhd")+8, 3)
         struct.pack_into(">Q", last, last.index(b"tfdt")+8, 180000)
         duration = last.index(b"tfhd")+12

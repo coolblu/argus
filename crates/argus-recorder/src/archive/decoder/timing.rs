@@ -1,19 +1,29 @@
-//! `FFmpeg` can infer a nominal duration even for the last sample of a
-//! damaged fragment. Check the declaration on the same immutable input.
+//! One fixed-cadence track run in the recorder's fragmented MP4 layout.
 use super::super::{MAX_BYTES, invalid};
+use ffmpeg_next::{Packet, Rational};
 use std::fs::File;
 use std::io::{self, BufReader, Read};
+use std::ops::Range;
+use std::os::unix::fs::FileExt;
 
-pub(super) struct Run {
+pub(super) struct Run<'a> {
     pub(super) track: u32,
+    pub(super) init: usize,
     start: u64,
-    duration: u64,
-    remaining: u32,
+    duration: u32,
+    pts: u64,
+    table: BufReader<&'a File>,
+    flags: u32,
+    default_size: u32,
+    offset: u64,
+    end: u64,
+    unsent: u32,
 }
 
-impl Run {
-    pub(super) fn read(file: &File) -> io::Result<Self> {
-        let mut left = u32::try_from(file.metadata()?.len())
+impl<'a> Run<'a> {
+    pub(super) fn read(file: &'a File) -> io::Result<Self> {
+        let end = file.metadata()?.len();
+        let mut left = u32::try_from(end)
             .ok()
             .filter(|&n| u64::from(n) <= MAX_BYTES)
             .ok_or_else(|| invalid("fragment too large"))?;
@@ -22,6 +32,7 @@ impl Run {
         input.seek_relative(i64::from(brand))?;
         let movie = take(&mut input, &mut left, *b"moov")?;
         let (mut defaults, origin) = movie_defaults(&mut input, movie)?;
+        let init = (brand + movie + 16) as usize;
 
         let mut moof = take(&mut input, &mut left, *b"moof")?;
         // default-base-is-moof, including the moof and mdat box headers.
@@ -50,32 +61,91 @@ impl Run {
         if track != 0 {
             return Err(invalid("expected one track run"));
         }
-        let (remaining, duration, bytes) = samples(&mut input, size, offset, &defaults)?;
-        if u64::from(take(&mut input, &mut left, *b"mdat")?) != bytes || left != 0 {
+        let (count, flags) = samples(&mut input, size, offset)?;
+        // Keep the cursor at the first sample entry. Positional reads let us
+        // feed packets without allocating a second table of offsets or sizes.
+        let mut header = [0; 8];
+        file.read_exact_at(&mut header, end - u64::from(left))?;
+        let bytes = take(&mut header.as_slice(), &mut left, *b"mdat")?;
+        if left != 0 || count > bytes {
             return Err(invalid("sample sizes differ from payload"));
         }
         Ok(Self {
             track: defaults.track,
+            init,
             start,
-            duration,
-            remaining,
+            duration: defaults.duration,
+            pts: start,
+            table: input,
+            flags,
+            default_size: defaults.size,
+            offset: end - u64::from(bytes),
+            end,
+            unsent: count,
         })
     }
 
-    pub(super) fn check(&mut self, duration: u64) -> io::Result<()> {
-        if self.duration != duration || self.remaining == 0 {
+    pub(super) fn packet(&mut self) -> io::Result<Option<Packet>> {
+        if self.unsent == 0 {
+            if self.offset != self.end {
+                return Err(invalid("unclaimed video bytes"));
+            }
+            return Ok(None);
+        }
+        if self.flags & 0x100 != 0 {
+            let duration = word(&mut self.table)?;
+            if self.pts != self.start && self.duration != duration {
+                return Err(invalid("inconsistent sample durations"));
+            }
+            self.duration = duration;
+        }
+        let size = if self.flags & 0x200 != 0 {
+            word(&mut self.table)?
+        } else {
+            self.default_size
+        };
+        if self.flags & 0x400 != 0 {
+            word(&mut self.table)?;
+        }
+        if size == 0 || u64::from(size) > self.end - self.offset {
+            return Err(invalid("invalid video sample size"));
+        }
+        if !crate::media::supported_step(self.duration.into()) {
+            return Err(invalid("expected contiguous fixed-rate video"));
+        }
+        let pts = i64::try_from(self.pts).map_err(|_| invalid("sample timestamp overflow"))?;
+        let mut packet = Packet::new(size as usize);
+        let data = packet
+            .data_mut()
+            .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+        self.table.get_ref().read_exact_at(data, self.offset)?;
+        packet.set_pts(Some(pts));
+        packet.set_dts(Some(pts));
+        packet.set_duration(self.duration.into());
+        self.offset += u64::from(size);
+        self.pts += u64::from(self.duration);
+        self.unsent -= 1;
+        Ok(Some(packet))
+    }
+
+    pub(super) fn check(&self, duration: u64, rate: Option<Rational>) -> io::Result<()> {
+        // Packet durations come from the container. Check the codec's own
+        // clock after decoding, including in-band changes to the sequence.
+        let rate = rate.ok_or_else(|| invalid("missing encoded frame rate"))?;
+        if u64::from(self.duration) != duration
+            || rate.numerator() <= 0
+            || rate.denominator() <= 0
+            || i64::from(rate.numerator()) * i64::from(self.duration)
+                != 90_000 * i64::from(rate.denominator())
+        {
             return Err(invalid("declared timing differs from decoded timing"));
         }
-        self.remaining -= 1;
         Ok(())
     }
 
-    pub(super) fn finish(self, first: u64) -> io::Result<()> {
-        if first != self.start {
-            return Err(invalid("declared start differs from decoded timing"));
-        }
-        if self.remaining != 0 {
-            return Err(invalid("missing decoded pictures"));
+    pub(super) fn finish(self, span: &Range<u64>) -> io::Result<()> {
+        if *span != (self.start..self.pts) {
+            return Err(invalid("decoded span differs from sample table"));
         }
         Ok(())
     }
@@ -244,12 +314,7 @@ impl Defaults {
     }
 }
 
-fn samples(
-    input: &mut impl Read,
-    size: u32,
-    offset: u32,
-    defaults: &Defaults,
-) -> io::Result<(u32, u64, u64)> {
+fn samples(input: &mut impl Read, size: u32, offset: u32) -> io::Result<(u32, u32)> {
     let flags = word(input)?;
     let count = word(input)?;
     let stride = 4 * (flags & 0x700).count_ones();
@@ -269,35 +334,5 @@ fn samples(
         word(input)?;
     }
 
-    let mut duration = defaults.duration;
-    let mut bytes = 0;
-    if stride == 0 {
-        bytes = u64::from(count) * u64::from(defaults.size);
-    } else {
-        for i in 0..count {
-            if flags & 0x100 != 0 {
-                let value = word(input)?;
-                if i != 0 && value != duration {
-                    return Err(invalid("inconsistent sample durations"));
-                }
-                duration = value;
-            }
-            let len = if flags & 0x200 != 0 {
-                word(input)?
-            } else {
-                defaults.size
-            };
-            if len == 0 {
-                return Err(invalid("empty sample"));
-            }
-            bytes += u64::from(len);
-            if flags & 0x400 != 0 {
-                word(input)?;
-            }
-        }
-    }
-    if duration == 0 || bytes == 0 {
-        return Err(invalid("missing sample timing or size"));
-    }
-    Ok((count, u64::from(duration), bytes))
+    Ok((count, flags))
 }

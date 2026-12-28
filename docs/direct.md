@@ -171,6 +171,8 @@ and the durable index. Backfill stays out of live health counters.
 A camera can reuse one recovery decoder process across a listing. Each
 fragment opens a fresh codec context. The process stays separate from live
 verification and exits when the listing ends or the connection closes.
+The encoded frame rate must corroborate the MP4 sample durations. A
+missing or conflicting rate gets `retry` and leaves coverage unconfirmed.
 A crash after publication can repeat a listing safely. Use `verify` to
 inspect current playback and gaps. Watch `recovery_unavailable` and
 `recovery_deferred` separately from live readiness.

@@ -49,13 +49,26 @@ class Recovery(IngestFixture):
         with closing(sqlite3.connect(self.camera / "archive/index.sqlite")) as db:
             return db.execute("SELECT count(*) FROM fragments").fetchone()[0]
 
-    def test_one_history_decoder_verifies_separate_recordings_in_a_listing(self):
-        # A camera setting change between recordings must start a fresh codec.
+    def hevc(self, timing):
         second = self.runtime / "changed.mp4"
         sp.run(FF + ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=2",
                      "-c:v", "libx265", "-threads", "1", "-bf", "0", "-g", "20",
-                     "-x265-params", "pools=none:frame-threads=1:log-level=error",
+                     "-x265-params", f"pools=none:frame-threads=1:log-level=error:vui-timing-info={int(timing)}",
                      "-video_track_timescale", "90000", second], check=True, timeout=15)
+        return second
+
+    def test_container_timing_alone_cannot_certify_a_recovered_clip(self):
+        clip = self.hevc(timing=False).read_bytes()
+        self.start(settings=self.settings)
+        session = self.scan()
+        self.assertEqual(self.offer(session, self.since, duration=2000, size=len(clip)), b"get\n")
+        session.write(clip)
+        self.assertEqual(session.readline(), b"retry\n")
+        self.assertEqual(self.count(), 0)
+
+    def test_one_history_decoder_verifies_separate_recordings_in_a_listing(self):
+        # A camera setting change between recordings must start a fresh codec.
+        second = self.hevc(timing=True)
         self.reference = self.reference[:40] + pictures(second, {})
         t = self.since
         self.start(settings=self.settings)

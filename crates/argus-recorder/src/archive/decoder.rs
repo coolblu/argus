@@ -6,7 +6,7 @@ use crate::{
     media::FrameClock,
     samples::{Motion, Preview, Target, readable_i420},
 };
-use ffmpeg_next::{self as av, Packet, codec, decoder, format, frame};
+use ffmpeg_next::{self as av, codec, decoder, format, frame};
 use rustix::net::{
     self, AddressFamily, SocketFlags, SocketType,
     sockopt::{self, Timeout},
@@ -90,12 +90,12 @@ impl Scene {
     }
 }
 
-fn decode(
-    path: &Path,
-    frame: &mut frame::Video,
-    mut observe: impl FnMut(&mut frame::Video, u64, bool) -> io::Result<()>,
-) -> Result<Range<u64>, Box<dyn std::error::Error>> {
-    let mut run = timing::Run::read(&File::open(path)?)?;
+struct Header {
+    bytes: Vec<u8>,
+    params: codec::Parameters,
+}
+
+fn discover(path: &Path, track: u32) -> Result<codec::Parameters, Box<dyn std::error::Error>> {
     let mut opts = av::Dictionary::new();
     opts.set("protocol_whitelist", "file");
     opts.set("format_whitelist", "mov");
@@ -104,39 +104,58 @@ fn decode(
     // to timing setup and still validate every packet below.
     opts.set("analyzeduration", "1");
     opts.set("fpsprobesize", "0");
-    let mut input = format::input_with_dictionary(path, opts)?;
+    let input = format::input_with_dictionary(path, opts)?;
     if input.nb_streams() != 1 {
         return Err("expected one track".into());
     }
     let stream = input.stream(0).ok_or("missing track")?;
-    if u32::try_from(stream.id())? != run.track {
+    if u32::try_from(stream.id())? != track {
         return Err("track ID mismatch".into());
     }
-    let clock = stream.time_base();
-    if clock != av::Rational(1, 90000) {
+    if stream.time_base() != av::Rational(1, 90000) {
         return Err("unexpected timescale".into());
     }
-    let mut ctx = codec::context::Context::from_parameters(stream.parameters())?.decoder();
-    ctx.set_packet_time_base(clock);
+    let params = stream.parameters();
+    if !matches!(params.id(), codec::Id::H264 | codec::Id::HEVC) {
+        return Err("unexpected video codec".into());
+    }
+    Ok(params.clone())
+}
+
+fn decode(
+    path: &Path,
+    cache: &mut Option<Header>,
+    frame: &mut frame::Video,
+    mut observe: impl FnMut(&mut frame::Video, u64, bool) -> io::Result<()>,
+) -> Result<Range<u64>, Box<dyn std::error::Error>> {
+    let file = File::open(path)?;
+    let mut run = timing::Run::read(&file)?;
+    // Discovery can decode the first H.264 picture. Reuse only a verified
+    // initialization with byte-identical ftyp and moov, never a codec context.
+    let mut bytes = Vec::new();
+    if run.init <= 64 * 1024 {
+        bytes.resize(run.init, 0);
+        file.read_exact_at(&mut bytes, 0)?;
+    }
+    let params = match cache.take() {
+        Some(header) if header.bytes == bytes => header.params,
+        _ => discover(path, run.track)?,
+    };
+    let mut ctx = codec::context::Context::from_parameters(params.clone())?.decoder();
+    ctx.set_packet_time_base(av::Rational(1, 90000));
     ctx.check(decoder::Check::CRC | decoder::Check::EXPLODE);
     ctx.set_threading(codec::threading::Config::count(1));
     let mut video = ctx.video()?;
     let mut timing = FrameClock::default();
     let mut first = true;
     loop {
-        let mut packet = Packet::empty();
-        let eof = match packet.read(&mut input) {
-            Ok(()) if !packet.is_corrupt() => {
-                video.send_packet(&packet)?;
-                false
-            }
-            Ok(()) => return Err("corrupt packet".into()),
-            Err(av::Error::Eof) => {
-                video.send_eof()?;
-                true
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let packet = run.packet()?;
+        let eof = packet.is_none();
+        if let Some(packet) = packet {
+            video.send_packet(&packet)?;
+        } else {
+            video.send_eof()?;
+        }
         loop {
             match video.receive_frame(frame) {
                 Ok(()) => {}
@@ -151,7 +170,7 @@ fn decode(
             }
             let pts = frame.pts().ok_or("missing pts")?.try_into()?;
             let duration = frame.packet().duration.try_into()?;
-            run.check(duration)?;
+            run.check(duration, video.frame_rate())?;
             timing.observe(pts, duration)?;
             observe(frame, pts, first)?;
             first = false;
@@ -161,8 +180,11 @@ fn decode(
         }
     }
     let span = timing.ticks()?;
-    run.finish(span.start)?;
+    run.finish(&span)?;
     i64::try_from(span.end)?;
+    if !bytes.is_empty() {
+        *cache = Some(Header { bytes, params });
+    }
     Ok(span)
 }
 
@@ -248,6 +270,7 @@ pub(super) fn review(input: &File, expected: &Range<u64>, ticks: bool) -> io::Re
     let path = format!("/proc/self/fd/{}", input.as_raw_fd());
     let actual = decode(
         Path::new(&path),
+        &mut None,
         &mut frame::Video::empty(),
         |frame, pts, first| selected.observe(frame, pts, first),
     )
@@ -376,6 +399,7 @@ pub(crate) fn worker(target: Option<&Path>, adaptive: bool) -> io::Result<()> {
     // exactly one outstanding request and its reply, never the video.
     let mut channel = File::from(io::stdout().as_fd().try_clone_to_owned()?);
     let mut frame = frame::Video::empty();
+    let mut header = None;
     let mut token = [0];
     while channel.read(&mut token)? != 0 {
         let mut scene = (token != [Request::Verify as u8]).then(Scene::default);
@@ -383,6 +407,7 @@ pub(crate) fn worker(target: Option<&Path>, adaptive: bool) -> io::Result<()> {
         let mut reply = [0; REPLY];
         let span = match decode(
             Path::new("/proc/self/fd/0"),
+            &mut header,
             &mut frame,
             |picture, pts, first| {
                 if let Some(summary) = &mut scene {

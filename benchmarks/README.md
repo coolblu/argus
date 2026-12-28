@@ -1,5 +1,7 @@
 # Reproduce the VM media experiments
 
+See [archive packet reads](packet-reader.md) for the Rust sample reader,
+frame-rate checks and the remaining cost of H.264 and HEVC decoding.
 See [compact recorder measurements](compact.md) for live memory, recovery
 and cold versus persistent verification with a restricted FFmpeg build.
 See [recording and recovery checks](recording-costs.md) for paired Rust
