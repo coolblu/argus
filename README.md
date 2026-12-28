@@ -199,6 +199,10 @@ camera and uses FFmpeg libraries for independent fragment decoding. Use
 Linux with procfs, a local filesystem supporting hard links and SQLite WAL,
 and a fresh camera directory.
 
+The [compact build experiment](benchmarks/compact.md) measures the memory
+and startup savings of linking a reduced FFmpeg into the recorder. It
+requires manual security updates. Normal builds use system libraries.
+
 ```sh
 cargo build --release --locked --features archive
 target/release/argus-recorder watch recordings/a1 /tmp/argus-cam1.sock --archive-fragments 30

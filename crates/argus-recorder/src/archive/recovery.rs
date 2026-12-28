@@ -126,6 +126,7 @@ impl<'a> History<'a> {
             done,
             started: Instant::now(),
         });
+        let mut decoder = None;
         loop {
             input.get_mut().started = Instant::now();
             let mut line = String::new();
@@ -170,7 +171,7 @@ impl<'a> History<'a> {
                 if self.covered(&span)? {
                     "covered"
                 } else {
-                    match self.publish(file, &span) {
+                    match self.publish(file, &span, &mut decoder) {
                         Ok(()) => "stored",
                         Err(e) => {
                             eprintln!("event=recovery_deferred kind={:?}", e.kind());
@@ -222,7 +223,12 @@ impl<'a> History<'a> {
         Ok(false)
     }
 
-    fn publish(&self, input: File, span: &Range<u64>) -> io::Result<()> {
+    fn publish(
+        &self,
+        input: File,
+        span: &Range<u64>,
+        decoder: &mut Option<Decoder>,
+    ) -> io::Result<()> {
         let stage = self.dir.join(".capture-watch");
         let temp = stage.join("recovery.part");
         // Only the current camera lock holder owns this unverified staging name.
@@ -235,7 +241,7 @@ impl<'a> History<'a> {
             .write(true)
             .create_new(true)
             .open(&temp)?;
-        let result = self.commit(input, span, &temp, file);
+        let result = self.commit(input, span, &temp, file, decoder);
         if result.is_err() {
             match fs::remove_file(&temp) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -251,6 +257,7 @@ impl<'a> History<'a> {
         span: &Range<u64>,
         temp: &Path,
         mut file: File,
+        idle: &mut Option<Decoder>,
     ) -> io::Result<()> {
         self.guard.repair_room(MAX_BYTES * 2)?;
         let status = crate::worker_command()?
@@ -277,7 +284,12 @@ impl<'a> History<'a> {
         let Some(Part::Init(init)) = pair(&mut file, &mut scratch)? else {
             return Err(invalid("missing recovery header"));
         };
-        let mut decoder = Decoder::new(None)?;
+        // Reuse the process within this listing, never the codec context.
+        // An interrupted staging write must retire its scratch file.
+        let mut decoder = match idle.take() {
+            Some(decoder) => decoder,
+            None => Decoder::new(None)?,
+        };
         let mut offset = init.len() as u64;
         let mut start = span.start;
         let mut verified = Vec::new();
@@ -310,6 +322,8 @@ impl<'a> History<'a> {
             index::insert(&tx, &f, times.start, times.end)?;
         }
         tx.commit().map_err(io::Error::other)?;
-        pending.seal(self.dir, None)
+        pending.seal(self.dir, None)?;
+        *idle = Some(decoder);
+        Ok(())
     }
 }

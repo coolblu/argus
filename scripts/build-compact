@@ -1,0 +1,37 @@
+#!/bin/sh
+# Private Debian amd64 build. Keep the host FFmpeg CLI and the normal Cargo
+# target separate so neither can accidentally pick up the reduced libraries.
+set -eu
+if [ "$#" -ne 1 ]; then
+    echo "Usage: $0 PATH/ffmpeg_7.1.5.orig.tar.xz" >&2
+    exit 2
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp -- "$1" "$work/source.tar.xz"
+(
+    cd "$work"
+    echo 'de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f  source.tar.xz' | sha256sum -c -
+    tar -xf source.tar.xz --strip-components=1
+    ./configure --prefix=/usr --disable-autodetect \
+        --disable-everything --disable-network --disable-doc --disable-debug \
+        --disable-programs --disable-avdevice --disable-avfilter \
+        --disable-swresample --disable-swscale --disable-postproc \
+        --enable-static --disable-shared --enable-pic --enable-protocol=file,pipe \
+        --enable-demuxer=mpegts,mov,h264,hevc --enable-muxer=mp4,segment \
+        --enable-decoder=h264,hevc --enable-parser=h264,hevc \
+        --enable-bsf=extract_extradata,h264_mp4toannexb,hevc_mp4toannexb
+    make -j"${CARGO_BUILD_JOBS:-2}"
+    make DESTDIR="$work/sdk" install
+)
+cd "$(dirname "$0")/.."
+export FFMPEG_DIR="$work/sdk/usr" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/compact"
+cargo build --offline --release --locked -p argus-recorder --features archive,ffmpeg-next/static
+binary="$CARGO_TARGET_DIR/release/argus-recorder"
+deps=$(readelf -d "$binary")
+case "$deps" in
+    *libavcodec.so*|*libavutil.so*|*libavformat.so*)
+        echo "Unexpected system media dependency in $binary" >&2
+        exit 1 ;;
+esac
+printf '%s\n' "$binary"

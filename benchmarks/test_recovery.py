@@ -7,7 +7,7 @@ import subprocess as sp
 import time
 import unittest
 
-from media import FF
+from media import FF, pictures
 from test_ingest import IngestFixture, UNIX
 from test_source import annex_b, records
 from test_clip import sample_positions
@@ -48,6 +48,29 @@ class Recovery(IngestFixture):
     def count(self):
         with closing(sqlite3.connect(self.camera / "archive/index.sqlite")) as db:
             return db.execute("SELECT count(*) FROM fragments").fetchone()[0]
+
+    def test_one_history_decoder_verifies_separate_recordings_in_a_listing(self):
+        # A camera setting change between recordings must start a fresh codec.
+        second = self.runtime / "changed.mp4"
+        sp.run(FF + ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=2",
+                     "-c:v", "libx265", "-threads", "1", "-bf", "0", "-g", "20",
+                     "-x265-params", "pools=none:frame-threads=1:log-level=error",
+                     "-video_track_timescale", "90000", second], check=True, timeout=15)
+        self.reference = self.reference[:40] + pictures(second, {})
+        t = self.since
+        self.start(settings=self.settings)
+        session = self.scan()
+        for start, duration, data in ((t, 4000, self.clip), (t+6000, 2000, second.read_bytes())):
+            self.assertEqual(self.offer(session, start, duration=duration, size=len(data)), b"get\n")
+            session.write(data)
+            self.assertEqual(session.readline(), b"stored\n")
+        session.write(b"end\n")
+        self.assert_no_commit()
+        self.stop()
+        self.assert_playback(t+8000, [(t, t+1000, 0), (t+1000, t+3000, 10),
+                                     (t+3000, t+4000, 30), (t+6000, t+8000, 40)],
+                             [f"unknown 0..{t} ms", f"unknown {t+4000}..{t+6000} ms"])
+        self.assertEqual(self.errors.count(b"decoder pid "), 1, self.errors)
 
     def test_live_fills_the_gap_before_the_download_finishes(self):
         t = self.since

@@ -1,5 +1,7 @@
 # Reproduce the VM media experiments
 
+See [compact recorder measurements](compact.md) for live memory, recovery
+and cold versus persistent verification with a restricted FFmpeg build.
 See [recording and recovery checks](recording-costs.md) for paired Rust
 builds, memory allocation budgets and bounded coverage checks.
 See [Phase 5.2](phase52.md) for direct home camera ingestion.
