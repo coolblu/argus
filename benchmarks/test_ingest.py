@@ -59,12 +59,15 @@ class IngestFixture(unittest.TestCase):
         self.listener.bind(str(self.runtime / "source.sock"))
         self.listener.listen()
 
-    def start(self, idle=10000, settings="", *, stdout=sp.DEVNULL, stderr=sp.PIPE):
+    def launch(self, idle=10000, settings="", *, stdout=sp.DEVNULL, stderr=sp.PIPE):
         self.config.write_text("volume_id=fixture\nreserve_mib=1\nmax_used_mib=1099511627776\n"
                                f"archive_fragments=2\nidle_ms={idle}\n{settings}")
         self.worker = sp.Popen([RECORDER, "serve", "alpha", self.config, self.camera.parent,
                                 self.runtime.parent], stdout=stdout, stderr=stderr)
         self.addCleanup(self.stop)
+
+    def start(self, idle=10000, settings="", *, stdout=sp.DEVNULL, stderr=sp.PIPE):
+        self.launch(idle, settings, stdout=stdout, stderr=stderr)
         self.connection = self.listener.accept()[0]
         self.addCleanup(self.connection.close)
 

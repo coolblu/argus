@@ -577,6 +577,16 @@ impl Decoder {
         Ok(replay)
     }
 
+    pub(super) fn verify_clip_part(&mut self, init: &[u8], body: &[u8]) -> io::Result<Range<u64>> {
+        self.file.rewind()?;
+        self.file.write_all(init)?;
+        self.file.write_all(body)?;
+        match self.check(Request::Verify)? {
+            Verdict::Verified(decoded, _) => Ok(decoded.span),
+            _ => Err(super::invalid("unverified recovery video")),
+        }
+    }
+
     pub(super) fn check(&mut self, request: Request) -> io::Result<Verdict> {
         // Keep the exact checked bytes until the worker replies, even on restart.
         let result = self.request(request);

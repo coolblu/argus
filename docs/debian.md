@@ -166,6 +166,7 @@ archive_fragments=60
 | `idle_ms` | Optional, 100–60,000. The default is 10,000. Set above normal GOP spacing and expected source stalls. |
 | `archive_fragments` | Optional, 1–3,600, default 60. A file with 60 two-second GOPs holds about two minutes. |
 | `source_clock` | Optional, `media` by default. Use `unix_ms` for a trusted [UTC mapping](#source-clocks) in a new camera directory. |
+| `recover_since_ms` | Optional, off by default. Fixed UTC go-live time in Unix milliseconds for [automatic recovery](direct.md#recovery). Requires `source_clock=unix_ms` and a trusted local history provider. |
 | `source_format` | Optional, `mpegts` by default. A producer with original picture or packet boundaries can use [`h264`, `hevc` or `rtp_h264`](#picture-and-packet-inputs). |
 
 Capture requires both space checks and 1,024 available inodes. The guard

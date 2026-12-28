@@ -34,7 +34,47 @@ fn ticks(value: i64, base: Rational) -> io::Result<i64> {
     i64::try_from(n / d).map_err(|_| invalid("timestamp overflow"))
 }
 
-pub(crate) fn read_clip(path: Option<&Path>) -> io::Result<FrameClock> {
+#[derive(Clone, Copy)]
+pub(crate) enum Export<'a> {
+    Inspect,
+    File(&'a Path),
+    Archive(i64),
+}
+
+fn output(
+    target: Export<'_>,
+    video: &format::stream::Stream<'_>,
+) -> io::Result<Option<format::context::Output>> {
+    Ok(match target {
+        Export::Archive(_) => Some(
+            super::output(
+                video.parameters(),
+                video.rate(),
+                video.avg_frame_rate(),
+                &super::Target::Archive,
+                0,
+            )?
+            .out,
+        ),
+        Export::Inspect => None,
+        Export::File(dest) => {
+            // A local file can keep its index at the end. Avoid a second pass
+            // moving every sample for progressive download.
+            let io = StreamIo::from_write_seek(File::create_new(dest)?)?;
+            let mut out = format::output_to_stream(io, None, Some("mp4"))?;
+            write_header(
+                &mut out,
+                video.parameters(),
+                video.rate(),
+                video.avg_frame_rate(),
+                av::Dictionary::new(),
+            )?;
+            Some(out)
+        }
+    })
+}
+
+pub(crate) fn read_clip(target: Export<'_>) -> io::Result<FrameClock> {
     let mut input = open()?;
     let mut tracks = input
         .streams()
@@ -54,7 +94,7 @@ pub(crate) fn read_clip(path: Option<&Path>) -> io::Result<FrameClock> {
     if count <= 0 {
         return Err(invalid("expected a finalized MP4 sample table"));
     }
-    if path.is_none() {
+    if matches!(target, Export::Inspect) {
         let rate = video.avg_frame_rate();
         writeln!(
             io::stdout().lock(),
@@ -63,22 +103,7 @@ pub(crate) fn read_clip(path: Option<&Path>) -> io::Result<FrameClock> {
             rate.denominator()
         )?;
     }
-    let mut movie = if let Some(dest) = path {
-        // A local file can keep its index at the end. Avoid a second pass
-        // moving every sample for progressive download.
-        let io = StreamIo::from_write_seek(File::create_new(dest)?)?;
-        let mut out = format::output_to_stream(io, None, Some("mp4"))?;
-        write_header(
-            &mut out,
-            video.parameters(),
-            video.rate(),
-            video.avg_frame_rate(),
-            av::Dictionary::new(),
-        )?;
-        Some(out)
-    } else {
-        None
-    };
+    let mut movie = output(target, &video)?;
     let mut origin = None;
     let mut seen = 0;
     let mut clock = FrameClock::default();
@@ -115,6 +140,12 @@ pub(crate) fn read_clip(path: Option<&Path>) -> io::Result<FrameClock> {
         let duration = ticks(packet.duration(), base)?;
         clock.observe(time.cast_unsigned(), duration.cast_unsigned())?;
         if let Some(dest) = &mut movie {
+            let time = match target {
+                Export::Archive(start) => start
+                    .checked_add(time)
+                    .ok_or_else(|| invalid("archive time overflow"))?,
+                _ => time,
+            };
             packet.set_pts(Some(time));
             packet.set_dts(Some(time));
             packet.set_duration(duration);

@@ -317,7 +317,7 @@ fn has_input(input: &UnixStream, idle: Duration, stop: &AtomicBool) -> io::Resul
 // A stalled producer can fill its listen queue. On Linux a nonblocking
 // Unix connect then returns EAGAIN, so the ordinary reconnect loop can run.
 #[cfg(target_os = "linux")]
-fn connect(path: &Path) -> io::Result<UnixStream> {
+pub(crate) fn connect(path: &Path) -> io::Result<UnixStream> {
     use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     let fd = net::socket_with(
         AddressFamily::UNIX,

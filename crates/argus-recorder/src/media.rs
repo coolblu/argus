@@ -28,7 +28,7 @@ pub(super) fn record(dir: &Path, input: impl Read) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn check_clip() -> io::Result<()> {
-    let bounds = crate::mux::read_clip(None)?.bounds()?;
+    let bounds = crate::mux::read_clip(crate::mux::Export::Inspect)?.bounds()?;
     writeln!(
         io::stdout().lock(),
         "packet_duration_ms={}",
@@ -44,7 +44,7 @@ pub(super) fn import_clip(dir: &Path) -> io::Result<()> {
     // each import on a private relative clock, never a live camera's clock.
     fs::DirBuilder::new().mode(0o700).create(dir)?;
     publish(&dir.canonicalize()?, |staging| {
-        crate::mux::read_clip(Some(&staging.join(crate::mux::CLIP))).map(Some)
+        crate::mux::read_clip(crate::mux::Export::File(&staging.join(crate::mux::CLIP))).map(Some)
     })
 }
 

@@ -61,6 +61,7 @@ pub(crate) struct Config {
     idle: Duration,
     fragments: usize,
     clock: SourceClock,
+    recover_since_ms: Option<u64>,
     source_format: Option<&'static str>,
 }
 
@@ -113,6 +114,16 @@ impl Config {
             None | Some("media") => SourceClock::Media,
             _ => return Err(bad("invalid source_clock")),
         };
+        let recover_since_ms = match fields.remove("recover_since_ms") {
+            None => None,
+            Some(s) if clock == SourceClock::UnixMs => Some(
+                s.parse::<u64>()
+                    .ok()
+                    .filter(|&ms| ms > 0 && ms <= i64::MAX.cast_unsigned() / 90)
+                    .ok_or_else(|| bad("invalid recovery boundary"))?,
+            ),
+            Some(_) => return Err(bad("recovery requires source_clock=unix_ms")),
+        };
         let source_format = match fields.remove("source_format") {
             None | Some("mpegts") => None,
             Some("h264") => Some("h264"),
@@ -130,6 +141,7 @@ impl Config {
             idle: Duration::from_millis(idle),
             fragments,
             clock,
+            recover_since_ms,
             source_format,
         })
     }
@@ -462,6 +474,15 @@ impl Monitor {
         self.config.clock
     }
 
+    pub(crate) fn recover_since_ms(&self) -> Option<u64> {
+        self.config.recover_since_ms
+    }
+
+    // A history download must never trip the live writer's refusal latch.
+    pub(crate) fn repair_room(&self, bytes: u64) -> io::Result<()> {
+        self.config.headroom(&fstatvfs(&self.volume)?, bytes, false)
+    }
+
     pub(crate) fn headroom(&self, bytes: u64) -> io::Result<()> {
         // Do not repeatedly reconnect when even one complete GOP cannot fit.
         let needed = bytes.max(self.refused.load(Ordering::Relaxed));
@@ -657,6 +678,7 @@ fn capacity_requires_writable_blocks_and_inodes() -> io::Result<()> {
         idle: Duration::from_secs(10),
         fragments: 60,
         clock: SourceClock::Media,
+        recover_since_ms: None,
         source_format: None,
     };
     let mut stat = fstatvfs(File::open(std::env::temp_dir())?)?;
@@ -696,6 +718,7 @@ fn retry_requires_space_for_a_complete_refused_fragment() -> io::Result<()> {
             idle: Duration::from_secs(10),
             fragments: 60,
             clock: SourceClock::Media,
+            recover_since_ms: None,
             source_format: None,
         },
     };

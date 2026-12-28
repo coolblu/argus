@@ -204,6 +204,12 @@ pub(super) fn admit(db: &Connection, f: &Fragment, start: u64, end: u64) -> io::
     // SQLite's change count excludes trigger side effects. Read the actual
     // row and covering range inside this one fragment's transaction.
     let tx = db.unchecked_transaction().map_err(io::Error::other)?;
+    let id = insert(&tx, f, start, end)?;
+    tx.commit().map_err(io::Error::other)?;
+    Ok(id)
+}
+
+pub(super) fn insert(tx: &Transaction<'_>, f: &Fragment, start: u64, end: u64) -> io::Result<u64> {
     let values = rusqlite::params![f.id, f.init, f.offset, f.len, f.crc, start, end];
     let inserted = tx
         .prepare_cached(
@@ -216,17 +222,14 @@ pub(super) fn admit(db: &Connection, f: &Fragment, start: u64, end: u64) -> io::
             "archive index did not insert the fragment",
         ));
     }
-    let id = tx
-        .prepare_cached(
-            "SELECT commit_id FROM fragments WHERE commit_id=last_insert_rowid()
+    tx.prepare_cached(
+        "SELECT commit_id FROM fragments WHERE commit_id=last_insert_rowid()
              AND (id,init,pos,len,crc,start90,end90)=(?1,?2,?3,?4,?5,?6,?7)
              AND (SELECT end90 FROM history_ranges WHERE start90<=?6
                   ORDER BY start90 DESC LIMIT 1)>=?7",
-        )
-        .and_then(|mut stmt| stmt.query_row(values, |r| r.get(0)))
-        .map_err(io::Error::other)?;
-    tx.commit().map_err(io::Error::other)?;
-    Ok(id)
+    )
+    .and_then(|mut stmt| stmt.query_row(values, |r| r.get(0)))
+    .map_err(io::Error::other)
 }
 
 pub(crate) fn migrate(dir: &Path) -> io::Result<()> {

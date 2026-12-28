@@ -3,8 +3,9 @@
 Research snapshot, December 2026. These are public device families and
 pinned upstream implementations. No real camera, account, private stream
 or alarm panel was used. [Native ingestion tests](../benchmarks/adapters/README.md)
-start with delivered messages and transfers. Vendor sessions and unattended
-network retrieval are still pending. Public code alone cannot establish firmware support, access
+start with delivered messages and transfers. The [direct worker](direct.md)
+can pull authorized local RTSP video. Its VM tests use simulated cameras and
+a simulated history provider. Vendor sign-in and clip retrieval remain pending. Public code alone cannot establish firmware support, access
 rights, entitlement, or the ability to keep a stream running.
 
 ## Decide which sources can supply evidence
@@ -82,6 +83,18 @@ Without either source, the beginning of an event remains unknown.
   and local notifications have different operators and guarantees.
 
 ## eufy
+
+- Test publication and recording mode separately. In the pinned
+  [SDK catalog](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/src/model/capabilities/things-catalog.generated.json),
+  T8170 appears under `nas_stream_switch`. It is absent from
+  `nas_select_video_type` and `device_continuous_recording_switch`.
+  The [mode control](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/src/model/capabilities/rtsp.ts#L250-L258)
+  depends on reported device state. The SDK warns of battery drain and
+  describes the app offering continuous mode on wired or attached cameras.
+  This is third-party evidence. A standalone T8170 on solar remains
+  unqualified for continuous recording. Ending a client session leaves a
+  [published endpoint](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/docs/rtsp.md#L31-L42)
+  published.
 
 - Identify the station and where *each camera* records. A
   [T8170 on a T8030 with an SSD](https://github.com/mega-yfue/eufy-sdk/issues/710#issuecomment-7389834779)

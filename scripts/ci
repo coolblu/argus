@@ -23,6 +23,10 @@ cargo build --locked -p argus-recorder --features archive
 export ARGUS_RECORDER="${CARGO_TARGET_DIR:-target}/debug/argus-recorder"
 "$python" -B benchmarks/test_ingest.py -v
 "$python" -B benchmarks/test_source.py -v
+cargo build --locked -p argus-ingest --features rtsp
+export ARGUS_INGEST="${CARGO_TARGET_DIR:-target}/debug/argus-ingest"
+"$python" -B benchmarks/test_direct.py -v
+"$python" -B benchmarks/test_recovery.py -v
 cargo build --locked -p argus-ingest --example replay
 export REPLAY="${CARGO_TARGET_DIR:-target}/debug/examples/replay"
 "$python" -B benchmarks/test_adapter.py -v

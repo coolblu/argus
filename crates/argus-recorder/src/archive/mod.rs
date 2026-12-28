@@ -4,6 +4,7 @@ mod analysis;
 mod decoder;
 mod feed;
 mod index;
+mod recovery;
 use crate::watch::service::Monitor;
 pub(crate) use analysis::Offer;
 pub(crate) use decoder::{Decoded, Pictures, worker};
@@ -723,6 +724,12 @@ pub(super) fn run(
         }
     });
     thread::scope(|scope| {
+        let (quit, done) = mpsc::channel::<()>();
+        if let Some(guard) = monitor
+            && let Some(since) = guard.recover_since_ms()
+        {
+            scope.spawn(move || recovery::follow(dir, source, guard, since, &done));
+        }
         let verifier = scope.spawn(move || {
             for job in rx {
                 if let Err(e) = worker.process(dir, &db, job, monitor, publisher.as_mut()) {
@@ -743,6 +750,7 @@ pub(super) fn run(
             monitor,
             pressure: AtomicUsize::new(0),
         });
+        drop(quit);
         drop(tx);
         verifier
             .join()
@@ -991,24 +999,17 @@ fn review(dir: &Path, db: &Connection, window: &Range<u64>, units: Units) -> io:
     decoder::review(&input, window, units == Units::Ticks)
 }
 
-fn media_window(
-    dir: &Path,
-    db: &Connection,
-    window: Range<u64>,
-    units: Units,
-    mut decoder: Option<&mut Decoder>,
-) -> io::Result<()> {
+fn snapshot(db: &Connection, end: u64) -> io::Result<([u64; 4], u64, u64)> {
     // A live recorder can append faster than a scrub decodes. Freeze its
     // upper key and maximum lookback together, before reading any media.
-    let lo = window.start;
-    let (until, longest, through): ([u64; 4], u64, u64) = db
+    Ok(db
         .prepare_cached(
             "SELECT start90,end90,id,pos,(SELECT max(end90-start90) FROM fragments),
                (SELECT max(commit_id) FROM fragments)
          FROM fragments WHERE start90 < ?1 ORDER BY start90 DESC,end90 DESC,id DESC,pos DESC LIMIT 1",
         )
         .map_err(io::Error::other)?
-        .query_row([window.end], |row| {
+        .query_row([end], |row| {
             Ok((
                 [row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?],
                 row.get(4)?,
@@ -1017,7 +1018,18 @@ fn media_window(
         })
         .optional()
         .map_err(io::Error::other)?
-        .unwrap_or(([0; 4], 0, 0));
+        .unwrap_or(([0; 4], 0, 0)))
+}
+
+fn media_window(
+    dir: &Path,
+    db: &Connection,
+    window: Range<u64>,
+    units: Units,
+    mut decoder: Option<&mut Decoder>,
+) -> io::Result<()> {
+    let lo = window.start;
+    let (until, longest, through) = snapshot(db, window.end)?;
     let mut after = [lo.saturating_sub(longest), 0, 0, 0];
     let mut spans: Vec<Range<u64>> = Vec::new();
     let mut damaged = false;

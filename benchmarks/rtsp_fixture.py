@@ -1,4 +1,4 @@
-"""Single-session loopback RTSP peer for FFmpeg. No accounts or external hosts."""
+"""Single-session loopback RTSP peer. No accounts or external hosts."""
 
 from concurrent.futures import ThreadPoolExecutor
 import re
@@ -31,8 +31,6 @@ def generate(path, *, size="160x96", fps=10, duration=4.2, crf=23):
 def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, loss=None, fps=10,
          offer_audio=False):
     host = "127.0.0.1"
-    # Cross both the RTP sequence and media clock wrap in a few pictures.
-    seq, clock = 65525, 0xffff0000
     with (socket.socket() as endpoint, socket.socket(type=socket.SOCK_DGRAM) as udp,
           ThreadPoolExecutor(max_workers=1) as pool):
         endpoint.settimeout(8)
@@ -52,66 +50,89 @@ def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, l
             # demuxer can release a complete picture one frame earlier.
             "-omit_video_pes_length", "0", "-f", "mpegts", "pipe:1",
         ], stdout=sink, stderr=sp.PIPE, timeout=15)
-        peer, _ = endpoint.accept()
-        with peer, peer.makefile("rb") as request:
-            peer.settimeout(6)
-            for method in ("OPTIONS", "DESCRIBE", "SETUP", "PLAY"):
-                line = request.readline()
-                if line.startswith(b"SETUP ") and not line.startswith(f"SETUP {url}/trackID=0 ".encode()):
-                    raise ValueError("video-only client requested another track")
-                if not line.startswith((method + " ").encode()):
-                    raise ValueError("unexpected RTSP request")
-                headers = {}
-                while row := request.readline().strip():
-                    key, value = row.decode().split(":", 1)
-                    headers[key.lower()] = value.strip()
-                denied = expired and method == "DESCRIBE"
-                code = "401 Unauthorized" if denied else "200 OK"
-                reply = f"RTSP/1.0 {code}\r\nCSeq: {headers['cseq']}\r\n"
-                body = ""
-                if denied:
-                    peer.sendall((reply + "\r\n").encode())
-                    return client.result()
-                if method == "OPTIONS":
-                    reply += "Public: OPTIONS,DESCRIBE,SETUP,PLAY,TEARDOWN\r\n"
-                elif method == "DESCRIBE":
-                    body = ("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Argus\r\n"
-                            "c=IN IP4 127.0.0.1\r\nt=0 0\r\n")
-                    if offer_audio:
-                        body += ("m=audio 0 RTP/AVP 97\r\na=rtpmap:97 opus/48000/2\r\n"
-                                 "a=control:trackID=1\r\n")
-                    body += ("m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
-                             "a=fmtp:96 packetization-mode=1\r\na=control:trackID=0\r\n")
-                    reply += (f"Content-Base: {url}/\r\nContent-Type: application/sdp\r\n"
-                              f"Content-Length: {len(body)}\r\n")
-                elif method == "SETUP":
-                    spec = headers["transport"]
-                    if transport == "udp":
-                        port = int(re.search(r"client_port=(\d+)", spec)[1])
-                        outbound = udp.getsockname()[1]
-                        spec += f";server_port={outbound}-{outbound+1}"
-                    elif "interleaved=0-1" not in spec:
-                        raise ValueError("expected interleaved RTSP")
-                    reply += f"Transport: {spec}\r\nSession: 197612\r\n"
-                else:
-                    reply += ("Session: 197612\r\nRange: npt=0-\r\n"
-                              f"RTP-Info: url={url}/trackID=0;seq={seq};rtptime={clock}\r\n")
-                peer.sendall((reply + "\r\n" + body).encode())
-            for i, nals in enumerate(frames):
-                timestamp = (clock + i * 90000 // fps + (shift if i >= 5 else 0)) & 0xffffffff
-                for n, nal in enumerate(nals):
-                    marker = 128 if n == len(nals) - 1 else 0
-                    packet = struct.pack("!BBHII", 128, 96 | marker, seq, timestamp, 49374) + nal
-                    seq = (seq + 1) & 0xffff
-                    if i == loss:
-                        continue
-                    if transport == "tcp":
-                        peer.sendall(struct.pack("!BBH", 36, 0, len(packet)) + packet)
-                    else:
-                        udp.sendto(packet, (host, port))
-            if transport == "udp":
-                return client.result()
-            if len(frames) == 40:
-                peer.sendall(struct.pack("!BBHBBHI", 36, 1, 8, 129, 203, 1, 49374))
-            peer.shutdown(socket.SHUT_WR)
+        serve(endpoint, url, frames, transport=transport, udp=udp, client=client,
+              expired=expired, shift=shift, loss=loss, fps=fps, offer_audio=offer_audio)
         return client.result()
+
+
+def serve(endpoint, url, frames, *, transport="tcp", udp=None, client=None, expired=False,
+          shift=0, loss=None, fps=10, offer_audio=True, epoch=None, codec="H264", wait_teardown=False):
+    host = "127.0.0.1"
+    # Cross both the RTP sequence and media clock wrap in a few pictures.
+    seq, clock = 65525, 0xffff0000
+    peer, _ = endpoint.accept()
+    with peer, peer.makefile("rb") as request:
+        peer.settimeout(6)
+        methods = ["DESCRIBE", "SETUP", "PLAY"]
+        if client:
+            methods.insert(0, "OPTIONS")
+        for method in methods:
+            line = request.readline()
+            if line.startswith(b"SETUP ") and not line.startswith(f"SETUP {url}/trackID=0 ".encode()):
+                raise ValueError("video-only client requested another track")
+            if not line.startswith((method + " ").encode()):
+                raise ValueError("unexpected RTSP request")
+            headers = {}
+            while row := request.readline().strip():
+                key, value = row.decode().split(":", 1)
+                headers[key.lower()] = value.strip()
+            denied = expired and method == "DESCRIBE"
+            code = "401 Unauthorized" if denied else "200 OK"
+            reply = f"RTSP/1.0 {code}\r\nCSeq: {headers['cseq']}\r\n"
+            body = ""
+            if denied:
+                peer.sendall((reply + "\r\n").encode())
+                return
+            if method == "OPTIONS":
+                reply += "Public: OPTIONS,DESCRIBE,SETUP,PLAY,TEARDOWN\r\n"
+            elif method == "DESCRIBE":
+                body = ("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Argus\r\n"
+                        "c=IN IP4 127.0.0.1\r\nt=0 0\r\n")
+                if offer_audio:
+                    body += ("m=audio 0 RTP/AVP 97\r\na=rtpmap:97 opus/48000/2\r\n"
+                             "a=control:trackID=1\r\n")
+                body += f"m=video 0 RTP/AVP 96\r\na=rtpmap:96 {codec}/90000\r\n"
+                if codec == "H264":
+                    body += "a=fmtp:96 packetization-mode=1\r\n"
+                body += "a=control:trackID=0\r\n"
+                reply += (f"Content-Base: {url}/\r\nContent-Type: application/sdp\r\n"
+                          f"Content-Length: {len(body)}\r\n")
+            elif method == "SETUP":
+                spec = headers["transport"]
+                if transport == "udp":
+                    port = int(re.search(r"client_port=(\d+)", spec)[1])
+                    outbound = udp.getsockname()[1]
+                    spec += f";server_port={outbound}-{outbound+1}"
+                elif "interleaved=0-1" not in spec:
+                    raise ValueError("expected interleaved RTSP")
+                reply += f"Transport: {spec}\r\nSession: 197612\r\n"
+            else:
+                reply += ("Session: 197612\r\nRange: npt=0-\r\n"
+                          f"RTP-Info: url={url}/trackID=0;seq={seq};rtptime={clock}\r\n")
+            peer.sendall((reply + "\r\n" + body).encode())
+        for i, nals in enumerate(frames):
+            timestamp = (clock + i * 90000 // fps + (shift if i >= 5 else 0)) & 0xffffffff
+            if epoch is not None and i == 5:
+                # Sender report arrives halfway through the first GOP.
+                report = struct.pack("!BBHIIIIII", 128, 200, 6, 49374,
+                                     2208988800 + epoch // 1000, 1 << 31, timestamp, 25, 10040)
+                peer.sendall(struct.pack("!BBH", 36, 1, len(report)) + report)
+            for n, nal in enumerate(nals):
+                marker = 128 if n == len(nals) - 1 else 0
+                packet = struct.pack("!BBHII", 128, 96 | marker, seq, timestamp, 49374) + nal
+                seq = (seq + 1) & 0xffff
+                if i == loss:
+                    continue
+                if transport == "tcp":
+                    peer.sendall(struct.pack("!BBH", 36, 0, len(packet)) + packet)
+                else:
+                    udp.sendto(packet, (host, port))
+        if transport == "udp":
+            return client.result()
+        if wait_teardown:
+            if not request.readline().startswith(b"TEARDOWN "):
+                raise ValueError("client abandoned an active RTSP session")
+            return
+        if len(frames) == 40:
+            peer.sendall(struct.pack("!BBHBBHI", 36, 1, 8, 129, 203, 1, 49374))
+        peer.shutdown(socket.SHUT_WR)

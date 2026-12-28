@@ -53,6 +53,9 @@ documentation, commissioning and migration policy, actual decoded playback,
 and offline vision tests. The [source tests](../benchmarks/test_source.py)
 exercise intact and interrupted H.264, HEVC and H.264 RTP through the
 private socket, archive and independent playback checks.
+The [direct tests](../benchmarks/test_direct.py) exercise the optional
+Rust RTSP client and the [recovery tests](../benchmarks/test_recovery.py)
+supply finalized recordings over a synthetic private history socket.
 The [adapter tests](../benchmarks/test_adapter.py) use generated station messages,
 the Rust replay example and these same recorder checks. The optional
 [upstream comparisons](../benchmarks/adapters/README.md) run separately.

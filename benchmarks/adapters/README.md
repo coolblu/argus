@@ -1,8 +1,8 @@
 # Offline camera ingestion comparisons
 
 The [Rust library](../../crates/argus-ingest/src/lib.rs) processes already delivered
-camera metadata and clear video. It cannot sign in, wake cameras, open vendor
-feeds or download clips yet. [Camera qualification](../../docs/camera-research.md)
+camera metadata and clear video. The optional [direct worker](../../docs/direct.md)
+is measured separately. Vendor authentication and device archives remain unqualified. [Camera qualification](../../docs/camera-research.md)
 covers the separate checks for direct access and independent vendor recording.
 
 ## Results

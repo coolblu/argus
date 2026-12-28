@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 mod export;
 #[cfg(target_os = "linux")]
-pub(super) use export::read_clip;
+pub(super) use export::{Export, read_clip};
 mod rtp;
 mod transport;
 mod units;
@@ -225,6 +225,15 @@ pub(super) fn run(args: &[String]) -> io::Result<()> {
                 .map_err(io::Error::other)?
                 .as_nanos();
             (Target::Segments { interval, prefix }, 0)
+        }
+        #[cfg(target_os = "linux")]
+        [mode, start] if mode == "recover" => {
+            let time = start
+                .parse::<i64>()
+                .ok()
+                .filter(|t| *t >= 0)
+                .ok_or_else(|| invalid("invalid clip clock"))?;
+            return read_clip(Export::Archive(time)).map(drop);
         }
         [ms] => (Target::Archive, epoch(ms)?),
         [ms, format] => return units::record(format, epoch(ms)?),

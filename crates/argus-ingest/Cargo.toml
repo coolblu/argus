@@ -7,6 +7,17 @@ publish.workspace = true
 [dependencies]
 rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 serde_json = "1"
+retina = { version = "0.4.22", optional = true }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1", features = ["rt", "time", "net", "io-util", "macros"], optional = true }
+url = { version = "2", optional = true }
+
+[features]
+rtsp = ["dep:retina", "dep:futures", "dep:tokio", "dep:url"]
+
+[[bin]]
+name = "argus-ingest"
+required-features = ["rtsp"]
 
 [lints]
 workspace = true
