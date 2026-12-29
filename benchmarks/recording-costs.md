@@ -95,7 +95,7 @@ and pixel checksums. No verification queue filled.
 On the slowest updated fragment the service reported 37 µs in the
 queue, 7,664 µs reading and staging, 195,021 µs in the decoder and
 763 µs in the index. The 5,446 µs media sync preceded the measured
-203,487 µs. The [shutdown summary](../docs/debian.md) keeps the
+203,487 µs. The [shutdown summary](../docs/operations.md#interpret-health) keeps the
 breakdown for the same fragment even if another fragment spent longer
 in the queue. Whole-service CPU and memory varied between comparisons.
 These runs are too short to size the home machine.

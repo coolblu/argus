@@ -1,16 +1,17 @@
 # Recorder operations
 
-Use these procedures after [installing the Debian recorder](debian.md).
-Check each camera separately. A running service alone cannot tell you
-whether recent video was verified.
+Check each [camera worker](service.md) separately. A running process alone
+cannot tell you whether recent video was verified. The systemd examples
+use the [Debian package](debian.md). For a source build, use your own
+recorder binary, runtime directory and supervisor.
 
 [Health](#interpret-health) · [Shutdown](#operate-stop-and-roll-back) ·
 [Archive migration](#upgrade-a-millisecond-archive) · [Storage moves](#move-to-a-different-disk)
 
 ## Interpret health
 
-For an instance named `front`, check the unit and then ask the recorder
-about the current connection.
+Run `argus-recorder health` with the camera's runtime directory. For a
+packaged instance named `front`, also check the unit.
 
 ```sh
 sudo systemctl status argus-recorder@front.service
@@ -90,7 +91,7 @@ A genuinely damaged group can remain pending across restarts.
 
 ### Resource limits
 
-Each template instance gets its own process, write path and cgroup.
+Each packaged systemd instance gets its own process, write path and cgroup.
 Instances share a Unix identity and disk. They are one trust domain.
 FFmpeg and the decoder stay inside that instance. The unit prioritizes
 CPU and I/O, uses a 512 MiB memory high threshold and a 768 MiB cap.
@@ -117,29 +118,31 @@ load and check storage latency before restarting the recorder.
 
 ### Stop or replace a build
 
-Enable only tested instances with `systemctl enable --now`. Drain the
-source, then `systemctl stop` each instance. SIGTERM goes to the
-supervisor first. Its drain is bounded by the service's 90-second
-stop deadline. Check exit status, pending files and playback. Record
-downtime as unknown and arrange independent recording during maintenance.
+Keep independent recording available during maintenance. Drain the
+sources and stop every worker using the build. Check exit status, pending
+files and playback. Record downtime as unknown. Back up the **whole**
+stopped archive and settings before replacing the executable.
 
-Before replacing the package, stop all instances and any manually
-launched workers. The package manager blocks replacement of active
-template services. Back up the **whole** stopped archive and settings.
-For rollback use `sudo apt install --allow-downgrades "$previous_deb"`
-with an approved prior build after verifying its digest and schema
-compatibility. Restore matching configuration and the [correct archive
-snapshot](#upgrade-a-millisecond-archive). Start one instance,
-verify old footage, gaps and new commits, then resume the rest.
-Disable instances before removal. Keep recordings and service identity
-until intentional decommissioning.
+- **Source build** — [Signal each supervisor](service.md#stop-the-worker)
+  and wait for it to exit. Keep the previous executable and matching
+  libraries available for rollback.
+- **Packaged service** — Use `systemctl stop` for each instance. The unit
+  signals the supervisor first and allows 90 seconds to stop. The package
+  manager blocks replacement of active template services. To reinstall an
+  approved prior package, verify its digest and schema compatibility before
+  running `sudo apt install --allow-downgrades "$previous_deb"`.
+
+For rollback, restore matching configuration and the [correct archive
+snapshot](#upgrade-a-millisecond-archive). Start one instance, verify old
+footage, gaps and new commits, then resume the rest. Enable automatic
+startup only for tested instances. Disable it before removal. Keep
+recordings and service identity until intentional decommissioning.
 
 ## Upgrade a millisecond archive
 
-Fresh cameras need no conversion. Drain **all** recorder instances before
-replacing the Debian package. The package refuses replacement while any
-instance is active. Then convert and validate each stopped camera separately.
-Keep independent recording available throughout maintenance.
+Fresh cameras need no conversion. Follow the [shutdown procedure](#stop-or-replace-a-build)
+before replacing a build, then convert and validate each stopped camera
+separately.
 
 1. Stop the source, service, readers and analysis workers. Prevent
    automatic restarts. Record the clock domain, the old revision, original

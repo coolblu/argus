@@ -27,7 +27,8 @@ Try all three commands on the [first recording](getting-started.md).
 Each should report the same gap, `unknown 4000..5000 ms`.
 
 ```sh
-recorder=./target/release/argus-recorder
+target=${CARGO_TARGET_DIR:-target}
+recorder=$target/release/argus-recorder
 camera=./recordings/smoke/fixture
 "$recorder" history "$camera" 0 9000
 "$recorder" coverage "$camera" 0 9000
@@ -100,7 +101,8 @@ on the socket before running `watch`.
 
 ```sh
 cargo build --release --locked -p argus-recorder --features archive
-target/release/argus-recorder watch recordings/a1 \
+target=${CARGO_TARGET_DIR:-target}
+"$target/release/argus-recorder" watch recordings/a1 \
   "$XDG_RUNTIME_DIR/argus-cam1.sock" --archive-fragments 30
 ```
 

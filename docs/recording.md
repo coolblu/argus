@@ -9,7 +9,7 @@ test of the service and viewer, use the [nine-second walkthrough](getting-starte
 | [`demo`](#record-and-play-a-synthetic-stream) | Two MP4 clips with a simulated disconnect. |
 | [`record`](#capture-another-test-stream) | One MP4 from a finite stream on stdin. |
 | [`watch`](#continuous-recording-on-linux) | Indexed clips from a local source. [Archive mode](archive.md#record-an-archive) groups fragments in a file. |
-| [`serve`](debian.md) | A per-camera archive with health reporting for a managed service. |
+| [`serve`](service.md) | A per-camera archive with health reporting. |
 
 ## Record and play a synthetic stream
 
@@ -52,10 +52,12 @@ For example, to send a paced stream through a real pipe, run
 
 ```sh
 cargo build --locked -p argus-recorder
+target=${CARGO_TARGET_DIR:-target}
+recorder=$target/debug/argus-recorder
 ffmpeg -v error -re -f lavfi -i testsrc2=size=640x360:rate=10:duration=4 \
   -c:v libx264 -bf 0 -g 10 -mpegts_copyts 1 -f mpegts pipe:1 |
-  target/debug/argus-recorder record recordings/second-camera
-target/debug/argus-recorder verify recordings/second-camera 0 4000
+  "$recorder" record recordings/second-camera
+"$recorder" verify recordings/second-camera 0 4000
 ```
 
 An isolated Rust worker uses libavformat to copy compressed video into MP4.
@@ -77,11 +79,15 @@ decode is an offline integrity check for trusted test inputs.
 Run a synthetic end-to-end example with Python 3.11+, FFmpeg with libx264
 and libx265, and a local filesystem that supports hard links and locking.
 It starts three sources, checks the index and compares the decoded video
-with the originals before removing the temporary files.
+with the originals before removing the temporary files. Keep `archive`
+enabled so the same executable can still read your first recording.
 
 ```sh
-cargo build --release --locked -p argus-recorder
-python3 -B benchmarks/watch.py --seconds 12 --counts 1 1 1
+cargo build --release --locked -p argus-recorder --features archive
+target=${CARGO_TARGET_DIR:-target}
+recorder=$target/release/argus-recorder
+python3 -B benchmarks/watch.py --binary "$recorder" \
+  --directory "$target" --seconds 12 --counts 1 1 1
 ```
 
 For a persistent recording, run one worker per source. A trusted local
@@ -91,13 +97,19 @@ in a private runtime directory. Prefer a single video-only program. Buffered
 audio before the first keyframe can [exhaust stream discovery](../benchmarks/phase47.md#video-only-ingest).
 
 ```sh
-target/release/argus-recorder watch recordings/cam1 \
-  "$XDG_RUNTIME_DIR/argus-cam1.sock"
-# In another terminal
-target/release/argus-recorder coverage recordings/cam1 0 10000
-# After stopping the worker, to retry pending verification manually
-target/release/argus-recorder recover recordings/cam1
+"$recorder" watch recordings/cam1 "$XDG_RUNTIME_DIR/argus-cam1.sock"
 ```
+
+In another terminal, select the same build to check coverage.
+
+```sh
+target=${CARGO_TARGET_DIR:-target}
+recorder=$target/release/argus-recorder
+"$recorder" coverage recordings/cam1 0 10000
+```
+
+After [stopping the worker](#load-and-shutdown), use
+`"$recorder" recover recordings/cam1` to retry pending verification.
 
 ### Timing and segment boundaries
 

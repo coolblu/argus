@@ -1,6 +1,6 @@
 # Source formats and clocks
 
-A local producer supplies video to a [Debian recorder instance](debian.md).
+A local producer supplies video to a [Linux camera worker](service.md).
 Choose the format that preserves the original picture boundaries and
 timestamps. Keep a single source clock for each camera directory.
 
@@ -10,12 +10,16 @@ timestamps. Keep a single source clock for each camera directory.
 ## Supply an ongoing source
 
 Choose a new camera ID and private recording directory for a qualified
-source. For an instance named `front`, a trusted producer must listen on
-`/run/argus/front/source.sock`, accept reconnects and send the configured
-format. It owns cleanup of that path. The recorder owns `health.sock` and the optional local
-[`analysis.sock`](analysis.md). The private runtime directory
-survives a service restart, then disappears on reboot. Coordinate lifetimes
-and remove a stale producer socket only when no producer owns it.
+source. For an instance named `front`, a trusted producer listens on
+`front/source.sock` under the runtime root passed to `serve`. It accepts
+reconnects, sends the configured format and owns cleanup of that path.
+The recorder owns `health.sock` and the optional local [`analysis.sock`](analysis.md).
+
+The [packaged service](debian.md) uses `/run/argus/front` for this example.
+That private runtime directory survives a service restart and disappears
+on reboot. Coordinate lifetimes and remove a stale producer socket only
+when no producer owns it.
+
 The [media contract](recording.md#timing-and-segment-boundaries) requires a
 stable time origin, supported cadence and decodable independent GOPs.
 Check the rate signaled by the encoded video as well as the container
@@ -40,7 +44,7 @@ A new length attached to previously damaged bytes cannot reveal the loss.
 
 ### Investigate transport errors
 
-If the journal reports a transport error, check the affected interval
+If the recorder logs a transport error, check the affected interval
 with `argus-recorder verify DIR --ticks90k START END`. Use [the camera's
 own clock](#source-clocks) for both endpoints.
 The service can start a separate file at a later clean keyframe on the
@@ -48,6 +52,8 @@ same clock. It can report the earlier damage again when the connection
 closes. With no reliable earlier timestamp, reconnect using a trusted
 origin. A healthy service tells you that it can receive new footage.
 It cannot establish continuity of the preceding recording.
+
+For the packaged systemd service, inspect the unit, logs and archive.
 
 ```sh
 sudo systemctl status argus-recorder@front.service
@@ -64,8 +70,9 @@ checks.
 `serve` accepts one video track per connection. Select the format in
 that camera's configuration. The [instance override](#source-clocks)
 lets cameras share storage settings while using different inputs.
-The recorder has no access to the camera network. A trusted local producer
-must establish the source identity, obtain authorized video and supply
+The packaged unit isolates the recorder from the network. Apply the same
+restriction under other supervisors. A trusted local producer must
+establish the source identity, obtain authorized video and supply
 timing before it writes to `source.sock`. Keep preview frames, synthesized
 slates, audio, other cameras and credentials off this socket.
 
@@ -185,9 +192,13 @@ local tick 31. Rounding each session to milliseconds can invent gaps
 and overlaps. Recompute from the source clock on every connection.
 See the [reconnect experiment](../benchmarks/phase48.md#mapping-a-reconnecting-source).
 
-The template normally shares one configuration. For a timed camera
-named `front`, create a complete `/etc/argus/front.conf` with the same
-volume settings and permissions, and set `source_clock=unix_ms` in it.
+Pass a separate configuration path to `serve` for each camera that needs
+a different clock. Run `argus-recorder check-config PATH` before switching
+to a new configuration and use a fresh camera directory.
+
+The packaged systemd template shares one configuration by default.
+For a timed camera named `front`, create a complete `/etc/argus/front.conf`
+with the same volume settings and permissions. Set `source_clock=unix_ms`.
 Run `sudo -u argus argus-recorder check-config /etc/argus/front.conf`.
 With the instance stopped and a fresh volume directory for `front`,
 use `sudo systemctl edit argus-recorder@front.service` to apply this

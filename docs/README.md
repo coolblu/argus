@@ -19,8 +19,9 @@ viewer. You can leave your cameras and services untouched.
 | --- | --- |
 | [Camera research](camera-research.md) | Compare documented and experimental paths for Vivint, eufy, Ring and Nest. |
 | [Direct streaming and recovery](direct.md) | Test RTSP and the recovery of missed footage with synthetic sources. |
-| [Debian installation](debian.md) | Check the package, configure disk limits and start a recorder. |
+| [Run a camera worker](service.md) | Set storage limits and run the Linux recorder from source. |
 | [Recorder operations](operations.md) | Read health reports, stop safely, upgrade, roll back or move storage. |
+| [Debian package](debian.md) | Install the optional systemd service and check the host. |
 
 ## Development
 

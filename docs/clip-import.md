@@ -13,7 +13,8 @@ Run from the repository root inside a disposable Linux VM.
 
 ```sh
 cargo build --locked -p argus-recorder
-recorder=target/debug/argus-recorder
+target=${CARGO_TARGET_DIR:-target}
+recorder=$target/debug/argus-recorder
 work=$(mktemp -d)
 ffmpeg -v error -f lavfi -i testsrc2=size=320x180:rate=15:duration=2 \
   -c:v libx264 -threads 1 -bf 0 -g 15 -output_ts_offset 12 "$work/source.mp4"

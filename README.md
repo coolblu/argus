@@ -26,17 +26,20 @@ where a recording is missing.
 
 ## Try it locally
 
-With the [Linux prerequisites](docs/getting-started.md#prerequisites) installed,
-run these commands from the repository root. No camera, GPU or account is required.
+Install the [Linux build and playback tools](docs/getting-started.md#prerequisites),
+then run these commands from the repository root. No camera, GPU or account
+is required.
 
 ```sh
 cargo build --locked --release \
   -p argus-recorder --features archive
-recorder=target/release/argus-recorder
+target=${CARGO_TARGET_DIR:-target}
+recorder=$target/release/argus-recorder
 demo=recordings/smoke
-./scripts/smoke "$recorder" "$demo"
-./scripts/viewer "$recorder" \
-  "$demo/fixture" 0 9000 \
+python3 -I scripts/smoke \
+  "$recorder" "$demo"
+python3 -I scripts/viewer \
+  "$recorder" "$demo/fixture" 0 9000 \
   recordings/view --name 'Test camera'
 ```
 
@@ -47,7 +50,7 @@ recording and repeat the test with fresh directories.
 
 ## Project status
 
-The [Debian recorder](docs/debian.md) handles H.264 and HEVC. The
+The [recorder](docs/recording.md) handles H.264 and HEVC. The
 [viewer](docs/phone.md) opens a read-only snapshot of verified H.264
 recordings in English or Vietnamese. Both have been tested with synthetic
 streams in a Linux VM.

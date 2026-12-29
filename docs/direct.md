@@ -60,7 +60,7 @@ the recorder's network sandbox. The runtime directory must already be private
 and named after the recorder alias. Its `source.sock` points to the worker's
 `direct.sock`. The worker takes an exclusive lock on the directory, waits
 for the recorder to connect and ends playback when the recorder goes away.
-Keep this optional worker separate from the Debian recorder package.
+Build and run this optional worker separately from the recorder.
 
 A trusted local launcher supplies one JSON object on **stdin** and closes
 the pipe. Use a private pipe, keep the source record scoped to the enrolled
@@ -114,7 +114,7 @@ the generated loopback fixture. There is no automatic credential renewal.
   exits with an error. The socket may already contain a partial picture.
   Check verified archive coverage for any gap. Even a successful write
   cannot prove that the recorder has committed the picture.
-- Use [recorder settings](debian.md) `source_clock=unix_ms`, matching
+- Use [recorder settings](service.md#optional-settings) `source_clock=unix_ms`, matching
   `source_format=h264` or `hevc`, and allow setup and the first sender
   report to complete, for example with `idle_ms=30000`. Only one video
   track over interleaved RTSP/TCP is accepted. Audio is never requested.

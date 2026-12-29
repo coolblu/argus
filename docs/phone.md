@@ -14,15 +14,16 @@ If you already exported `recordings/view`, use it as is. On a desktop,
 open `recordings/view/index.html` in a browser that allows sibling file
 access. If your browser blocks local files, use the private HTTPS option below.
 
-If you [extracted the Debian package](debian.md#install-a-reviewed-build)
-instead, run the exporter from the checkout with `recorder` set to the
-extracted binary. This requires Python 3, FFmpeg with libx264 and FFprobe.
-For a fresh test, use these commands once.
+To make a fresh test window from an existing [source build](getting-started.md#build-from-source),
+run these commands from the repository root. Choose unused output paths.
 
 ```sh
-./scripts/smoke "$recorder" ./recordings/smoke
-./scripts/viewer "$recorder" ./recordings/smoke/fixture 0 9000 \
-  ./recordings/view --name 'Test camera'
+target=${CARGO_TARGET_DIR:-target}
+recorder=$target/release/argus-recorder
+demo=recordings/smoke
+python3 -I scripts/smoke "$recorder" "$demo"
+python3 -I scripts/viewer "$recorder" "$demo/fixture" 0 9000 \
+  recordings/view --name 'Test camera'
 ```
 
 > **Keep the export private.** It contains video and thumbnails. Serve
@@ -31,8 +32,8 @@ For a fresh test, use these commands once.
 
 ## Open it privately on your phone
 
-Join the iPhone and Debian host to the same Tailscale network. Enable
-HTTPS in the tailnet and restrict access to the intended people and
+Join the iPhone and the computer serving the export to the same Tailscale
+network. Enable HTTPS in the tailnet and restrict access to the intended people and
 devices. Anyone permitted to reach the chosen service can see every
 camera in this export. The viewer adds no second login. Use a free port
 and a dedicated service origin. Check for existing mappings before

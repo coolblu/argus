@@ -1,17 +1,28 @@
 # Your first recording
 
-Record nine seconds on a synthetic clock. The source disconnects after
-four seconds and comes back one second later. You should be able to play
-both clips and identify the second that Argus cannot account for.
+Record two four-second clips with a one-second disconnect between them.
+Then open the viewer to see how Argus marks that gap on the timeline.
 
-This uses a local Linux filesystem and private Unix sockets. You can leave
-your services, cameras and GPU alone.
+Run the walkthrough as a regular user on Linux. It builds Argus from
+source and sends synthetic video over a private Unix socket. You can
+try it without a camera, GPU or system service.
 
 ## Prerequisites
 
-On Debian 13 amd64, install [rustup](https://rustup.rs/) and the build
-and playback tools. The checkout pins the Rust toolchain. FFmpeg needs the
-`libx264` encoder and the recorder links to the FFmpeg libraries.
+Install [rustup](https://rustup.rs/) for the [pinned Rust toolchain](../rust-toolchain.toml).
+Use your distribution's package manager for the remaining tools.
+
+| Component | What you need |
+| --- | --- |
+| Build tools | Git, a C compiler and linker, C headers, `pkg-config` and the `libclang` shared library. |
+| FFmpeg libraries | Development headers and matching libraries for `libavformat`, `libavcodec` and `libavutil`. |
+| Test and export tools | A supported Python 3 release, `ffmpeg` with the `libx264` encoder and `ffprobe` on your path. |
+| Storage | Linux with `/proc` mounted and a local filesystem supporting hard links and SQLite locking. Leave more than 512 MiB free after building. |
+
+<details>
+<summary>Package examples for APT and pacman</summary>
+
+**APT** (Ubuntu or Debian)
 
 ```sh
 sudo apt update
@@ -19,27 +30,62 @@ sudo apt install build-essential git ca-certificates python3 ffmpeg \
   pkg-config libclang-dev libavformat-dev libavcodec-dev libavutil-dev
 ```
 
-If you need a checkout, clone the repository first.
+**pacman** (Arch Linux)
+
+```sh
+sudo pacman -S --needed base-devel git ca-certificates python \
+  pkgconf clang ffmpeg
+```
+
+</details>
+
+Check that the build can find all three libraries and that FFmpeg can
+encode a test frame. Expect three version numbers and a successful exit.
+
+```sh
+pkg-config --modversion libavformat libavcodec libavutil
+ffmpeg -v error -f lavfi -i color=size=320x192 \
+  -frames:v 1 -c:v libx264 -f null -
+```
+
+- **Missing FFmpeg library** — Install its development package or point
+  `PKG_CONFIG_PATH` at the directory containing its `.pc` file.
+- **Unknown encoder `libx264`** — Use an FFmpeg build with x264 enabled
+  for the synthetic source.
+- **Unable to find libclang** — Install the shared library. If it lives
+  outside the standard search paths, set `LIBCLANG_PATH` to its directory.
+
+## Build from source
+
+Skip the clone if you already have a checkout.
 
 ```sh
 git clone https://github.com/coolblu/argus.git
 cd argus
 ```
 
-Run the remaining commands as a regular user from the repository root.
-Leave more than 512 MiB free on the recording filesystem **after** building.
+From the repository root, build the recorder with archive support. Keep
+this shell open for the rest of the walkthrough.
+
+```sh
+cargo build --locked --release \
+  -p argus-recorder --features archive
+target=${CARGO_TARGET_DIR:-target}
+recorder=$target/release/argus-recorder
+```
+
+For an offline build, fetch the pinned toolchain and run
+`cargo fetch --locked` while connected, then add `--offline` to `cargo build`.
 
 ## Record and reconnect
 
-```sh
-cargo build --locked --release -p argus-recorder --features archive
-recorder=./target/release/argus-recorder
-./scripts/smoke "$recorder" ./recordings/smoke
-```
+Choose a new output directory.
 
-If you set `CARGO_TARGET_DIR`, point `recorder` at the release binary under
-that directory. For an offline build, fetch the pinned toolchain and run
-`cargo fetch --locked` while connected, then add `--offline` to `cargo build`.
+```sh
+demo=recordings/smoke
+python3 -I scripts/smoke \
+  "$recorder" "$demo"
+```
 
 The [smoke test](../scripts/smoke) starts the actual recorder, checks both
 connections, then drains and verifies the archive. Watch for three results.
@@ -52,16 +98,17 @@ connections, then drains and verifies the archive. Watch for three results.
 
 A reconnect warning is expected. If a command fails, inspect its output.
 Both the smoke test and the viewer require **new output directories** on
-each run. To repeat the example, change `smoke` and `view` to new names
-throughout the commands. Keep test data separate from camera archives.
+each run. To repeat the example, change the value of `demo` and choose a
+new viewer directory. Keep test data separate from camera archives.
 
 ## Open the viewer
 
 In the same shell, export the full nine-second window.
 
 ```sh
-./scripts/viewer "$recorder" ./recordings/smoke/fixture 0 9000 \
-  ./recordings/view --name 'Test camera'
+python3 -I scripts/viewer \
+  "$recorder" "$demo/fixture" 0 9000 \
+  recordings/view --name 'Test camera'
 ```
 
 Open `recordings/view/index.html` in a desktop browser that allows access
@@ -76,19 +123,19 @@ English and Vietnamese.
 Both use elapsed milliseconds here. These commands query the same window.
 
 ```sh
-"$recorder" history ./recordings/smoke/fixture 0 9000
-"$recorder" verify ./recordings/smoke/fixture 0 9000
+"$recorder" history "$demo/fixture" 0 9000
+"$recorder" verify "$demo/fixture" 0 9000
 ```
 
 To play just the two MP4 copies on a machine with a display, use FFplay.
 
 ```sh
-ffplay -autoexit ./recordings/smoke/0-4000.mp4
-ffplay -autoexit ./recordings/smoke/5000-9000.mp4
+ffplay -autoexit "$demo/0-4000.mp4"
+ffplay -autoexit "$demo/5000-9000.mp4"
 ```
 
 For a longer run, see [continuous recording](recording.md#continuous-recording-on-linux)
-or [the Debian service](debian.md). This short CPU test cannot establish
+or [run a camera worker](service.md). This short CPU test cannot establish
 camera compatibility, inference speed or physical power-loss durability.
 
 [All guides](README.md)

@@ -1,4 +1,8 @@
-# Install the Debian recorder
+# Install the Debian package
+
+For a source build on Linux, start with the [quickstart](getting-started.md)
+and [camera worker guide](service.md). This page covers the optional
+`.deb` package and its systemd units.
 
 Use this runbook in a disposable **Debian 13 amd64** VM with synthetic
 video first. It describes an operator-managed installation. Installing the
@@ -188,7 +192,10 @@ The marker is an additional guard against writing to the underlying path.
 
 This one-time setup is for the **first installation** on a 1 TB SSD,
 after checking the actual filesystem size. It gives the volume and
-configuration a matching local ID. Review the limits below first.
+configuration a matching local ID, reserves 192 GiB and caps total
+filesystem usage at about 750 GB decimal. Review the
+[recorder settings](service.md#required-settings) and
+[space limits](service.md#space-limits) first.
 Stop if a fixture directory, marker or configuration already exists. Preserve
 existing state and diagnose partial setup before continuing.
 
@@ -213,42 +220,6 @@ chmod 0640 "$volume/.argus-volume" "$config"
 install -d -o argus -g argus -m 0700 "$volume/fixture"
 SH
 ```
-
-### Required settings
-
-- `volume_id` accepts 1–48 lowercase ASCII letters, digits, underscores or
-  hyphens. Start with a letter or digit. Camera IDs follow the same rule.
-- `reserve_mib` sets the minimum free space in MiB using blocks available
-  to the service user. Set a positive value. The example preserves 192 GiB.
-- `max_used_mib` sets a positive usage limit for **the entire filesystem**,
-  including the OS and other applications. The example allows about 750 GB
-  decimal.
-
-### Optional settings
-
-- `idle_ms` accepts 100–60,000 and defaults to 10,000. Allow for normal
-  keyframe spacing and expected source stalls.
-- `archive_fragments` accepts 1–3,600 and defaults to 60. A file with 60
-  two-second groups of pictures holds about two minutes.
-- `source_clock` defaults to `media`. Use `unix_ms` for a trusted
-  [UTC mapping](inputs.md#source-clocks) in a new camera directory.
-- `recover_since_ms` sets the fixed UTC go-live time in Unix milliseconds
-  for [automatic recovery](direct.md#recovery). Recovery defaults to off.
-  It needs `source_clock=unix_ms` and a trusted local history provider.
-- `source_format` defaults to `mpegts`. If the producer has original
-  picture or packet boundaries, consider
-  [`h264`, `hevc` or `rtp_h264`](inputs.md#picture-and-packet-inputs).
-
-### Space limits
-
-Capture requires both space checks and 1,024 available inodes. The guard
-also checks the byte count of each encoded fragment before writing it.
-It remembers a refused size before reconnecting. The limit is advisory.
-Simultaneous writes, filesystem allocation and SQLite transactions consume
-additional space. Leave a substantial reserve. A full budget pauses capture
-and can cost video. No footage is automatically deleted. At 12 Mbit/s
-aggregate, video alone uses about 129.6 GB/day. Estimate days from the
-remaining budget and observed **on-disk** growth, including the index.
 
 ## Run the installed unit once
 

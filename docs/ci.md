@@ -7,8 +7,9 @@ There is no GitHub Actions workflow, webhook, listener or automatic deploy.
 
 ## Local checks
 
-With the [build prerequisites](getting-started.md#prerequisites) installed,
-run the standard checks from the repository root.
+Install the [build prerequisites](getting-started.md#prerequisites). The
+test suite also needs FFmpeg with `libx265` to generate HEVC fixtures.
+Run the standard checks from the repository root.
 
 ```sh
 ./scripts/check
@@ -26,7 +27,11 @@ loopback RTSP and [vision tests](../benchmarks/README.md#setup) without
 model weights. Give concurrent jobs separate checkouts or `CARGO_TARGET_DIR`
 values so different feature builds cannot replace one another's test binaries.
 
-## Prepare a Debian 13 x86-64 VM
+## Prepare the build VM
+
+For a local build, follow the [Linux quickstart](getting-started.md).
+The release checks below use Debian 13 x86-64 as a reproducible reference
+environment for the optional package.
 
 Leave room for build products and fixtures above the recorder's 512 MiB
 free-space reserve on the temporary filesystem. Below that reserve the
