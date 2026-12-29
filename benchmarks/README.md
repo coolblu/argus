@@ -1,50 +1,44 @@
-# Reproduce the VM media experiments
+# Argus benchmarks
 
-- [Phone startup, playback and large catalogs](phone.md)
-- [Recording across a service crash](soak.md)
-- [Frame scheduling and publication latency](recorder.md)
-- [Parallel Rust H.264 experiments](adaptive-decoding.md)
+These reports describe Linux VM experiments. Each includes its own workload,
+results and limits. Compare runs using the same media and environment.
+The numbers do not establish capacity on a physical recorder.
 
-See [reconstruction and publication](reconstruction.md) for the custom Rust
-prediction experiment, recorder memory and checkpoint measurements.
+[Setup](#setup) · [What is timed](#what-is-timed) ·
+[Controls and interpretation](#controls-and-interpretation)
 
-See [native decoding](native-decoding.md) for the Rust header reader, safe
-frame threading, Rust codec trials and paired payload-loss tests.
-See [decoder comparisons](decoder-costs.md) for buffer reuse, SIMD,
-threading, alternative decoders and the compact HEVC regression.
-See [archive packet reads](packet-reader.md) for the Rust sample reader,
-frame-rate checks and the remaining cost of H.264 and HEVC decoding.
-See [compact recorder measurements](compact.md) for live memory, recovery
-and cold versus persistent verification with a restricted FFmpeg build.
-See [recording and recovery checks](recording-costs.md) for paired Rust
-builds, memory allocation budgets and bounded coverage checks.
-See [Phase 5.2](phase52.md) for direct home camera ingestion.
-See [Phase 4.9](phase49.md) for picture boundaries and packet loss before recording.
-See [Phase 4.8](phase48.md) for exact timestamps, recovery per camera
-and sharing verification pictures with local analysis.
-See [Phase 4.7](phase47.md) for source clocks, integrity and retention.
-See [Phase 4.6](phase46.md) for the Debian service, RTSP ingress,
-power and storage failures, and CI sharing the recording host.
-See [Phase 4.5](phase45.md) for six paced home feeds, archive replay,
-detection under load, lighting and burst tests, and a 1 TB storage budget.
-See [Phase 4.4](phase44.md) for verification sessions, motion costs,
-parallel inference and small-object recovery.
-See [Phase 4.3](phase43.md) for bounded verification reads, an optional
-FFmpeg build, SQLite page costs and public pedestrian footage.
-See [Phase 4.2](phase42.md) for adaptive previews, staged lighting and rain,
-shutdown and verification under load. See [Phase 4.1](phase41.md) for preview sampling, failure isolation,
-retention simulations and the interval index. See [Phase 4](vision.md) for offline detector comparisons, sampling,
-recording under inference load and repeated timeline lookups. See
-[the Phase 3.8 measurements](continuity.md) for concurrent scrubbing,
-shutdown and resource budgets, [the Phase 3.7 measurements](history.md) for history queries, sustained
-fragment processing and abrupt stops, [the Phase 3.6 archive](archive.md)
-for persistent decoding and recovery,
-[verification and cut duration](optimization.md) for Phase 3.5,
-[continuous recording](continuous.md) for the Phase 3 results,
-[the source review](architecture.md) for the design and
-[the earlier comparison](results.md) for Phase 2.5. Run these opt-in benchmarks
-from the repository root on an otherwise idle Linux VM. The production build
-and normal checks do not depend on the benchmark scripts.
+## Find an experiment
+
+### Capture and recovery
+
+| Topic | Reports |
+| --- | --- |
+| Camera inputs | [Direct RTSP and backfill](phase52.md) · [Vendor adapters](adapters/README.md) · [Finite sessions](sessions.md) |
+| Missing video | [Packet loss and picture boundaries](phase49.md) · [Clocks and integrity](phase47.md) |
+| Service failures | [Crash recovery](soak.md) · [Debian, power and disk tests](phase46.md) |
+| Archive | [Exact timestamps and per-camera recovery](phase48.md) · [History queries](history.md) · [Persistent verification](archive.md) |
+| Storage | [Native fragment retention](evidence.md) · [Scrubbing and shutdown](continuity.md) |
+
+### Playback and analysis
+
+| Topic | Reports |
+| --- | --- |
+| Viewer | [Phone startup, seeking and large catalogs](phone.md) |
+| Detection | [Detector comparisons](vision.md) · [Six home feeds, lighting and bursts](phase45.md) · [Motion and small objects](phase44.md) |
+| Sampling | [Preview isolation and retention](phase41.md) · [Adaptive sampling in rain and changing light](phase42.md) |
+| Read costs | [Bounded reads, SQLite pages and pedestrian footage](phase43.md) |
+
+### Recorder performance
+
+| Topic | Reports |
+| --- | --- |
+| Rust decoding | [Parallel H.264](adaptive-decoding.md) · [Prediction and publication](reconstruction.md) · [Header parsing and decoder trials](native-decoding.md) |
+| Decoder choices | [Buffer reuse, SIMD and alternative decoders](decoder-costs.md) · [Compact FFmpeg](compact.md) |
+| Verification | [Scheduling and publication latency](recorder.md) · [MP4 packet reads](packet-reader.md) · [Memory and coverage checks](recording-costs.md) |
+| Earlier designs | [Segment length](optimization.md) · [Continuous recording](continuous.md) · [Architecture review](architecture.md) · [Initial media comparison](results.md) |
+
+Run benchmarks from the repository root on an otherwise idle Linux VM.
+The production build and standard checks do not depend on these workloads.
 
 ## Setup
 
@@ -55,7 +49,8 @@ needed for these tests.
 
 ```sh
 python3 -m venv target/vision-test
-target/vision-test/bin/python -m pip install --only-binary=:all: --require-hashes -r benchmarks/vision-ci.txt
+target/vision-test/bin/python -m pip install \
+  --only-binary=:all: --require-hashes -r benchmarks/vision-ci.txt
 target/vision-test/bin/python -B benchmarks/test_vision.py -v
 ```
 
@@ -163,3 +158,5 @@ Use `--archive-fragments 30` with the Linux archive feature to rotate
 after 30 source GOPs. The archive driver checks full files and independent
 fragment playback. See [the archive tests](archive.md) for the matched
 baseline, burst backpressure and write failure procedure.
+
+[All guides](../docs/README.md) · [Contributing](../CONTRIBUTING.md)

@@ -8,13 +8,13 @@ and physical disk performance are still unmeasured.
 
 ## What changed
 
-- [Timed producers](../docs/debian.md#source-clocks) can map a new local
+- [Timed producers](../docs/inputs.md#source-clocks) can map a new local
   TS origin to UTC at connection start. The default remains media time.
   An archive rejects writers using a different clock. The service
   reports age, replay and still-image hints independently of readiness.
 - A bad packet boundary now closes that session after draining complete
   input. A full or disconnected service journal can lose diagnostics.
-  Inspect `log_loss` on the [health socket](../docs/debian.md#interpret-health).
+  Inspect `log_loss` on the [health socket](../docs/operations.md#interpret-health).
 - The archive rejects pictures with decoder-reported errors, including
   concealed damage. This protects new commits, recovery, `verify` and
   `review`. Previously indexed damaged video may still pass `coverage`.

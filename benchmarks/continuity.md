@@ -195,7 +195,7 @@ to advance to the next page skipped one of the recordings at
 
 ## Reproduction
 
-Use the [Linux build guide](../README.md#experimental-linux-archive).
+Use the [Linux build guide](../docs/archive.md#record-an-archive).
 Each comparison binary should be a release build with the archive feature.
 The decoder trial takes a 60-second HEVC archive with two-second starts
 at zero. The three archived clips in the previous VM package include the

@@ -5,6 +5,27 @@ to cameras, the management network, recordings, hardware or deployment
 credentials. Use the same command locally and on a dedicated runner.
 There is no GitHub Actions workflow, webhook, listener or automatic deploy.
 
+## Local checks
+
+With the [build prerequisites](getting-started.md#prerequisites) installed,
+run the standard checks from the repository root.
+
+```sh
+./scripts/check
+```
+
+Rustup installs the pinned compiler, rustfmt and Clippy on first use.
+For a focused run, use `cargo test -p argus-recorder` or
+`cargo test -p argus-timeline`. The [recorder tests](../crates/argus-recorder/tests/recording.rs)
+use FFmpeg and FFprobe without a display or a camera. They compare decoded
+pictures with an uninterrupted source and exercise corruption, collisions
+and process termination.
+
+The full job also checks the lockfile against RustSec and runs commissioning,
+loopback RTSP and [vision tests](../benchmarks/README.md#setup) without
+model weights. Give concurrent jobs separate checkouts or `CARGO_TARGET_DIR`
+values so different feature builds cannot replace one another's test binaries.
+
 ## Prepare a Debian 13 x86-64 VM
 
 Leave room for build products and fixtures above the recorder's 512 MiB
@@ -29,7 +50,8 @@ export RUSTSEC_DB="$PWD/../advisory-db"
 git clone --depth=1 https://github.com/RustSec/advisory-db.git "$RUSTSEC_DB"
 cargo audit --db "$RUSTSEC_DB" --no-fetch --deny warnings
 python3 -m venv target/vision-test
-target/vision-test/bin/python -m pip install --only-binary=:all: --require-hashes -r benchmarks/vision-ci.txt
+target/vision-test/bin/python -m pip install \
+  --only-binary=:all: --require-hashes -r benchmarks/vision-ci.txt
 ```
 
 Refresh the tooling, OS security updates and advisory data for each
@@ -113,7 +135,8 @@ but cannot authenticate a replacement. Do not install or distribute a
 binary from a pull request. Keep builds internal pending licensing review.
 Reproducible builds here require the same toolchain and system libraries.
 Different Debian updates can change both generated code and dependencies.
-Follow [the Debian runbook](debian.md) for installation and rollback.
+Follow the [installation guide](debian.md) and the
+[rollback procedure](operations.md#stop-or-replace-a-build).
 Before installing, run the [unprivileged package test](debian.md#install-a-reviewed-build)
 against the extracted recorder. This catches missing runtime libraries
 and exercises actual synthetic recording and playable MP4s without a camera.
@@ -124,3 +147,5 @@ The offline suite also exports the two recordings and exercises the
 [phone viewer](phone.md) against altered media and timeline errors.
 For changes to playback or rendering, run the [browser checks](../benchmarks/phone.md#repeat)
 separately with Chromium and Playwright on synthetic footage.
+
+[All guides](README.md) · [Contribution rules](../CONTRIBUTING.md) · [Debian installation](debian.md)

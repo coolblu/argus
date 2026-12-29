@@ -343,7 +343,7 @@ every export's preprocessing against its training implementation.
 ## Reproduction
 
 Use a disposable Linux VM with Python 3.12, procfs and pidfds. Install the
-[archive prerequisites](../README.md) first. Review the public inputs and
+[archive prerequisites](../docs/archive.md#record-an-archive) first. Review the public inputs and
 their terms before placing them in a scratch directory. Set `V` to that
 absolute directory. The optional environment used NumPy 2.3.5, OpenCV
 headless 5.1.0.95, ONNX Runtime 1.32.0 and OpenVINO 2026.5.1. Obtain the

@@ -46,7 +46,7 @@ source TS.
 This compares **existing input formats**. The test driver extracted the
 original units from known intact fixtures before timing. A producer that
 first waits for MPEG-TS demux cannot reclaim the time already spent. Use
-the [complete-picture contract](../docs/debian.md#picture-and-packet-inputs)
+the [complete-picture contract](../docs/inputs.md#picture-and-packet-inputs)
 only at a trustworthy boundary. Preserve original RTP sequence numbers
 and markers when available. Transport loss remains a separate concern.
 

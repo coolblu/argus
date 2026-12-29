@@ -8,7 +8,7 @@ the normal Debian package so it continues to receive system updates.
 
 ## Build and boundaries
 
-Use the [Debian build prerequisites](../README.md#record-and-play-a-synthetic-stream)
+Use the [Debian build prerequisites](../docs/getting-started.md#prerequisites)
 plus NASM, binutils, patch, xz-utils and a populated Cargo cache. Provide the
 [upstream 9.1 source archive](https://deb.debian.org/debian/pool/main/f/ffmpeg/ffmpeg_9.1.orig.tar.xz)
 locally. The [script](../scripts/build-compact) checks the SHA-256 from

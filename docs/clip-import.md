@@ -8,7 +8,7 @@ identify people or locations. Keep real media and its logs out of CI.
 
 ## Try it with synthetic video
 
-Use the [recorder build prerequisites](../README.md#record-and-play-a-synthetic-stream).
+Use the [recorder build prerequisites](getting-started.md#prerequisites).
 Run from the repository root inside a disposable Linux VM.
 
 ```sh
@@ -59,3 +59,5 @@ by three. Each video sample must fit in 4 MiB.
 Keep unsupported exports intact. Transcoding, filling gaps or discarding
 one lens would change the evidence. No camera model or app export has
 been qualified through these synthetic tests.
+
+[All guides](README.md) · [Record a stream](recording.md)

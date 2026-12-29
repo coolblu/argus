@@ -1,4 +1,15 @@
-# Per-camera analysis feed
+# Analysis and sampling
+
+| Command | When to use it |
+| --- | --- |
+| [`feed`](#connect-a-worker) | Process committed footage per camera and catch up from the archive. |
+| [`review`](#review-an-exact-archive-interval) | Recheck one fragment and read selected pictures. |
+| [`schedule`](#experimental-preview-sampling) | Request small previews that can be replaced or lost before commit. |
+
+Keep detector output separate from recording coverage. A sample can miss
+an event even when the underlying video is intact.
+
+## Per-camera analysis feed
 
 Use the Linux `archive` build for trusted local workers. `serve` can share
 one or two native I420 pictures from the verification decode after the
@@ -7,7 +18,7 @@ from the same camera's committed archive. It does not run a detector. The
 [tests](../benchmarks/test_feed.py) drive real recorder processes and read
 the binary replies.
 
-## Connect a worker
+### Connect a worker
 
 Run one child process per camera and analysis pipeline. Give each a private
 persistent directory owned by the worker, mode 0700, outside the recording
@@ -33,7 +44,7 @@ or processing contract. Pin the recorder build across worker processes.
 Back up the receipt database and model outputs together. A missing state
 directory cannot be reconstructed from the recorder's health counters.
 
-## Pipe protocol
+### Pipe protocol
 
 Start by writing `next` followed by LF. Flush each request and consume the
 complete reply. Requests are ASCII and must fit in 128 bytes including LF.
@@ -78,7 +89,7 @@ private footage and discard a truncated batch.
    An incomplete or mismatched acknowledgment cannot retire it. The recorder
    cannot prove the worker actually ran its model or persisted its output.
 
-## Failure behavior
+### Failure behavior
 
 While decoding, the worker copies selected pixels into a private memory
 file. It keeps at most two pictures there so the codec can reuse its own
@@ -141,3 +152,71 @@ A mismatched archive epoch or identity needs investigation. Never edit the
 cursor to force completion. Recovery depends on intact media, metadata
 and worker results. It cannot recreate a camera outage, a missed
 observation between samples or a clip lost before commit.
+
+## Review an exact archive interval
+
+Use the `START_MS` and `END_MS` of one fragment from `coverage` for
+`argus-recorder review DIR START_MS END_MS`. This Linux archive command
+returns private **binary video data**. Pipe it into a consumer such as
+[the home benchmark](../benchmarks/home.py). It works even if preview
+sampling was off at capture time.
+
+The reader checks the stored checksums, compares same-interval replays
+byte for byte, decodes the entire fragment and verifies its timing before
+returning the adaptive selection at native resolution. `review DIR
+--ticks90k START END` uses the exact fragment key, a `frames90k` header
+and original 90 kHz PTS in place of the millisecond fields below. Missing, damaged
+or conflicting same-time copies fail the request. Each picture must use
+the same even dimensions and 8-bit planar YUV 4:2:0. The selector runs
+again with the reader's current algorithm, so pin the same recorder build
+for an exact replay of earlier sample decisions.
+
+- Read one ASCII line `frames N WIDTH HEIGHT` with a trailing newline.
+  For each of the one or two pictures, read an unsigned little-endian
+  64-bit source timestamp in milliseconds, rounded down, followed by
+  `WIDTH * HEIGHT * 3 / 2` bytes of packed I420 in Y, U, V plane order.
+- Check the exit status for a single request. With `review DIR --stdin`,
+  use the same line requests as `verify`. Read exactly the stated payload
+  before consuming the `done` line. Discard partial replies on any error.
+  Close stdin to finish. Treat failed intervals as unknown.
+
+The software decoder requests checksum verification when the codec
+and stream support it. A clean decode cannot establish that the camera
+sent intact pixels before Argus computed the archive checksum.
+
+## Experimental preview sampling
+
+The Linux `archive` feature includes a separate, opt-in scheduler. For
+trusted fixtures, start `argus-recorder schedule PRIVATE_DIR COUNT` with
+a fresh, owner-only directory on a trusted local filesystem. After the
+`ready` line, add `--sample-socket PRIVATE_DIR/0.sock` to the first
+`watch --archive-fragments N` command, then use `1.sock` and so on.
+Treat the directory and the consumer's output as private video. Stop
+the senders before disposing of the directory. Existing socket names
+are never unlinked automatically, even after a crash.
+
+Send one byte `0x01` on the scheduler's stdin per request. Read the
+complete reply before asking again. Each reply contains three little-endian
+64-bit unsigned integers (camera number, pictures replaced in its slot
+since last service, picture timestamp rounded down to ms), then 86,400
+bytes of 320×180 I420. Close stdin to finish. See [the load test](../benchmarks/sample_load.py)
+for a consumer.
+
+Choose at most one preview option per archive worker. `--sample-socket`
+selects the opening picture. `--adaptive-socket PRIVATE_DIR/0.sock` selects
+one or two pictures from each independently decoded fragment using changes
+in local brightness averages on an 80×45 grid. It compares against
+the previous picture and checks for gradual local changes since the
+opening picture. A second nearby-in-time arrival can qualify in a
+different area. Two qualifying changes displace the opener.
+A pair travels in one nonblocking datagram. Each picture still requires
+its own consumer request. The scheduler rotates among the first pictures
+of waiting fragments before rotating among second pictures. Sustained
+overload can starve second pictures.
+A newer fragment can replace either or both pending pictures. Receiver
+downtime, full buffers and unsupported formats can lose previews. On clean
+shutdown `sent` and `skipped` count fragments and `pairs` counts successful
+two-picture sends. Delivery can precede the database commit. Never use
+previews to establish coverage or decide which recordings to discard.
+
+[All guides](README.md) · [Archive queries](archive.md) · [Analysis benchmarks](../benchmarks/vision.md)

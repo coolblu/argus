@@ -159,7 +159,7 @@ may lose footage upstream.
 
 ## Reproduce
 
-Use the [Linux prerequisites](../README.md#experimental-linux-archive).
+Use the [Linux prerequisites](../docs/archive.md#record-an-archive).
 Run performance comparisons sequentially on an idle host for cleaner
 timings. The 365-day fixture needs several GiB of free scratch space.
 The history driver defaults to seven days.

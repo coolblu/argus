@@ -164,7 +164,7 @@ stdout, validate the stored CRC and compare equal-time copies byte by
 byte. Refuse damaged, ambiguous or incomplete evidence. Decode a private
 copy and match the time bounds before writing any pixels. Retain at most
 two selected frame references, then emit native, packed 8-bit I420 with
-the source timestamps. See the [binary protocol](../README.md#review-an-exact-archive-interval).
+the source timestamps. See the [binary protocol](../docs/analysis.md#review-an-exact-archive-interval).
 The reader uses the current selector. Exact reproduction requires the
 same selector build and decoding conditions.
 

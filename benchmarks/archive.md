@@ -8,7 +8,7 @@ path remains available. These runs do not establish a safe production limit.
 
 ## Reproduce
 
-Follow [the build guide](../README.md#experimental-linux-archive). Use
+Follow [the build guide](../docs/archive.md#record-an-archive). Use
 a local Linux filesystem. The timing comparison used the Phase 3.5
 release binary and its original watch driver as a baseline.
 

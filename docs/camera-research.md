@@ -1,22 +1,27 @@
 # Camera integration evidence
 
-Research snapshot, December 2026. These are public device families and
-pinned upstream implementations. No real camera, account, private stream
-or alarm panel was used. [Native ingestion tests](../benchmarks/adapters/README.md)
-start with delivered messages and transfers. The [direct worker](direct.md)
-can pull authorized local RTSP video. Its VM tests use simulated cameras and
-a simulated history provider. Vendor sign-in and clip retrieval remain pending. Public code alone cannot establish firmware support, access
-rights, entitlement, or the ability to keep a stream running.
+**December 2026** · [Vivint](#vivint) · [eufy](#eufy) · [Ring](#ring) ·
+[Google Nest](#google-nest)
+
+This review covers public device families and pinned upstream code. No
+real camera, account, private stream or alarm panel was used.
+[Adapter tests](../benchmarks/adapters/README.md) start with delivered
+messages and transfers. [Direct streaming and recovery](direct.md) use
+simulated cameras and a simulated history provider in the VM.
+
+Vendor sign-in and clip retrieval remain pending. Public code alone cannot
+establish firmware support, access rights, entitlement or whether a camera
+can keep streaming.
 
 ## Decide which sources can supply evidence
 
-| Source | First authorized path to evaluate | Treat as unavailable until proven | Expected maintenance |
-| --- | --- | --- | --- |
-| Standards-based IP camera | Documented direct RTSP pull, preferably interleaved TCP. Use ONVIF to discover advertised profiles when available | Reliable source clock, backfill and full-resolution continuous access | Lower for documented profiles |
-| Vivint Outdoor Camera Pro Gen 2 | Inspect supported read-only capabilities. Compare authorized direct and panel-mediated video | Independent panel LAN control, native analytics, subscription-free operation | High, cloud and firmware dependent |
-| eufy SoloCam S340 | Observe events, then a bounded P2P live session and a separate clip retrieval | RTSP, always-on capture, pre-wake pictures, operation after a vendor outage | High, proprietary protocol and battery behavior |
-| Ring Wired Doorbell Plus / original Pro | Check official partner eligibility, capabilities and a finite WebRTC session | Subscription-free API entitlement, LAN operation, historical video and talkback | Medium to high, account linking and public callback requirements |
-| Nest Cam (battery) | Google Device Access and SDM traits, Pub/Sub events and short WebRTC sessions | Local discovery as a video source, paid history access, indefinite streaming | Medium, supported API with quotas, expiry and revocation |
+| Source | First authorized test |
+| --- | --- |
+| [IP camera](#standards-based-ip-cameras) | Read documented RTSP video over TCP. Check advertised profiles with ONVIF if available. |
+| [Vivint Outdoor Camera Pro Gen 2](#vivint) | Check read-only capabilities. Compare direct and panel-mediated video. |
+| [eufy SoloCam S340](#eufy) | Observe events, open a short P2P session and separately retrieve a clip. |
+| [Ring Wired Doorbell Plus / original Pro](#ring) | Check partner eligibility and supported features, then try a finite WebRTC session. |
+| [Nest Cam (battery)](#google-nest) | Check Device Access, SDM traits, Pub/Sub events and short WebRTC sessions. |
 
 Separate **event delivery, live video, recorded clips and control**. A motion
 notification can be real even when no pictures are available. A good clip
@@ -47,7 +52,18 @@ an event. A sleeping camera cannot send its prior pictures retrospectively
 through a new live view. Query its separately recorded history where allowed.
 Without either source, the beginning of an event remains unknown.
 
+## Standards-based IP cameras
+
+A documented profile generally takes less work to maintain than a
+vendor-specific integration. Prefer RTSP with interleaved TCP. Check
+the source clock, retrieval of missed footage and continuous access
+to the full-resolution stream separately.
+
 ## Vivint
+
+Cloud and firmware dependencies make maintenance expensive. Test LAN
+panel control, access to on-device analytics and operation without a
+subscription separately before relying on any of them.
 
 - Use [camera updates](https://github.com/natekspencer/vivintpy/blob/8fd29929e25597a6ed4778577c681c249efb4ca4/vivintpy/devices/camera.py#L292-L311)
   to prompt a history read. [VintLens](https://github.com/RobbieSanders/vintlens/blob/e9a47663408ba44ff67a1e060e3e48e862783a2e/plugins/vivint/src/vivint.ts#L504-L583)
@@ -83,6 +99,10 @@ Without either source, the beginning of an event remains unknown.
   and local notifications have different operators and guarantees.
 
 ## eufy
+
+A proprietary protocol and battery limits make this a high-maintenance
+integration. RTSP availability, always-on capture, pre-wake video and
+operation during a vendor outage still need device tests.
 
 - Test publication and recording mode separately. In the pinned
   [SDK catalog](https://github.com/mega-yfue/eufy-sdk/blob/98bed08621a3a1dfd3a97e4a53aaac44c50df30a/src/model/capabilities/things-catalog.generated.json),
@@ -160,6 +180,10 @@ Without either source, the beginning of an event remains unknown.
 
 ## Ring
 
+Account linking and a public callback make the expected maintenance
+moderate to high. Subscription-free API entitlement, local streaming,
+historical video and talkback are unconfirmed.
+
 Start with Amazon's official examples before considering an unofficial
 client. [Ring API Hello World](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/README.md#L76-L128)
 ([MIT](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/LICENSE)) demonstrates capabilities and event history.
@@ -203,6 +227,10 @@ talkback off unless enabled for a specific authorized use.
 
 ## Google Nest
 
+Expect moderate maintenance for quotas, token expiry and revocation on
+the supported API. Local video discovery, paid history access and
+indefinite streaming are unconfirmed.
+
 [Google's SDM API description](https://github.com/googleapis/google-api-go-client/blob/e0f566e061fdf8ff5063e01b4aee31e142d91ab1/smartdevicemanagement/v1/smartdevicemanagement-api.json#L112-L135)
 exposes authenticated device commands. The [Device Access program](https://developers.google.com/nest/device-access)
 and advertised traits determine eligibility. [Home Assistant's enrollment guide](https://github.com/home-assistant/home-assistant.io/blob/f13a3239a595f3f7d1695ea6dc3b482a1b4d3e29/source/_integrations/nest.markdown#L22-L26)
@@ -230,15 +258,26 @@ An eufy export does not establish a continuous stream or coverage before
 wake. Keep the original file local and separate from live recording.
 
 The [VM trials](../benchmarks/phase49.md) cover two points at which
-an authorized adapter can [hand off original video](debian.md#picture-and-packet-inputs).
+an authorized adapter can [hand off original video](inputs.md#picture-and-packet-inputs).
 These are media contracts. The camera integrations still need to prove
 that the account, firmware and particular session supply each input.
 
-| Source | If available | Measure before calling it coverage |
-| --- | --- | --- |
-| Vivint outdoor pair | Select only the documented video track on an authorized direct or panel session. For compatible RTSP/TCP, preserve the negotiated H.264 RTP stream. | Time to first decodable picture, simultaneous app access, freezes and whether either path regenerates clocks or conceals loss. |
-| eufy T8170 pair | For a confirmed current P2P session or clip, preserve the producer's complete H.264 or HEVC access units and original times. | Gap from motion to first genuine picture, same-channel clip overlap, battery impact and any cached preview. Keep uncertain lead-in unknown. |
-| Ring wired doorbell and Nest battery | If authorized WebRTC offers the supported track, forward ordered original video RTP after session decryption and repair. | Actual media availability, first packet, sender clock, renewal gaps, entitlement and end of each lease. Leave outages unknown unless independent footage is available. |
+**Vivint outdoor pair.** Select only the documented video track on an
+authorized direct or panel session. For compatible RTSP/TCP, preserve the
+negotiated H.264 RTP stream. Measure time to the first decodable picture,
+concurrent app access and freezes. Check whether either path resets the
+clock or conceals packet loss.
+
+**eufy T8170 pair.** For a confirmed P2P session or clip, preserve complete
+H.264 or HEVC access units and their original timestamps. Measure time from
+motion to the first genuine picture, same-channel clip overlap, battery
+impact and any cached preview. Leave uncertain lead-in time unknown.
+
+**Ring wired doorbell and Nest battery.** If authorized WebRTC offers the
+supported track, forward ordered original video RTP after session decryption
+and repair. Check media availability, the first packet, sender clock,
+renewal gaps, entitlement and end of each lease. Leave outages unknown
+unless independent footage is available.
 
 ## Boundary to validate next
 
@@ -257,7 +296,7 @@ that the account, firmware and particular session supply each input.
    local test. Measure event count, first decodable picture, retained lead-in,
    verified end, decoded picture loss, current draw and effects on the
    manufacturer's app. Requalify on software, firmware and entitlement changes.
-4. The [timed recorder input](debian.md#source-clocks) accepts a validated
+4. The [timed recorder input](inputs.md#source-clocks) accepts a validated
    mapping from the producer. The [VM transport studies](../benchmarks/phase47.md)
    used synthetic peers. An RTP sender report can map a packet clock to
    the sender's wall clock. Check that the sender timestamps actual exposure,
@@ -269,3 +308,5 @@ and permission to use a vendor service are separate decisions. Recheck
 upstream terms and support documentation before integration. The developer
 portal links are follow-up references. This snapshot relies on the pinned
 public code and project documentation where portal access was unavailable.
+
+[All guides](README.md) · [Source formats and clocks](inputs.md) · [Direct streaming](direct.md)

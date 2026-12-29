@@ -27,7 +27,7 @@ and prepared statements. Only verification starts a decoder worker,
 lazily. Reusing the process saves initialization across requests.
 The single-request commands share the same logic. The live recorder
 already reused its worker, so this saving applies to repeated scrubs.
-See the [reply contract](../README.md) before using a partial response.
+See the [reply contract](../docs/archive.md#repeated-queries) before using a partial response.
 
 Use one CPU for timed requests. For each profile, record four seconds,
 check all 140 frames across the three profiles and reconstruct the

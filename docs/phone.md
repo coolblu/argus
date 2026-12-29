@@ -1,31 +1,33 @@
-# Review an Argus archive on iPhone
+# Review recordings on a phone or desktop
 
-The viewer is a read-only, installable snapshot of a selected recording
-window. It has no account service, live feed or access to a recorder socket.
-A green check means the recorder scrubbed the exported footage when the
-snapshot was built. It says nothing about the camera's current state.
+The viewer opens a read-only snapshot of a selected H.264 recording window.
+**Verified** means the recorder checked the exported footage when it built
+the snapshot. It tells you nothing about the camera's current state.
+
+[Export](#make-a-test-window) · [iPhone](#open-it-privately-on-your-phone) ·
+[Controls](#use-the-timeline) · [Existing archives](#use-an-existing-archive)
 
 ## Make a test window
 
-On Debian 13 amd64 use Python 3, FFmpeg with libx264, ffprobe and an
-archive-enabled recorder. The [Debian test](debian.md#first-local-run)
-includes the build and unprivileged package extraction steps. Run the
-following from the checkout, skipping the smoke command if you already
-created this fixture. Change the first line to the extracted recorder
-path when using the package.
+Follow [your first recording](getting-started.md) through the viewer step.
+If you already exported `recordings/view`, use it as is. On a desktop,
+open `recordings/view/index.html` in a browser that allows sibling file
+access. If your browser blocks local files, use the private HTTPS option below.
+
+If you [extracted the Debian package](debian.md#install-a-reviewed-build)
+instead, run the exporter from the checkout with `recorder` set to the
+extracted binary. This requires Python 3, FFmpeg with libx264 and FFprobe.
+For a fresh test, use these commands once.
 
 ```sh
-recorder=./target/release/argus-recorder
 ./scripts/smoke "$recorder" ./recordings/smoke
 ./scripts/viewer "$recorder" ./recordings/smoke/fixture 0 9000 \
   ./recordings/view --name 'Test camera'
 ```
 
-The exporter creates a new directory. Keep it private and separate from
-the archive. Never serve its parent. The output contains video and
-thumbnails, even if you only open the timeline. On a desktop, you can
-open `recordings/view/index.html` locally in a browser that permits
-sibling file access.
+> **Keep the export private.** It contains video and thumbnails. Serve
+> only the export directory. Its parent can contain original recordings,
+> databases and other cameras.
 
 ## Open it privately on your phone
 
@@ -47,19 +49,32 @@ if shown. No App Store submission or Apple developer membership is needed.
 Keep Tailscale connected. Use Serve only. Funnel and public port forwarding
 would expose video outside the tailnet.
 
-- Tap play. The clock over the video is relative to that clip. The timeline
-  uses elapsed time from the beginning of the export, including gaps.
-- Playback advances across touching clips, then stops at the striped gap.
-  The smoke example contains four seconds of video, one second unknown,
-  and four more seconds of video. Use **Next recording** to resume.
-- Drag the timeline to seek. Tap a row to select it. The download button
-  saves that clip. Use the globe for English or Vietnamese. The information
-  button shows exact source ticks, including fractional frame boundaries.
-- Check inline play, seeking, saving, rotation and resuming after locking
-  the device. The VM checks Chromium. Safari, the phone's supported H.264
-  profiles and your tailnet still need local checks. A static file host
-  must support byte ranges for reliable seeking. A request for the first
-  two bytes of an MP4 should return HTTP 206.
+## Use the timeline
+
+| Control | What it does |
+| --- | --- |
+| Play | Shows time within the clip. Playback continues across adjacent clips and stops at a gap. |
+| Timeline | Drag to seek within the export. The clock includes missing time. |
+| Next recording | Resumes after the striped gap. The test contains four seconds of video on each side of a one-second gap. |
+| Recording row | Selects a clip. The download button saves a playback copy. |
+| Globe | Switches between English and Vietnamese. |
+| Information | Shows exact source ticks, including fractional frame boundaries. |
+
+## Check playback
+
+Test inline playback, seeking, downloads, rotation and resuming after
+locking the device. The VM checks Chromium. Safari, phone support for the
+source H.264 profile and your tailnet need separate checks.
+
+For reliable seeking, the server must support byte ranges. With `url` set
+to the private HTTPS address of the test export, expect HTTP `206` from
+this optional check.
+
+```sh
+curl -sS --range 0-1 -o /dev/null -w '%{http_code}\n' "${url%/}/0-0.mp4"
+```
+
+## Stop sharing
 
 Stop just this mapping when finished. A background mapping persists across
 reboots. Do not reset other services.
@@ -101,3 +116,5 @@ HEVC and unqualified phone formats require separate validation. A saved
 clip is a playback copy. Preserve the original archive and its index for
 evidence. Vendor camera sign-in, a continuously updated dashboard and
 push notifications are outside this viewer.
+
+[All guides](README.md) · [Archive queries](archive.md) · [Viewer benchmarks](../benchmarks/phone.md)

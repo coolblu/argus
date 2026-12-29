@@ -1,14 +1,33 @@
 # Direct video and automatic gap recovery
 
-Phase 5.2 runs in a Linux VM with synthetic sources. The two inputs work
-independently. Neither controls the camera, signs in to a vendor account,
-publishes a stream, changes monitoring or requires a NAS.
+An optional Rust worker reads an authorized RTSP stream. A separate
+recovery path can ask a private history provider for missing footage.
+Both paths have been tested with synthetic sources in a Linux VM. Neither
+controls the camera, signs in to a vendor account, publishes a stream,
+changes monitoring or requires a NAS.
 
-| Input | What works in the VM | What a real installation still needs |
-| --- | --- | --- |
-| Vivint Outdoor Camera Pro Gen 2 | Select the camera's high-definition path from a scoped ODC350 record, pull live video, reconnect after transport loss | An authorized current record and stream credentials, a reachable local endpoint, qualified timing, and evidence that the official app and vendor recording still work alongside the reader |
-| Standalone eufy SoloCam S340 | Read an already published T8170 endpoint on the camera's own IP for a single bounded session | Confirm standalone topology and actual publication, authentication, stream timing, power cost and continued native event capture. No assumed HomeBase, P2P wake or cloud access |
-| Missed footage | Request available recordings from a private provider, reject bad transfers, retry interruptions, verify playback and publish into the live archive | A provider authorized to list and fetch finalized recordings with accurate camera identity and picture times. Both vendor providers are still missing |
+[VM test](#reproduce-without-hardware) · [Direct reader](#direct-reader) ·
+[Recovery](#recovery) · [Measurements](../benchmarks/phase52.md)
+
+## What the VM tests establish
+
+**Vivint Outdoor Camera Pro Gen 2.** The worker selects the HD path from a
+scoped ODC350 record, pulls live video and reconnects after transport loss.
+A real camera still needs an authorized current record, stream credentials,
+a reachable local endpoint and verified timing. Check that the official
+app and vendor recording continue to work alongside the reader.
+
+**Standalone eufy SoloCam S340.** The worker reads an already published
+T8170 endpoint on the camera's own IP for one bounded session. Confirm the
+standalone topology, publication, authentication, timing, power use and
+continued native event capture. The test assumes no HomeBase, P2P wake
+or cloud access.
+
+**Missed footage.** Argus requests recordings from a private test provider,
+rejects bad transfers, retries interruptions, verifies playback and adds
+the footage to the archive. A real provider must be authorized to list and
+fetch finalized recordings with accurate camera identity and picture times.
+Neither vendor provider exists in Argus yet.
 
 A live reader can record continuously for as long as the source supplies
 usable video. It cannot keep a sleeping camera filming, restore pictures
@@ -183,3 +202,5 @@ A HomeBase 3 transfer cannot establish standalone T8170 behavior. Until an
 authorized provider supplies those facts, real automatic clip retrieval
 remains unverified. Unavailable, expired and never-recorded intervals stay
 unknown.
+
+[All guides](README.md) · [Camera research](camera-research.md) · [Recorder operations](operations.md)

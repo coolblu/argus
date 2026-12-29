@@ -1,4 +1,4 @@
-# Debian recorder operations
+# Install the Debian recorder
 
 Use this runbook in a disposable **Debian 13 amd64** VM with synthetic
 video first. It describes an operator-managed installation. Installing the
@@ -10,55 +10,15 @@ guest. The physical host, disk firmware, network, UPS and GPU each need
 separate qualification. Keep existing alarms and recording systems running
 independently.
 
+[Host](#prepare-the-host) · [Package](#install-a-reviewed-build) ·
+[Access](#protect-management-access) · [Power](#monitor-power-and-hardware) ·
+[Storage](#configure-an-ssd-for-synthetic-capture) · [First start](#run-the-installed-unit-once) · [Host check](#check-the-host)
+
 ## First local run
 
-Start with the recorder alone. The [smoke test](../scripts/smoke) runs as
-an ordinary user on a local Linux filesystem. It needs Python 3, FFmpeg
-with libx264, a new output directory and more than 512 MiB free after
-building. It uses private Unix sockets and leaves service and disk
-configuration unchanged. No GPU driver, network, model or camera is required.
-
-From a reviewed checkout on a Debian 13 amd64 build VM, provision
-`build-essential git ca-certificates ffmpeg libclang-dev pkg-config
-libavformat-dev libavcodec-dev libavutil-dev python3` and
-[rustup](https://rustup.rs/). The checkout pins the Rust toolchain.
-Fetch once on the build VM, then disconnect it and run the remaining
-commands offline. A complete release also needs the [CI checks](ci.md).
-
-```sh
-cargo fetch --locked
-cargo build --offline --locked --release -p argus-recorder --features archive
-./scripts/smoke ./target/release/argus-recorder ./recordings/smoke
-```
-
-Expect live `ready=1` on both connections, four verified two-second
-fragments, exactly `unknown 4000..5000 ms` and a final `PASS 80 pictures`
-line. The reconnect message and gap are deliberate. The check starts
-the actual `serve` process, reconnects a synthetic H.264 feed, drains it and
-scrubs the archive. FFmpeg separately decodes the inputs, stored video
-and two fast-start previews. All 80 picture hashes and timestamps must
-match, allowing each preview to start at zero. Reuse of an existing
-output path fails. Inspect errors before retrying in a fresh directory.
-
-```sh
-./target/release/argus-recorder history ./recordings/smoke/fixture 0 9000
-./target/release/argus-recorder verify ./recordings/smoke/fixture 0 9000
-# Optional, on a machine with a display
-ffplay -autoexit ./recordings/smoke/0-4000.mp4
-ffplay -autoexit ./recordings/smoke/5000-9000.mp4
-```
-
-For [iPhone playback](phone.md), export the verified archive from the
-checkout. Keep the archive, its database and the recorder sockets private.
-
-```sh
-./scripts/viewer ./target/release/argus-recorder ./recordings/smoke/fixture 0 9000 ./recordings/view --name 'Test camera'
-```
-
-This tests a short CPU-only recording. Camera support, inference performance
-and physical power-loss durability still need separate validation. Keep
-the test directories separate from camera archives. Leave services
-disabled for this test.
+[Build and test the recorder](getting-started.md) as a regular user before
+installing the service. Check both connections, the one-second gap and all
+80 pictures. Run the [full CI job](ci.md) before preparing a release.
 
 ## Prepare the host
 
@@ -198,6 +158,8 @@ margin. Never trigger a simulated shutdown on a live recorder. Test USB
 loss, battery replacement and recovery during a dedicated maintenance
 window with independent protection.
 
+### CPU and GPU support
+
 The Debian recorder uses the system FFmpeg libraries for CPU decoding.
 The [compact build](../benchmarks/compact.md) and experimental Rust
 decoder benchmarks are separate. Some damaged streams can still decode
@@ -252,16 +214,32 @@ install -d -o argus -g argus -m 0700 "$volume/fixture"
 SH
 ```
 
-| Setting | Meaning |
-| --- | --- |
-| `volume_id` | Required, 1–48 lowercase ASCII letters, digits, underscores or hyphens. Start with a letter or digit. Camera IDs follow the same rule. |
-| `reserve_mib` | Required positive free-space floor in MiB, measured using blocks available to the service user. The example preserves 192 GiB. |
-| `max_used_mib` | Required positive high-water mark for **the entire filesystem**, including the OS and other applications. The example is about 750 GB decimal. |
-| `idle_ms` | Optional, 100–60,000. The default is 10,000. Set above normal GOP spacing and expected source stalls. |
-| `archive_fragments` | Optional, 1–3,600, default 60. A file with 60 two-second GOPs holds about two minutes. |
-| `source_clock` | Optional, `media` by default. Use `unix_ms` for a trusted [UTC mapping](#source-clocks) in a new camera directory. |
-| `recover_since_ms` | Optional, off by default. Fixed UTC go-live time in Unix milliseconds for [automatic recovery](direct.md#recovery). Requires `source_clock=unix_ms` and a trusted local history provider. |
-| `source_format` | Optional, `mpegts` by default. A producer with original picture or packet boundaries can use [`h264`, `hevc` or `rtp_h264`](#picture-and-packet-inputs). |
+### Required settings
+
+- `volume_id` accepts 1–48 lowercase ASCII letters, digits, underscores or
+  hyphens. Start with a letter or digit. Camera IDs follow the same rule.
+- `reserve_mib` sets the minimum free space in MiB using blocks available
+  to the service user. Set a positive value. The example preserves 192 GiB.
+- `max_used_mib` sets a positive usage limit for **the entire filesystem**,
+  including the OS and other applications. The example allows about 750 GB
+  decimal.
+
+### Optional settings
+
+- `idle_ms` accepts 100–60,000 and defaults to 10,000. Allow for normal
+  keyframe spacing and expected source stalls.
+- `archive_fragments` accepts 1–3,600 and defaults to 60. A file with 60
+  two-second groups of pictures holds about two minutes.
+- `source_clock` defaults to `media`. Use `unix_ms` for a trusted
+  [UTC mapping](inputs.md#source-clocks) in a new camera directory.
+- `recover_since_ms` sets the fixed UTC go-live time in Unix milliseconds
+  for [automatic recovery](direct.md#recovery). Recovery defaults to off.
+  It needs `source_clock=unix_ms` and a trusted local history provider.
+- `source_format` defaults to `mpegts`. If the producer has original
+  picture or packet boundaries, consider
+  [`h264`, `hevc` or `rtp_h264`](inputs.md#picture-and-packet-inputs).
+
+### Space limits
 
 Capture requires both space checks and 1,024 available inodes. The guard
 also checks the byte count of each encoded fragment before writing it.
@@ -272,7 +250,7 @@ and can cost video. No footage is automatically deleted. At 12 Mbit/s
 aggregate, video alone uses about 129.6 GB/day. Estimate days from the
 remaining budget and observed **on-disk** growth, including the index.
 
-### Run the installed unit once
+## Run the installed unit once
 
 ```sh
 sudo -u argus argus-recorder check-config /etc/argus/recorder.conf &&
@@ -312,58 +290,15 @@ To undo a **fixture-only** installation, confirm no other instances or
 manual workers are in use. Stop the fixture, then run `sudo apt remove
 argus-recorder`. This leaves the configuration, service identity, index
 and recordings in place. Reinstalling uses the existing state. For an
-upgrade, follow the [rollback procedure](#operate-stop-and-roll-back)
+upgrade, follow the [rollback procedure](operations.md#operate-stop-and-roll-back)
 with a compatible package and archive snapshot.
 
-### Supply an ongoing source
-
-Choose a new camera ID and private recording directory for a qualified
-source. For an instance named `front`, a trusted producer must listen on
-`/run/argus/front/source.sock`, accept reconnects and send the configured
-format. It owns cleanup of
-that path. The recorder owns `health.sock` and the optional local
-[`analysis.sock`](analysis.md). The private runtime directory
-survives a service restart, then disappears on reboot. Coordinate lifetimes
-and remove a stale producer socket only when no producer owns it.
-The [media contract](../README.md#experimental-linux-archive) requires a
-stable time origin, supported cadence and decodable independent GOPs.
-Check the rate signaled by the encoded video as well as the container
-timestamps. The [archive verifier](../benchmarks/packet-reader.md)
-requires the decoder to report a matching rate. In particular a playable
-HEVC export with no encoded timing can leave an unknown interval.
-For the default 188-byte MPEG-TS packets, use a single picture per PES
-on a stable video PID. Include the
-length where possible. Keep the six-byte prefix in the first packet and
-the span within 357 transport packets, including tables and padding.
-Then an interrupted picture can be held back without losing its predecessor.
-Check packet continuity before remuxing. Changing the encoded frame rate
-to cover upstream losses can make missing footage appear continuous.
-Only the first video track is copied. Camera enrollment is separate.
-
-For FFmpeg producers, [`-omit_video_pes_length 0`](https://github.com/FFmpeg/FFmpeg/blob/n7.1.5/doc/muxers.texi#L3101-L3106)
-asks for explicit lengths. [The muxer still writes zero](https://github.com/FFmpeg/FFmpeg/blob/n7.1.5/libavformat/mpegtsenc.c#L1667-L1679)
-when the picture and headers exceed the 16-bit field. Check complete
-pictures before forwarding them, especially large keyframes. Verify a
-test interruption at the producer and at the local socket separately.
-A new length attached to previously damaged bytes cannot reveal the loss.
-
-If the journal reports a transport error, check the affected interval
-with `argus-recorder verify DIR --ticks90k START END`. Use [the camera's
-own clock](#source-clocks) for both endpoints.
-The service can start a separate file at a later clean keyframe on the
-same clock. It can report the earlier damage again when the connection
-closes. With no reliable earlier timestamp, reconnect using a trusted
-origin. A healthy service tells you that it can receive new footage.
-It cannot establish continuity of the preceding recording.
+## Check the host
 
 ```sh
-sudo systemctl status argus-recorder@front.service
-sudo journalctl -u argus-recorder@front.service -n 40
-sudo -u argus argus-recorder verify /srv/argus/recordings/front 0 8000
 sudo /usr/sbin/argus-host-check --disk /dev/nvme0n1 --gpu
 ```
 
-Use the actual media or UTC interval in place of `0 8000`.
 Replace the example disk with the actual **whole disk**. Repeat `--disk`
 for each device. Omit `--gpu` for CPU-only commissioning. This read-only
 check reports labels, never raw account names, peers or SMART output.
@@ -374,320 +309,10 @@ pixels. Missing utilities or unavailable hardware require review.
 It cannot establish firewall reachability, conditional SSH policy, backup
 quality, actual UPS runtime, camera readiness or inference throughput.
 
-## Picture and packet inputs
+## Supply an ongoing source
 
-`serve` accepts one video track per connection. Select the format in
-that camera's configuration. The [instance override](#source-clocks)
-lets cameras share storage settings while using different inputs.
-The recorder has no access to the camera network. A trusted local producer
-must establish the source identity, obtain authorized video and supply
-timing before it writes to `source.sock`. Keep preview frames, synthesized
-slates, audio, other cameras and credentials off this socket.
+After the fixture succeeds, give each new camera its own directory. Follow
+the [producer setup](inputs.md) to choose the input format and clock, then
+[check readiness](operations.md#interpret-health) on the active connection.
 
-For all three new formats, send the optional clock header described below
-first. Then send a little-endian 32-bit picture duration in 90 kHz ticks
-once per connection. Supported steps are 9000, 6006, 6000, 3600, 3003 and
-3000. Require a fixed cadence, no B pictures, a single active set of
-decoder parameters and regular independent pictures. Argus refreshes
-the MP4 initialization on an observed parameter change and resumes at
-independent video. Multiple simultaneous parameter sets are unsupported.
-Never round a jittery source, number
-received frames consecutively to hide losses or assign receipt time as
-capture time. Reconnect on a source restart or profile change.
-
-### Complete pictures
-
-Use `h264` or `hevc` when the source already identifies complete compressed
-pictures. For each picture send a nonnegative, unwrapped local PTS in
-90 kHz ticks (64 bits, up to signed 64-bit range), then the original
-byte length (32 bits), then exactly one Annex B access unit. Both integers
-are little-endian. The picture limit including headers is 4 MiB.
-Supply in-band SPS and PPS at the first usable IDR, plus VPS for HEVC.
-HEVC clean random access pictures also work in the no-reordering profile.
-
-In Python, the on-wire representation after the optional clock header is
-
-```python
-sock.sendall(struct.pack("<I", step))
-for pts, declared_size, picture in source:
-    if len(picture) != declared_size:
-        raise ValueError("incomplete source picture")
-    sock.sendall(struct.pack("<QI", pts, declared_size))
-    sock.sendall(picture)
-```
-
-Obtain the length from the original trusted boundary. If a producer has
-already emitted a length and cannot finish that picture, close the
-connection immediately. If it discovers damage before sending, omit the
-whole picture and preserve the next picture's original PTS. Measuring
-bytes after a relay has silently truncated a picture cannot detect the cut.
-
-### Ordered H.264 RTP
-
-Use `rtp_h264` for one negotiated 90 kHz video track **before**
-depacketization. The receiver owns authentication, decryption, jitter
-buffering, retransmission repair and removal of non-media tracks. Keep the
-original media sequence numbers and marker bits. Send the session fields
-once, immediately after the step, with no alignment padding. Then use
-[RFC 4571](https://www.rfc-editor.org/rfc/rfc4571#section-2) lengths.
-
-```python
-sock.sendall(struct.pack("<IIIBHQ", step, ssrc, base_rtp_timestamp,
-                         payload_type, expected_first_sequence, local_pts_at_base))
-for packet in ordered_video:
-    sock.sendall(struct.pack("!H", len(packet)) + packet)
-```
-
-The base is a 32-bit RTP timestamp mapped to a nonnegative 64-bit local
-PTS in ticks. Supply the expected first 16-bit media sequence number
-from the trusted receiver. Anchoring blindly to the first surviving
-packet can conceal startup loss. Use dynamic payload types 96–127 and
-[RFC 6184](https://www.rfc-editor.org/rfc/rfc6184#section-5) single NAL,
-STAP-A or FU-A packets in decoding order. Exclude RTSP interleaving
-headers, RTCP, SRTP, RTX and FEC. A change of track requires a new
-connection. This input expects in-band configuration. If parameter
-sets exist only in session metadata, the producer must validate and
-assemble complete pictures with the matching headers. Use `h264` for
-that case.
-
-The recorder logs `rtp_loss`, `source_gap`, `source_wait` and
-`source_resume` as applicable. It closes the usable prefix before a gap
-and waits for independent video. Missing packets can make an entire
-prediction chain unusable. A partial final picture or RTP record ends the
-session with an error after draining the prefix. Query the archive for
-actual coverage. Neither an empty queue nor a healthy connection proves
-that video existed before the receiver. See the [loss tests](../benchmarks/phase49.md).
-
-## Source clocks
-
-Use one clock per camera directory. With `media` the producer starts with
-the configured media format on every connection. It must maintain one time
-origin across reconnects. The recorder has no UTC mapping for this input.
-
-With `unix_ms` the producer starts **each** connection with exactly 16
-bytes. Send ASCII `ARGUS01` and a newline, followed by eight bytes
-representing a positive little-endian unsigned Unix millisecond value.
-Then send the configured format. For MPEG-TS a synthetic producer can write
-`b"ARGUS01\n" + struct.pack("<Q", epoch_ms) + transport`. A new origin
-requires a new connection. Send the complete header within `idle_ms`.
-
-The value identifies **PTS zero** for that connection. A first picture
-at local 400 ms appears at `epoch_ms + 400`. Preserve the 90 kHz clock
-and cadence, including missing frames. Prefer a normalized local origin
-near zero. Supply the corresponding UTC mapping before any packets.
-Use a source with reliable capture timing. Receipt time, a motion
-notification and a session's start time can all differ from exposure time.
-If the mapping is uncertain, keep the recording on an independent media
-timeline until the relationship is established. Requalify after clock
-resets, device sleep or firmware changes.
-
-Supply one presentation timestamp per picture. The supported streams
-have no reordering. A supplied decode timestamp must agree. The worker
-counts 33-bit wraps within a connection, including before the first keyframe.
-It rejects a repeated timestamp or a forward step of 2,147,483,647 ticks
-or more (about 6 h 38 min). The MP4 writer could otherwise rewrite a long
-jump as one tick. A reset near a wrap can look like forward progress.
-Reconnect with a fresh, trusted origin on a reset or extended pause.
-Raw media time cannot recover the number of wraps before a connection.
-
-When a producer knows the first picture's Unix timestamp in 90 kHz
-ticks, split it with integer division by 90. Send the quotient as the
-header's milliseconds and the remainder as the first local PTS. Add
-the original clock deltas to that PTS. For example, 14 pictures at
-15 fps span 84,000 ticks. If the first starts at local tick 1, the
-next contiguous connection begins 933 ms later in the header and at
-local tick 31. Rounding each session to milliseconds can invent gaps
-and overlaps. Recompute from the source clock on every connection.
-See the [reconnect experiment](../benchmarks/phase48.md#mapping-a-reconnecting-source).
-
-The template normally shares one configuration. For a timed camera
-named `front`, create a complete `/etc/argus/front.conf` with the same
-volume settings and permissions, and set `source_clock=unix_ms` in it.
-Run `sudo -u argus argus-recorder check-config /etc/argus/front.conf`.
-With the instance stopped and a fresh volume directory for `front`,
-use `sudo systemctl edit argus-recorder@front.service` to apply this
-drop-in to that instance only.
-
-```ini
-[Service]
-ExecStart=
-ExecStart=/usr/bin/argus-recorder serve %i /etc/argus/front.conf /srv/argus/recordings /run/argus
-```
-
-Media-clock archives use index version 3. Unix-clock archives use
-version 4. The service exits 78 for an incompatible clock or unsupported
-index version. The input header still uses milliseconds. The stored
-timestamps include the applied origin exactly once. The [archive
-commands](../README.md#experimental-linux-archive) take milliseconds by
-default. Use `--ticks90k` for exact unrounded timestamps and intervals.
-
-## Upgrade a millisecond archive
-
-Fresh cameras need no conversion. Drain **all** recorder instances before
-replacing the Debian package. The package refuses replacement while any
-instance is active. Then convert and validate each stopped camera separately.
-Keep independent recording available throughout maintenance.
-
-1. Stop the source, service, readers and analysis workers. Prevent
-   automatic restarts. Record the clock domain, the old revision, original
-   indexed ranges, original gaps and file inventory. Keep the compatible
-   binary. Close all query sessions before changing schema.
-2. Preserve the **whole** stopped camera on a separate trusted volume,
-   including hard links, hidden pending files and the matching SQLite
-   state. Follow the [copy checks](#move-to-a-different-disk). Work on
-   a disposable copy first. Reserve room for both indexes, the WAL
-   and temporary sorting space proportional to the fragment count.
-3. Use the new executable as the archive owner. For example, with the
-   stopped camera copy at `/srv/argus/recordings/front` run
-
-   ```sh
-   camera=/srv/argus/recordings/front
-   sudo -u argus argus-recorder migrate "$camera"
-   sudo -u argus argus-recorder recover "$camera"
-   ```
-
-   Check each exit status before continuing. `migrate` takes the camera
-   lock and replaces the millisecond index under one immediate transaction.
-   Versions 0 and 1 become version 3. Version 2 becomes version 4.
-   The conversion checks integer bounds before multiplying by 90,
-   preserves media identity and byte ranges, and rebuilds merged history.
-   It leaves media and pending links untouched. It refuses current or
-   unrecognized layouts, unsafe extensions and clock changes.
-4. Compare original media hashes, indexed intervals, unknown intervals
-   and recovered pending data. Run `verify DIR --ticks90k START END`
-   across the full retained clock range and check representative
-   playback before enabling the service. Old checksums and timestamps
-   still require a fresh scrub. The conversion cannot recover a previously
-   rejected tail in a sealed file. Preserve originals for separate
-   investigation. Never supply a new clock by changing `user_version`.
-5. Start one instance and verify new commits and health before repeating
-   elsewhere. Older readers and writers cannot use the new schema.
-   For rollback, stop all users and preserve any post-upgrade evidence
-   separately. Restore the matching old volume snapshot, binary and
-   settings together. Do not overwrite newer media with the old snapshot.
-
-## Interpret health
-
-Read the single line as space-separated `key=value` fields. Use names
-and tolerate new fields. Counters are per process. Only a verified
-observation from the current connection supplies the following detail.
-
-| Field | Interpretation |
-| --- | --- |
-| `media_end_90k`, `media_end_ms`, `sequence` | Exact exclusive end in ticks, its millisecond floor and the relation to the prior maximum end. Values include `first`, `contiguous`, `gap`, `overlap` and `nonadvancing`. The maximum survives restart. A late clip can fill an earlier gap. |
-| `freshness`, `capture_age_ms` | Signed UTC age of that end. The difference is rounded down after subtraction. `future` is negative, `late` exceeds `idle_ms` and `recent` is in between. `unmapped` and `none` indicate no usable clock comparison. A bad source or host clock can skew the result. |
-| `picture`, `unchanged_ms` | `changing`, `unchanged`, `single` or `unknown`. Duration accumulates across adjacent multi-picture fragments with matching still imagery. |
-| `offer` | Latest attempt to share selected pictures with a [local worker](analysis.md). `idle` means no subscriber, `disabled` means no listener, `queued` means handed to the socket, `full` means three credits are in use and `failed` means selection or transfer failed. |
-| `offered`, `offer_missed` | Cumulative queued batches and missed offers due to a full queue or failed handoff. Neither proves model completion. The receipt database tracks that separately. |
-| `repeat` | `yes` if a matching visual fingerprint appeared among the last 32 accepted fragments in this process, `no` otherwise, `unknown` if unavailable. Fingerprints cover visible I420 pixels. Real stillness, repeated content and collisions are possible. |
-| `sync_us`, `queue_us`, `read_us`, `decode_us`, `index_us` | Latest fragment's media sync, verifier queue, checked read and staging, worker decode and reply, and durable index update. These exclude capture, mux lookahead and transport delay. |
-
-On a clean archive shutdown, the `verification peak` log reports the
-slowest successful live commit. Its `total_us` starts **after** media sync
-and ends when SQLite commits. The same fragment's `queue_us`, `read_us`,
-`decode_us` and `index_us` account for that time within 3 µs of rounding.
-`sync_us` is separate. `wait_ms` is the largest queue wait across all
-attempts, which can belong to a different fragment. With no successful
-commit, the total and stage fields stay zero. Use the health counters
-to distinguish that case from a fast recorder.
-
-`ready=1` means the current connection is making verified recording
-progress. A replay, a quiet room or a late clip can also satisfy it.
-Use `history` and `verify` to investigate gaps. Imagery hints never veto
-coverage or authorize deletion. Logs and commit notifications are
-best effort. `log_loss=1` flags dropped diagnostic bytes on a blocked
-service pipe or journal socket since process start. Preserve a separate
-health check even when logs look quiet.
-
-## Operate, stop and roll back
-
-- Only `health` exit 0 means a fresh verified commit on the current
-  connection. Exit 3 means waiting, idle, verifying, rejected, pressure
-  or stale. Other errors include an unreachable status socket.
-  `verified` and `rejected` count this worker's decisions since boot of
-  the process. Age begins after the fragment's media bytes have been
-  synced. It excludes capture and media write delay. Alert on failed units,
-  stale coverage, pressure, rising rejection counts and gaps. An active
-  service alone cannot establish coverage. Check sleeping sources against
-  their expected availability.
-- A rejection with `event=decode_unresolved` means two decoders returned
-  the same ambiguous error. A failed allocation can look like damaged
-  media. The interval stays unknown, and the affected file retains its
-  `.pending` link even if the following group is torn. Check the instance's
-  memory and logs. After fixing resource issues, use the next restart or
-  stop that instance and run `recover` on its directory. Check gaps again
-  with `verify`. Later groups can succeed even with one group outstanding,
-  so a successful recovery exit alone does not certify every interval.
-  A genuinely damaged group can remain pending across restarts.
-- Each template instance gets its own process, write path and cgroup.
-  Instances share a Unix identity and disk. They are one trust domain.
-  FFmpeg and the decoder stay inside that instance. The unit prioritizes
-  CPU and I/O, uses a 512 MiB memory high threshold and a 768 MiB cap.
-  An OOM or crash can lose uncommitted video. A malformed configuration
-  exits 78 and suppresses automatic restart. Inspect errors before restarting.
-- Scheduling weights cannot guarantee a decoder will run in time. A
-  verifier waits up to 15 seconds for a reply and can retry the same
-  checked bytes once in a fresh process. Two stalled decoders can take
-  down that camera's service. Check the instance journal for decoder
-  retries and restarts, then reconcile the pending media and check the
-  exact interval around the outage. Keep model jobs and CI outside the
-  recorder units. Reserve CPU, memory and storage headroom for capture
-  and recovery across all cameras before increasing analysis load.
-- `verification queue full` means that camera has paused reads. A live
-  source may discard video while blocked. If a mux write times out during
-  this pause, the archive recorder waits up to 30 more seconds for a
-  writable socket, then retries only the unsent bytes. That write has
-  its own `idle_ms` allowance. A close overlapping a full queue also
-  gets 30 seconds beyond `idle_ms`. These are separate waits. Neither
-  extends the systemd stop deadline. If pressure recurs, reduce competing
-  load and check storage latency before restarting the recorder.
-- Enable only tested instances with `systemctl enable --now`. Drain the
-  source, then `systemctl stop` each instance. SIGTERM goes to the
-  supervisor first. Its drain is bounded by the service's 90-second
-  stop deadline. Check exit status, pending files and playback. Record
-  downtime as unknown and arrange independent recording during maintenance.
-- Before replacing the package, stop all instances and any manually
-  launched workers. The package manager blocks replacement of active
-  template services. Back up the **whole** stopped archive and settings.
-  For rollback use `sudo apt install --allow-downgrades "$previous_deb"`
-  with an approved prior build after verifying its digest and schema
-  compatibility. Restore matching configuration and the [correct archive
-  snapshot](#upgrade-a-millisecond-archive). Start one instance,
-  verify old footage, gaps and new commits, then resume the rest.
-  Disable instances before removal. Keep recordings and service identity
-  until intentional decommissioning.
-
-## Move to a different disk
-
-Schedule an outage. Keep the original volume intact. Never migrate a live
-SQLite database by copying just its main file. Use a trusted local target
-that preserves POSIX ownership, hard links and durability. This procedure
-assumes a fresh filesystem with sufficient capacity.
-
-1. Drain every source, writer, reader and verifier. Prevent restarts for
-   the entire copy. Mount the new disk at a separate temporary mount
-   point and independently compare its UUID and device against the
-   intended hardware. Check the empty target and mount options. Never
-   format a device or copy over an unverified destination.
-2. With `src=/srv/argus/recordings` and `dst` set to the **mounted**
-   target, verify `mountpoint -q "$dst"` and inspect `findmnt -T` for
-   each path. Copy as root with `cp -a --reflink=never "$src/." "$dst/"`,
-   run `sync`, then `sudo /usr/sbin/argus-verify-copy "$src" "$dst"`.
-   Abort on error. This compares relative names, file bytes, ownership,
-   modes and hard-link relationships, including pending and SQLite state.
-   It rejects shared filesystems, active stage locks, special files,
-   symlinks, nested devices and nonempty `lost+found`. A full comparison
-   reads both copies. It cannot validate ACLs, filesystem health, trusted
-   origin, concurrent modifications or the contents of already damaged video.
-3. While writers are stopped, issue a **fresh** ID on the new target,
-   update the configuration, and sync. Keep the old marker unchanged.
-   Unmount the temporary mount. Change the persistent UUID mount for the
-   recording path, run `systemctl daemon-reload` and mount the destination.
-   When the old archive shares the root filesystem, mounting over its
-   directory hides it without freeing its space. Budget for this.
-4. Verify the mounted UUID, marker, permissions, `storage` and independent
-   `verify` queries for each camera against pre-migration results.
-   Reboot with a controlled test source. Confirm a new commit and playback
-   after reboot. If cutover fails, stop writers, retain any new data
-   separately and restore the original mount, ID and configuration.
-   Never merge histories or discard the source automatically.
+[All guides](README.md) · [Direct streaming](direct.md) · [Recorder operations](operations.md)

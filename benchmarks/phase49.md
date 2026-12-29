@@ -1,6 +1,6 @@
 # Home camera input and packet loss
 
-The [Debian recorder](../docs/debian.md#picture-and-packet-inputs) can now
+The [Debian recorder](../docs/inputs.md#picture-and-packet-inputs) can now
 receive original compressed pictures or ordered H.264 RTP instead of
 requiring an intermediate MPEG-TS conversion. This is an opt-in change.
 Existing producers still speak MPEG-TS. None of the tests enrolled a

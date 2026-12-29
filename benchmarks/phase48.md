@@ -48,7 +48,7 @@ validate the declared final sample duration or the origin of an edited
 track. The recorder checks both against its narrow fragmented MP4
 profile. The verifier refuses gaps within a group, inconsistent declarations
 and decoder-reported corruption. It cannot detect every upstream loss.
-Use [exact queries](../README.md#experimental-linux-archive)
+Use [exact queries](../docs/archive.md#exact-timestamps)
 for partial milliseconds. The old history view counts only whole cells
 covered by the union of the indexed fragments.
 
@@ -157,7 +157,7 @@ Two local WebRTC peers carried a 15 fps H.264 stream across RTP sequence
 and timestamp wraps. Six connections each delivered 29 pictures from the
 received video. We used the same synthetic RTCP sender reports to place
 the first picture on a 90 kHz Unix timeline. The producer put whole
-milliseconds in the [session header](../docs/debian.md#source-clocks)
+milliseconds in the [session header](../docs/inputs.md#source-clocks)
 and retained the remaining ticks in the local PTS. All five joins were
 exact. A repeat with a 33-bit transport wrap in each connection also
 matched all 174 pictures. Omitting a picture left exactly 6,000 unknown
@@ -639,7 +639,7 @@ were recoverable. Restarting could not restore the lost 3.2 seconds.
 Larger pictures also filled the mux input socket during the stall.
 
 The [recorder](https://github.com/coolblu/argus/commit/95351bc)
-now allows [extra time](../docs/debian.md#operate-stop-and-roll-back)
+now allows [extra time](../docs/operations.md#operate-stop-and-roll-back)
 only for waits that overlap a full verifier queue. In the larger case
 the first write timed out again. The resumed transfer delivered all
 1,955,012 bytes in order, once each. Across the three stalled trials
@@ -725,7 +725,7 @@ pressure. Real-time capacity on the intended host remains unmeasured.
 
 ## Upgrade safety
 
-Follow the [offline migration procedure](../docs/debian.md#upgrade-a-millisecond-archive).
+Follow the [offline migration procedure](../docs/operations.md#upgrade-a-millisecond-archive).
 The new reader and writer reject old schemas until conversion. Old readers
 cannot interpret the new clock columns. Conversion preserves the original
 byte identities and rebuilds the interval projection from committed rows.

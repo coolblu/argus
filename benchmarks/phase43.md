@@ -221,7 +221,7 @@ might have no replay. Independent recording remains essential.
 
 ## Reproduce in a VM
 
-Use [the archive setup](../README.md) and [offline model inputs](vision.md#reproduction).
+Use [the archive setup](../docs/archive.md#record-an-archive) and [offline model inputs](vision.md#reproduction).
 Build the Rust binary with the matching 7.1 development headers. Keep
 the full distribution tools for generating fixtures and independently
 checking output. The default build and CI stay on those libraries.
