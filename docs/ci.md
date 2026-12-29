@@ -1,9 +1,11 @@
-# Run the checks on a trusted revision
+# Testing and continuous integration
 
-GitHub stores source. The runner is a disposable Linux VM with no access
-to cameras, the management network, recordings, hardware or deployment
-credentials. Use the same command locally and on a dedicated runner.
-There is no GitHub Actions workflow, webhook, listener or automatic deploy.
+Use [`./scripts/check`](../scripts/check) for development and
+[`./scripts/ci`](../scripts/ci) for a full offline run. Both run on
+demand. Neither script deploys to a recorder.
+
+[Local checks](#local-checks) · [Build VM](#prepare-the-build-vm) ·
+[Offline tests](#isolate-and-test) · [Packaging](#build-and-verify-the-debian-package)
 
 ## Local checks
 
@@ -23,15 +25,17 @@ pictures with an uninterrupted source and exercise corruption, collisions
 and process termination.
 
 The full job also checks the lockfile against RustSec and runs commissioning,
-loopback RTSP and [vision tests](../benchmarks/README.md#setup) without
+loopback RTSP and [vision tests](../benchmarks/methodology.md#vision-tests) without
 model weights. Give concurrent jobs separate checkouts or `CARGO_TARGET_DIR`
 values so different feature builds cannot replace one another's test binaries.
 
 ## Prepare the build VM
 
-For a local build, follow the [Linux quickstart](getting-started.md).
-The release checks below use Debian 13 x86-64 as a reproducible reference
-environment for the optional package.
+Use a disposable Linux VM with no access to cameras, the management
+network, private recordings or deployment credentials. The release checks
+below use Debian 13 x86-64 as a reference environment for the optional
+package. See [Linux prerequisites](getting-started.md#prerequisites) for
+other distributions.
 
 Leave room for build products and fixtures above the recorder's 512 MiB
 free-space reserve on the temporary filesystem. Below that reserve the
@@ -77,50 +81,48 @@ when provisioning the VM and keep it off the recorder.
 
 ## Isolate and test
 
-Disconnect the guest NIC. Keep loopback enabled for synthetic RTSP over
-TCP and UDP, along with private Unix sockets for the recorder. The checks
-run formatting, Clippy, Rust tests with and without the archive feature,
-documentation, commissioning and migration policy, actual decoded playback,
-and offline vision tests. The [source tests](../benchmarks/test_source.py)
-exercise intact and interrupted H.264, HEVC and H.264 RTP through the
-private socket, archive and independent playback checks.
-The [direct tests](../benchmarks/test_direct.py) exercise the optional
-Rust RTSP client and the [recovery tests](../benchmarks/test_recovery.py)
-supply finalized recordings over a synthetic private history socket.
-The [adapter tests](../benchmarks/test_adapter.py) use generated station messages,
-the Rust replay example and these same recorder checks. The optional
-[upstream comparisons](../benchmarks/adapters/README.md) run separately.
-CI requires neither a vendor library nor Node.
-The [export tests](../benchmarks/test_clip.py) compare compressed video and
-decoded pictures, then exercise incomplete, damaged and ambiguous MP4 files.
-The host checks use synthetic inputs in CI. They
-never consult the recorder's accounts, disks or devices.
-The [session suite](../benchmarks/sessions.md) also uses a synthetic
-HTTP lease server on loopback. [Retention tests](../benchmarks/evidence.md)
-read recorded bytes and score event coverage. No credentials, external
-model service or automatic deletion is involved.
-Set a time limit outside the job and retain the exit status and complete
-test log alongside the commit and RustSec revisions. Discard the VM.
+Disconnect the guest network interface. Keep loopback enabled for the
+test servers. The recorder also needs access to private Unix sockets.
 
 ```sh
 export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
 timeout 30m ./scripts/ci
 ```
 
-Use a host-side timeout and a scratch disk limit as well. The guest
-cannot enforce its own containment. Keep release packaging and deployment
-separate. The [load experiment](../benchmarks/phase46.md) measures
-contention and does not establish a secure isolation boundary.
+The job checks RustSec advisories, runs the local checks and tests the
+recorder with and without archive support. The additional suites use
+synthetic fixtures.
 
-A self-hosted GitHub Actions runner still requires GitHub Actions. A
-recorder sharing its CPU and SSD with builds also shares their failure
-domain. Prefer another host. If co-locating trusted jobs, start with one
-disposable VM, two vCPUs, 4 GiB RAM, no device passthrough or shared
-folders and an independently capped scratch disk. Bound CPU and disk I/O
-on the host. Measure capture lag and available space under load, cancel
-builds first and disable co-location if recording degrades. Never execute
-fork or pull-request code on the recorder. A Unix account or container
-alone is insufficient isolation for arbitrary build scripts.
+| Area | What the tests check |
+| --- | --- |
+| [Host](../benchmarks/test_host.py) | Commissioning and migration policy using simulated device and account data. |
+| [Source](../benchmarks/test_source.py) | Intact and interrupted H.264, HEVC and RTP through the recorder and independent playback. |
+| [RTSP](../benchmarks/test_ingest.py) | Local TCP and UDP streams, disconnects and corrupt input. |
+| [Direct reader](../benchmarks/test_direct.py) and [recovery](../benchmarks/test_recovery.py) | Rust RTSP client and retrieval of completed clips over a private history socket. |
+| [Adapters](../benchmarks/test_adapter.py) and [sessions](../benchmarks/sessions.md) | Generated station messages, Rust replay and a loopback HTTP lease server. |
+| [Import](../benchmarks/test_clip.py) and [viewer](../benchmarks/test_viewer.py) | Compressed and decoded pictures, damaged MP4s and incorrect timelines. |
+| [Analysis](../benchmarks/test_feed.py) and [retention](../benchmarks/evidence.md) | Interrupted consumers, replay, recorded byte counts and event coverage. |
+
+The [upstream client comparisons](../benchmarks/adapters/README.md) run
+separately. CI needs no vendor libraries, Node, credentials or model
+weights. For playback or rendering changes, also run the [browser
+checks](../benchmarks/phone.md#repeat) with Chromium and Playwright on
+synthetic footage.
+
+### Runner isolation
+
+Apply time, disk and resource limits on the host. Save the exit status
+and log with the commit and RustSec revisions, then discard the VM.
+Keep release packaging and deployment separate.
+
+Prefer a dedicated build host. If trusted jobs share a machine with
+recording, use a disposable VM without device passthrough or shared
+folders. Limit CPU, memory and disk I/O. Monitor capture lag and free
+space. Stop the build first if recording degrades. The [contention tests](../benchmarks/service-reliability.md#six-paced-services-while-compiling)
+show how compilation affects verification latency.
+
+Never run code from forks or pull requests on a recorder. A separate
+Unix account or container alone cannot isolate untrusted build scripts.
 
 ## Build and verify the Debian package
 
@@ -147,10 +149,5 @@ against the extracted recorder. This catches missing runtime libraries
 and exercises actual synthetic recording and playable MP4s without a camera.
 Repeat the guest boot and fault tests for changes to systemd units, account
 policy, package scripts, storage or shutdown handling.
-
-The offline suite also exports the two recordings and exercises the
-[phone viewer](phone.md) against altered media and timeline errors.
-For changes to playback or rendering, run the [browser checks](../benchmarks/phone.md#repeat)
-separately with Chromium and Playwright on synthetic footage.
 
 [All guides](README.md) · [Contribution rules](../CONTRIBUTING.md) · [Debian installation](debian.md)

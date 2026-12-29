@@ -66,9 +66,9 @@ inside a VM whose PID 1 leaves zombies behind.
 
 The Debian 13 VM exposed five AMD EPYC 9V74 vCPUs with a four-CPU quota
 and 16 GiB RAM. The launcher and recording groups shared CPUs 0–2.
-Other experiments ran concurrently in the VM. Use these results to
-assess integrity under pressure. They do not predict an unloaded host,
-the Ryzen desktop, its SSD or GPU, camera availability or detection recall.
+Other experiments ran concurrently in the VM. These results measure
+integrity under CPU pressure. They exclude physical storage performance,
+GPU acceleration, camera availability and detection recall.
 
 The five-minute run used the [compact FFmpeg 9.1](compact.md) release
 recorder on tmpfs. The shorter trials used the Debian FFmpeg 7.1.5
@@ -196,3 +196,5 @@ no verification queue filled.
 
 Codec settings, input content and VM contention affect these numbers.
 They cannot isolate the effect of changing decoder thread counts.
+
+[All benchmarks](README.md) · [Recovery and shutdown](../docs/operations.md)

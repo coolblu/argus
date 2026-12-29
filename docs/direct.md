@@ -1,41 +1,34 @@
-# Direct video and automatic gap recovery
+# Direct RTSP recording and gap recovery
 
-An optional Rust worker reads an authorized RTSP stream. A separate
-recovery path can ask a private history provider for missing footage.
-Both paths have been tested with synthetic sources in a Linux VM. Neither
-controls the camera, signs in to a vendor account, publishes a stream,
-changes monitoring or requires a NAS.
+The experimental `argus-ingest` worker reads an authorized RTSP stream
+and forwards video to a [camera worker](service.md). The recorder can
+also request missed intervals from a separate, trusted history provider.
+Both paths have been tested with simulated sources.
 
-[VM test](#reproduce-without-hardware) · [Direct reader](#direct-reader) ·
-[Recovery](#recovery) · [Measurements](../benchmarks/phase52.md)
+[Run the tests](#reproduce-without-hardware) · [Direct reader](#direct-reader) ·
+[Recovery](#recovery) · [Measurements](../benchmarks/direct-ingest.md)
 
-## What the VM tests establish
+## Supported inputs
 
-**Vivint Outdoor Camera Pro Gen 2.** The worker selects the HD path from a
-scoped ODC350 record, pulls live video and reconnects after transport loss.
-A real camera still needs an authorized current record, stream credentials,
-a reachable local endpoint and verified timing. Check that the official
-app and vendor recording continue to work alongside the reader.
+The reader accepts two [endpoint profiles](../crates/argus-ingest/src/main.rs).
+Neither profile signs in to a vendor account, enables streaming on the
+camera or changes its recording settings.
 
-**Standalone eufy SoloCam S340.** The worker reads an already published
-T8170 endpoint on the camera's own IP for one bounded session. Confirm the
-standalone topology, publication, authentication, timing, power use and
-continued native event capture. The test assumes no HomeBase, P2P wake
-or cloud access.
+| Profile | Required input | Session behavior |
+| --- | --- | --- |
+| Vivint `ODC350` | A camera record scoped to the authorized panel with direct HD access enabled. | Can reconnect after transport loss. A time limit selects one session. |
+| eufy `T8170` | An already published RTSP endpoint on the standalone camera's own IP address. | One bounded session. No station relay or P2P wake command. |
 
-**Missed footage.** Argus requests recordings from a private test provider,
-rejects bad transfers, retries interruptions, verifies playback and adds
-the footage to the archive. A real provider must be authorized to list and
-fetch finalized recordings with accurate camera identity and picture times.
-Neither vendor provider exists in Argus yet.
+A recorder can only save pictures the source supplies. Ending a stream
+may leave the endpoint published and drawing power. Check [camera
+compatibility](camera-research.md) and verify that independent recording
+and alarms continue to work.
 
-A live reader can record continuously for as long as the source supplies
-usable video. It cannot keep a sleeping camera filming, restore pictures
-that were never captured or turn an event-only subscription into a DVR.
-The [device evidence](camera-research.md) explains why a solar T8170 is
-unsuitable for an unqualified permanent pull. Ending RTSP playback can
-leave publication active and consuming battery. Keep the native recorder
-and alarm independent.
+**Recovery requires a history provider.** The tests use a provider that
+can list and transfer completed recordings with a camera identity and
+valid picture times. Argus can verify these transfers, retry interruptions
+and add missing video to the archive. Vendor history clients are still
+unimplemented.
 
 ## Reproduce without hardware
 
@@ -136,7 +129,7 @@ runtime with timeouts and recorder-disconnect cancellation. This optional
 feature adds 105 entries to the workspace lockfile. The release worker was
 2.61 MiB in this VM. The recorder dependency tree excludes Retina and
 Tokio. FFmpeg libraries still mux and verify the archive. See the
-[VM comparison](../benchmarks/phase52.md).
+[VM comparison](../benchmarks/direct-ingest.md).
 
 ## Recovery
 
@@ -196,11 +189,9 @@ A crash after publication can repeat a listing safely. Use `verify` to
 inspect current playback and gaps. Watch `recovery_unavailable` and
 `recovery_deferred` separately from live readiness.
 
-The existing Vivint inbox handles scoped event references. A history ID
-or event time alone lacks the timing and media evidence required here.
-A HomeBase 3 transfer cannot establish standalone T8170 behavior. Until an
-authorized provider supplies those facts, real automatic clip retrieval
-remains unverified. Unavailable, expired and never-recorded intervals stay
-unknown.
+The Vivint inbox stores event references. A history ID or event time
+alone cannot prove which pictures a clip contains. Likewise, a transfer
+from a paired station does not establish access to a standalone camera.
+Unavailable, expired and never-recorded intervals stay unknown.
 
-[All guides](README.md) · [Camera research](camera-research.md) · [Recorder operations](operations.md)
+[All guides](README.md) · [Camera compatibility](camera-research.md) · [Recorder operations](operations.md)

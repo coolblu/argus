@@ -1,9 +1,9 @@
-# Phase 3.5 · Recording cost and failure windows
+# Segment duration, recording cost and loss on interruption
 
-Keep two-second cuts as the default. Each closed file still passes an
-independent decode and fixed-rate timing checks before indexing. FFmpeg
-now passes decoded frames by reference to the timing reporter. The previous
-path serialized the raw pixels and calculated a checksum Argus discarded.
+Longer segments reduced file creation and CPU use but left more video
+at risk during an abrupt stop. The revised verifier passed decoded frames
+by reference to the timing reporter. The [baseline](continuous.md) serialized
+the raw pixels and calculated a checksum Argus discarded.
 Neither path compares against a known-good image at runtime. The benchmark
 does that separately using the synthetic source and raw decoded frames.
 
@@ -11,8 +11,8 @@ does that separately using the synthetic source and raw decoded frames.
 
 Linux VM, AMD EPYC 9V74, four-CPU quota, 16 GiB memory, overlay filesystem,
 Rust 1.101.0 release, FFmpeg 7.1.5. All streams were local synthetic MPEG-TS
-over Unix sockets. The [benchmark guide](README.md) explains the profiles,
-pacing, timing and checksum comparison. Repeat from the repository root.
+over Unix sockets. The [methods guide](methodology.md#controls-and-interpretation)
+explains the profiles, pacing, timing and checksum comparison. Repeat from the repository root.
 
 ```sh
 cargo build --release --locked
@@ -32,16 +32,16 @@ file, excluding the wait for the keyframe and segment closure.
 
 | Cut target | Files | CPU seconds | Wall incl. drain | Peak PSS | Max queue wait | Max through publication |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Phase 3, 2 s | 600 | 138.34 | 42.32 s | 943 MiB | different clock | unavailable |
+| Baseline, 2 s | 600 | 138.34 | 42.32 s | 943 MiB | different clock | unavailable |
 | 2 s | 600 | 146.76 | 42.65 s | 904 MiB | 3.583 s | 5.479 s |
 | 4 s | 300 | 98.92 | 43.51 s | 901 MiB | 0.034 s | 3.452 s |
 | 8 s | 150 | 85.51 | 45.24 s | 959 MiB | 0.024 s | 5.209 s |
 
 All matched the source. No trial filled the eight-job queue. The initial
-decoder-only trial took 123.41 CPU seconds. That improvement over Phase 3
+decoder-only trial took 123.41 CPU seconds. That improvement over the baseline
 did not repeat in the final two-second run. VM scheduling and process
 startup costs vary. Treat these as single observations. Four seconds used
-28% less CPU than the Phase 3 run and halved file creation. Eight seconds
+28% less CPU than the baseline and halved file creation. Eight seconds
 saved more CPU, but an abrupt stop could put a longer unclosed recording
 at risk. Neither setting reduces the encoded bitrate. A longer GOP can
 extend any cut past its target. These are video-time targets, not a bound
@@ -112,8 +112,10 @@ the following median CPU times.
 The CLI also scanned a single-file directory, checked the file name and
 computed gaps. Both accepted a nonzero offset and rejected a damaged
 picture, a truncated container and a missing picture in four H.264 fixtures.
-The probe is included separately in the VM results bundle. It adds a
+The historical probe is outside this repository. It required a
 native header and binding toolchain, version coupling and library licensing
 review. It has no multi-source recovery results. Keep the shipping recorder
 independent of this build until a worker with the same failure isolation
 passes mixed-load, malformed stream, clock-reset and repeated crash tests.
+
+[All benchmarks](README.md) · [Continuous recording](continuous.md)

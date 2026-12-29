@@ -1,4 +1,4 @@
-# Phase 3.7 · Software verification, indexed history and crash windows
+# Shared decoder input, indexed history and crash recovery
 
 The Linux archive remains opt-in. The verifier still decodes all pictures,
 requires the first keyframe, checks timing and starts a fresh demuxer and
@@ -10,16 +10,17 @@ retry of the same operation. No alternate engine takes over.
 ## Measurements
 
 Linux VM, AMD EPYC 9V74, four-CPU quota, 16 GiB, overlay filesystem,
-Rust 1.101.0, FFmpeg 7.1.5. Synthetic video only. Both versions were run
-in this VM. All paced sources started together with two-second closed
+Rust 1.101.0, FFmpeg 7.1.5. Synthetic video only. The baseline sent
+compressed pictures over a socket. The revised worker read them from a
+shared memory file and reduced timing analysis during stream discovery. All paced sources started together with two-second closed
 GOPs and no B-frames. The profile counts are H.264 640×360 at 10 fps,
 H.264 1920×1080 at 10 fps and HEVC 1280×720 at 15 fps, in that order.
 
-| Version | Profiles | Seconds per source | Worker CPU seconds | Peak PSS MiB | Max queue | Max sync to commit | Matched frames |
+| Decoder input | Profiles | Seconds per source | Worker CPU seconds | Peak PSS MiB | Max queue | Max sync to commit | Matched frames |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 3.6 | 22/4/4 | 60 | 123.039 | 975.4 | 46 ms | 1,899 ms | 19,200 |
-| 3.7 | 22/4/4 | 60 | 119.198 | 985.8 | 195 ms | 2,167 ms | 19,200 |
-| 3.7 | 28/6/6 | 40 | 115.846 | 1,258.7 | 1,876 ms | 3,533 ms | 17,200 |
+| Socket | 22/4/4 | 60 | 123.039 | 975.4 | 46 ms | 1,899 ms | 19,200 |
+| Shared file | 22/4/4 | 60 | 119.198 | 985.8 | 195 ms | 2,167 ms | 19,200 |
+| Shared file | 28/6/6 | 40 | 115.846 | 1,258.7 | 1,876 ms | 3,533 ms | 17,200 |
 
 The matched 30-source run used 3.1% fewer CPU seconds, with 1.1% higher
 sampled memory and a 268 ms longer worst observed verification delay.
@@ -52,8 +53,8 @@ and full software decode still cost CPU. No new library was added.
 
 Four additional pairs of full scrubs alternated build order. Each build
 checked the same first 20 seconds from each of three archived profiles.
-The median total CPU time per sweep was 4.50 s for 3.6 and 4.43 s for
-3.7. H.264 medians fell from 0.476 to 0.425 s at 360p and 2.236 to
+Median CPU time per sweep fell from 4.50 s with the socket to 4.43 s with
+the shared file. H.264 medians fell from 0.476 to 0.425 s at 360p and 2.236 to
 2.015 s at 1080p. HEVC rose from 1.781 to 2.004 s. All runs reported the
 same fragment lists. The small sample and variation make a general speedup
 uncertain, particularly on HEVC. Keep the archive experimental.
@@ -131,10 +132,10 @@ matching pictures. The driver checked every indexed offset, byte length,
 CRC-backed coverage and full-file playback against the source. This
 long test did not separately extract every fragment for a second decode.
 
-| Version | CPU seconds | Wall seconds through drain | Full queue events |
+| Decoder input | CPU seconds | Wall seconds through drain | Full queue events |
 | --- | ---: | ---: | ---: |
-| Phase 3.6 | 16.04 | 17.54 | 229 |
-| Phase 3.7 | 12.74 | 13.06 | 231 |
+| Socket | 16.04 | 17.54 | 229 |
+| Shared file | 12.74 | 13.06 | 231 |
 
 These long-clock runs overlapped other validation jobs and used a small
 frame size. They exercise pressure, rotation and chronological integrity.
@@ -179,3 +180,5 @@ python3 -B benchmarks/archive_faults.py
 cargo test --locked -p argus-recorder
 cargo test --release --locked --workspace --all-features
 ```
+
+[All benchmarks](README.md) · [Timestamp precision](archive-timing.md)

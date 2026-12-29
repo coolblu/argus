@@ -1,9 +1,13 @@
 # Recording architecture review
 
-## Decision for Phase 3
+This review compares recording designs and the upstream projects that
+informed them. See [recording modes](../docs/recording.md) for current
+commands and [archive queries](../docs/archive.md) for playback checks.
 
-Keep the Rust supervisor. Start with one long-lived FFmpeg stream-copy worker per
-active source, a private staging directory and a bounded validation queue.
+## Continuous recording
+
+Use a Rust supervisor and one long-lived FFmpeg stream-copy worker per
+active source, a private staging directory and a bounded verification queue.
 Treat a camera or recorder channel as its own failure domain. Launching one
 worker for each clip makes cleanup easy but repeats probing and process startup.
 An analytics consumer may disconnect without ending the recording subscription.
@@ -18,14 +22,14 @@ unverified timestamp, dropped inputs and disk headroom. A growing queue must
 surface degraded coverage. Moving work to a different thread saves no CPU.
 
 Record each verified interval once. A time query should read an interval index
-and check the availability of selected evidence. The current verifier decodes
-every file in the directory even for a narrow query. Keep that exhaustive path
-as an offline scrubber and regression oracle. Persist provenance, detect
+and check the availability of selected evidence. The original verifier decoded
+every file in the directory even for a narrow query. Keep an exhaustive scan
+for offline integrity checks. Persist provenance, detect
 subsequent changes, and invalidate missing or corrupt evidence. Reconcile
 staged files and index entries on restart. File close, atomic publication and
 power-loss durability are three separate guarantees.
 
-## What upstream implementations teach us
+## Upstream designs and licensing
 
 These are source observations from the linked revisions. They are not
 benchmarks of the upstream products. License notes identify review obligations
@@ -42,7 +46,7 @@ for specific components, without selecting an Argus license.
 | [GStreamer splitmuxsink](https://github.com/GStreamer/gstreamer/blob/3e29c9a77650d5d1b860d5538aa9d41883f9f258/subprojects/gst-plugins-good/gst/multifile/gstsplitmuxsink.c#L1-L51) | A segment can exceed target length by waiting for a keyframe. Standalone playback needs closed GOPs. Asynchronous finalization lets new media flow while the old muxer finishes. | LGPL family for this plugin. Audit each element. Graph backpressure and plugin packaging add operational work. |
 | [FFmpeg segment muxer](https://github.com/FFmpeg/FFmpeg/blob/3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587/libavformat/segment.c#L912-L945) · [remux loop](https://github.com/FFmpeg/FFmpeg/blob/3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587/doc/examples/remux.c#L150-L175) | The reference stream, keyframe flags and target time govern cuts. The library API requires explicit packet ownership and clock rescaling. Keep the process boundary until direct integration buys a measured advantage. | [Build-dependent](https://github.com/FFmpeg/FFmpeg/blob/3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587/LICENSE.md). The VM's Debian executable enables GPL and libx264. Check the exact linked libraries, build flags, redistribution model and codec obligations before shipping. |
 
-## What changes the decision
+## Evaluation criteria
 
 1. Measure the age of the oldest outstanding verification during a long,
    asynchronously staggered run. A processing backlog that grows with wall
@@ -53,6 +57,8 @@ for specific components, without selecting an Argus license.
    speedup if it changes playable intervals or weakens isolation.
 3. Compare pre-roll retention using event recall and measured bitrate times
    retained seconds. Never mark a deleted interval as a quiet scene.
-4. Physical measurements of decode engines, disk flush latency, power and
-   real camera limits are deferred. No production camera, GPU or private
-   material is required for the VM experiments.
+4. Measure hardware decoding, disk flush latency, power and camera session
+   limits on the deployment host. The synthetic VM results cannot establish
+   those limits.
+
+[All benchmarks](README.md) · [Recorder modes](../docs/recording.md)

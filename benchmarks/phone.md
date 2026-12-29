@@ -98,3 +98,5 @@ a gap seek, navigation, pagination, the selected file and actual playback.
 It fails above 16 initial rows, above six poster requests or on any initial MP4 fetch. Use
 `--compare ./previous-view` for a matching earlier export. Compare times
 on the same machine. Shared VM scheduling makes fixed time gates brittle.
+
+[All benchmarks](README.md) · [Playback guide](../docs/phone.md)

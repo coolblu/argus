@@ -120,16 +120,29 @@ No device, account or vendor login is needed. Leave SDKs outside the repo.
 set -eu
 lab=$(mktemp -d)
 git init -q "$lab/vivintpy"
-git -C "$lab/vivintpy" fetch --depth=1 https://github.com/natekspencer/vivintpy.git 8fd29929e25597a6ed4778577c681c249efb4ca4
+git -C "$lab/vivintpy" fetch --depth=1 \
+  https://github.com/natekspencer/vivintpy.git \
+  8fd29929e25597a6ed4778577c681c249efb4ca4
 git -C "$lab/vivintpy" checkout --detach FETCH_HEAD
-(cd "$lab/vivintpy" && uv sync --python python3.13 --frozen --no-dev --no-build --no-install-project --no-install-package pubnub)
+(
+  cd "$lab/vivintpy"
+  uv sync --python python3.13 --frozen --no-dev --no-build \
+    --no-install-project --no-install-package pubnub
+)
 export EUFY_SDK="$lab/eufy"
 git init -q "$EUFY_SDK"
-git -C "$EUFY_SDK" fetch --depth=1 https://github.com/mega-yfue/eufy-sdk.git 98bed08621a3a1dfd3a97e4a53aaac44c50df30a
+git -C "$EUFY_SDK" fetch --depth=1 \
+  https://github.com/mega-yfue/eufy-sdk.git \
+  98bed08621a3a1dfd3a97e4a53aaac44c50df30a
 git -C "$EUFY_SDK" checkout --detach FETCH_HEAD
-(cd "$EUFY_SDK" && npm ci --ignore-scripts --no-audit --no-fund && ./node_modules/.bin/tsc -p tsconfig.build.json)
+(
+  cd "$EUFY_SDK"
+  npm ci --ignore-scripts --no-audit --no-fund
+  ./node_modules/.bin/tsc -p tsconfig.build.json
+)
 cargo build --locked --release -p argus-ingest --example replay
-export REPLAY="${CARGO_TARGET_DIR:-target}/release/examples/replay" PYTHONPATH="$lab/vivintpy"
+export REPLAY="${CARGO_TARGET_DIR:-target}/release/examples/replay"
+export PYTHONPATH="$lab/vivintpy"
 ```
 
 Disconnect the guest network and run the comparison. PubNub transport is
@@ -142,3 +155,5 @@ unused. The runner supplies already delivered updates to the Python handler.
 Each JSON line includes the output digest, iterations, eight per-item means
 in nanoseconds and eight worker peaks in KiB for each side. Arrays list
 upstream first, Rust second. Compare results only for matching fixtures.
+
+[All benchmarks](../README.md) · [Camera compatibility](../../docs/camera-research.md)

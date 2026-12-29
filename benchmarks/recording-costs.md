@@ -2,8 +2,8 @@
 
 Compared with [1149f60](https://github.com/coolblu/argus/commit/1149f60a6e1a47fffca41615ab3d12eefc849297)
 in a Debian VM on AMD EPYC 9V74 with a four-core quota, Rust 1.101.0,
-FFmpeg 7.1.5 and software decoding. All video was synthetic. These tests
-establish neither vendor compatibility nor capacity on the home server.
+FFmpeg 7.1.5 and software decoding. All video was synthetic. Capacity on physical
+hardware and vendor compatibility require separate tests.
 
 ## Six simultaneous recordings
 
@@ -98,7 +98,7 @@ queue, 7,664 µs reading and staging, 195,021 µs in the decoder and
 203,487 µs. The [shutdown summary](../docs/operations.md#interpret-health) keeps the
 breakdown for the same fragment even if another fragment spent longer
 in the queue. Whole-service CPU and memory varied between comparisons.
-These runs are too short to size the home machine.
+These runs are too short to estimate sustained capacity.
 
 ### Publication costs
 
@@ -236,3 +236,5 @@ After each insertion it checks the SQLite coverage projection and Rust gaps
 against an independent tick-by-tick membership test. The bound covers short
 delivery orders and duplicate arrivals. Arbitrary concurrency and crashes
 remain outside that model.
+
+[All benchmarks](README.md) · [Decoder scheduling](recorder.md)

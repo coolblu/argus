@@ -4,7 +4,7 @@ The viewer opens a read-only snapshot of a selected H.264 recording window.
 **Verified** means the recorder checked the exported footage when it built
 the snapshot. It tells you nothing about the camera's current state.
 
-[Export](#make-a-test-window) · [iPhone](#open-it-privately-on-your-phone) ·
+[Export](#make-a-test-window) · [Phone access](#open-it-privately-on-your-phone) ·
 [Controls](#use-the-timeline) · [Existing archives](#use-an-existing-archive)
 
 ## Make a test window
@@ -32,23 +32,29 @@ python3 -I scripts/viewer "$recorder" "$demo/fixture" 0 9000 \
 
 ## Open it privately on your phone
 
-Join the iPhone and the computer serving the export to the same Tailscale
-network. Enable HTTPS in the tailnet and restrict access to the intended people and
-devices. Anyone permitted to reach the chosen service can see every
-camera in this export. The viewer adds no second login. Use a free port
-and a dedicated service origin. Check for existing mappings before
-starting [Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve).
+Serve only the export directory over private HTTPS. Use a dedicated
+origin with access controls and support for byte ranges. The viewer
+has no login of its own. Anyone who can reach the service can see
+every camera in the export.
+
+### Example with Tailscale Serve
+
+Join the phone and the host to the same Tailscale network. Enable HTTPS
+in the tailnet and restrict access to the intended people and devices.
+Choose a free port. Check for existing mappings before starting
+[Tailscale Serve](https://tailscale.com/kb/1242/tailscale-serve).
 
 ```sh
 tailscale serve status
 sudo tailscale serve --bg --https=8443 "$(realpath ./recordings/view)"
 ```
 
-Open the HTTPS URL printed by Tailscale in Safari. Confirm the hostname
-and port. Use **Share → Add to Home Screen** and choose **Open as Web App**
-if shown. No App Store submission or Apple developer membership is needed.
-Keep Tailscale connected. Use Serve only. Funnel and public port forwarding
-would expose video outside the tailnet.
+Confirm the hostname and port, then open the printed HTTPS URL on the
+phone. Keep Tailscale connected. Funnel and public port forwarding would
+expose video outside the tailnet.
+
+On iPhone, open the URL in Safari. Use **Share → Add to Home Screen**
+and choose **Open as Web App** if shown.
 
 ## Use the timeline
 
@@ -65,7 +71,7 @@ would expose video outside the tailnet.
 
 Test inline playback, seeking, downloads, rotation and resuming after
 locking the device. The VM checks Chromium. Safari, phone support for the
-source H.264 profile and your tailnet need separate checks.
+source H.264 profile and your private network need separate checks.
 
 For reliable seeking, the server must support byte ranges. With `url` set
 to the private HTTPS address of the test export, expect HTTP `206` from
@@ -77,8 +83,8 @@ curl -sS --range 0-1 -o /dev/null -w '%{http_code}\n' "${url%/}/0-0.mp4"
 
 ## Stop sharing
 
-Stop just this mapping when finished. A background mapping persists across
-reboots. Do not reset other services.
+If you used Tailscale Serve, stop just this mapping when finished. A
+background mapping persists across reboots. Leave other services running.
 
 ```sh
 sudo tailscale serve --https=8443 off

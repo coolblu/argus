@@ -1,12 +1,11 @@
-# Home camera input and packet loss
+# Packet loss and picture boundaries
 
-The [Debian recorder](../docs/inputs.md#picture-and-packet-inputs) can now
-receive original compressed pictures or ordered H.264 RTP instead of
+The [Linux recorder](../docs/inputs.md#picture-and-packet-inputs) accepts original compressed pictures or ordered H.264 RTP instead of
 requiring an intermediate MPEG-TS conversion. This is an opt-in change.
 Existing producers still speak MPEG-TS. None of the tests enrolled a
 camera or proved a vendor's service will deliver a stream.
 
-## What was actually missing?
+## Loss at picture boundaries
 
 Two controlled cuts removed 100 bytes from the last HEVC picture at a
 whole TS packet boundary. The PES had no declared size. In both cases
@@ -52,7 +51,7 @@ recovery at 87 was possible. All 64 intact pictures were searchable
 while connected. Sender reports and a common VM clock provided a
 testable origin. An untrusted sender clock cannot establish UTC.
 
-## Which evidence can be reused?
+## Reusing stream configuration after loss
 
 - A sequence gap or incomplete fragmented slice invalidates a picture.
   After loss, a naked IDR slice can be missing an earlier slice. A new
@@ -73,7 +72,7 @@ testable origin. An untrusted sender clock cannot establish UTC.
 - The receiver has no way to identify a frame a source never emitted,
   a silent substitution before handoff, a missed wake event or a
   changed header that never arrived. Compare independent observations,
-  session limits and original recordings [per ecosystem](../docs/camera-research.md#where-to-connect-the-home-sources).
+  session limits and original recordings [per ecosystem](../docs/camera-research.md#media-handoff-by-protocol).
 
 ## Cost of the input path
 
@@ -129,3 +128,5 @@ ARGUS_RECORDER="${CARGO_TARGET_DIR:-target}/debug/argus-recorder" \
 records, interrupts writes, runs the service and checks each verified
 MP4 range against an independent decode. The RTSP, WebRTC, exhaustive
 packet sweep and timed comparisons above were separate VM experiments.
+
+[All benchmarks](README.md) · [Source formats and clocks](../docs/inputs.md)

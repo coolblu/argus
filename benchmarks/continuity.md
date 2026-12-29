@@ -1,9 +1,9 @@
-# Phase 3.8 · Live recording and integrity checks
+# Live recording during integrity checks
 
 The archive remains opt-in. All trials used local synthetic streams,
 Linux on a shared AMD EPYC 9V74 VM with a four-CPU quota, 16 GiB RAM,
 overlay storage, Rust 1.101.0 and FFmpeg 7.1.5. No accelerator, remote
-camera, alarm, office data or physical disk was involved.
+camera, private footage or physical disk was involved.
 
 ## HEVC investigation
 
@@ -16,13 +16,14 @@ Times include the process and its decoder.
 
 | Build | Median CPU s | Mean CPU s | Minimum to maximum |
 | --- | ---: | ---: | ---: |
-| 3.6 | 2.053 | 2.054 | 1.797–2.335 |
+| Socket transfer | 2.053 | 2.054 | 1.797–2.335 |
 | Shared file, default discovery | 1.927 | 1.948 | 1.726–2.282 |
-| 3.7 | 1.999 | 2.014 | 1.689–2.460 |
+| Shared file, bounded discovery | 1.999 | 2.014 | 1.689–2.460 |
 
-The earlier 12.5% slowdown did not reproduce. The 3.7 median was 2.6%
-below 3.6, within the observed variability. The intermediate build was
-the Phase 3.7 shared file experiment before tuning timing discovery.
+The [earlier HEVC slowdown](history.md#decoder-work) of 12.5% did not
+reproduce. With bounded discovery, median CPU time was 2.6% below the
+socket baseline, within the observed variability. The intermediate build
+used the shared file with FFmpeg's default timing discovery.
 The samples give no clear reason to change codec parameters or maintain
 a second HEVC configuration. The production decoder code is unchanged.
 This trial did not explore different encoders, open GOPs or B-frames.
@@ -90,7 +91,7 @@ coverage to be available before manual recovery.
 
 SIGKILL prevented the drain. No committed frame was lost, but 147
 socket-supplied frames were unavailable after recovery. This repeats
-the two-second GOP result from [Phase 3.7](history.md). No improvement
+the [earlier two-second GOP result](history.md). No improvement
 in sudden process death or power-loss durability is claimed. For live-only
 sources, prefer a short closed GOP where the device supports one and
 test its quality and bitrate. Preserve independent recording. For sources
@@ -179,7 +180,7 @@ capture path and measure co-scheduled load before admitting them.
   warning level is not a safe memory cap. Short peaks, file cache and
   larger fragments can raise total RAM use. Observe system pressure
   separately. No inference model or VRAM capacity was tested.
-- The 3.7 synchronized 30- and 40-source trials used about 1.99 and
+- The [synchronized 30- and 40-source trials](history.md#measurements) used about 1.99 and
   2.90 CPU seconds per second of source time. The latter already
   exceeds the proposed 2.8 target before adding vision models.
   Do not extrapolate a production camera count from the lightest mix.
@@ -205,8 +206,10 @@ two-version comparison. Run the benchmarks separately.
 ```sh
 cargo build --release --locked --features archive
 python3 -B benchmarks/decoder_cost.py path/to/hevc path/to/v36 path/to/v37
-python3 -B benchmarks/watch.py --counts 16 4 2 --stagger --seconds 200 --archive-fragments 30 --scrub-seconds 132
-python3 -B benchmarks/watch.py --counts 22 4 4 --seconds 40 --archive-fragments 10 --scrub-seconds 16
+python3 -B benchmarks/watch.py --counts 16 4 2 --stagger --seconds 200 \
+  --archive-fragments 30 --scrub-seconds 132
+python3 -B benchmarks/watch.py --counts 22 4 4 --seconds 40 \
+  --archive-fragments 10 --scrub-seconds 16
 python3 -B benchmarks/crash_window.py --graceful
 python3 -B benchmarks/crash_window.py
 python3 -B benchmarks/archive_faults.py
@@ -214,3 +217,5 @@ python3 -B benchmarks/archive_faults.py
 cargo test --locked -p argus-recorder
 cargo test --release --locked --workspace --all-features
 ```
+
+[All benchmarks](README.md) · [Per-camera isolation](camera-isolation.md)

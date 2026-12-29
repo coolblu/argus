@@ -110,8 +110,9 @@ can [interrupt the last write](recording.md#load-and-shutdown).
 "$recorder" verify "$base/video/front" 0 8000
 ```
 
-Expect `indexed 0..8000 ms`, four two-second fragments and no `unknown`
-intervals. A query can succeed even with missing video. See
+Expect `indexed 0..8000 ms` from `history` and four two-second fragments
+from `verify`. Check both outputs for `unknown` intervals. A query can
+succeed even with missing video. See
 [archive checks](archive.md) for how to read the results.
 
 ## Run under a service manager

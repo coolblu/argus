@@ -9,14 +9,14 @@ video first. It describes an operator-managed installation. Installing the
 package does not change SSH, firewall, GPU, UPS or boot policy, mount disks,
 enable units, enroll cameras or register a build runner.
 
-The [VM evidence](../benchmarks/phase46.md) covers an isolated systemd
+The [VM evidence](../benchmarks/service-reliability.md) covers an isolated systemd
 guest. The physical host, disk firmware, network, UPS and GPU each need
 separate qualification. Keep existing alarms and recording systems running
 independently.
 
 [Host](#prepare-the-host) · [Package](#install-a-reviewed-build) ·
 [Access](#protect-management-access) · [Power](#monitor-power-and-hardware) ·
-[Storage](#configure-an-ssd-for-synthetic-capture) · [First start](#run-the-installed-unit-once) · [Host check](#check-the-host)
+[Storage](#prepare-a-recording-volume) · [First start](#run-the-installed-unit-once) · [Host check](#check-the-host)
 
 ## First local run
 
@@ -137,13 +137,13 @@ account or add operators to the service group.
    only remote session.
 4. No camera endpoint or health socket needs a public listener. Keep
    relay processes out of the recorder's systemd network namespace.
-   Do not forward credentials or logs from this machine to the build VM.
+   Keep credentials and deployment logs out of build environments.
 
 ## Monitor power and hardware
 
-Install `nut-server` and `nut-client`. Identify the supported local USB
-driver and test it with the actual unit. The [upstream list](https://github.com/networkupstools/nut/blob/425175de1641ad86d6c6d7e03df4ff22f4003dfe/data/driver.list.in#L296-L329)
-contains several similar products. A name or VA rating alone cannot confirm
+For a USB UPS, install `nut-server` and `nut-client`. Choose a driver from
+the [Network UPS Tools compatibility list](https://networkupstools.org/stable-hcl.html)
+and test it with the actual unit. A name or VA rating alone cannot confirm
 that the driver reports accurate status, runtime and low-battery flags.
 A [field report](https://github.com/networkupstools/nut/issues/2008)
 shows how useful line and battery readings can coexist with a self-test
@@ -170,32 +170,29 @@ decoder benchmarks are separate. Some damaged streams can still decode
 without errors, so retain upstream loss information and verify known
 intervals. In the [damaged group tests](../benchmarks/recorder.md#reliability-checks)
 the stock decoder accepted two shortened CABAC groups with altered pixels.
-Preserve the independent recorder. No CUDA driver is needed to record
-or replay this fixture.
-For a separate NVIDIA workload, use a supported
-[packaged driver](https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/debian.html)
-with the open kernel modules for Blackwell and matching userspace and
-firmware. [NVIDIA lists the desktop RTX 5060](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/f6913565e860631c94879f463d0f3e0a7e7da9e2/README.md#L1009-L1013)
-in a [versioned driver tree](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/f6913565e860631c94879f463d0f3e0a7e7da9e2/README.md#L1-L24).
-Check actual hardware support before installing. This example establishes
-support in a specific release. Test after each kernel update, including
-the ability to record when the driver is unavailable.
+Recording and replay work without a GPU.
 
-## Configure an SSD for synthetic capture
+For the optional hardware decode check, verify that the
+[NVIDIA driver supports the device](https://github.com/NVIDIA/open-gpu-kernel-modules)
+and install the [matching packages](https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/debian.html).
+Retest after kernel and driver updates. Check that CPU recording still works
+when the driver is unavailable.
 
-Use a fresh empty directory under `/srv/argus/recordings`. Confirm its
-backing device with `sudo findmnt -T /srv/argus/recordings`. An SSD directory
-on the OS filesystem is permitted. For a separate volume, mount it
-**before** creating the marker and camera directories. Use the persistent
-filesystem UUID in `/etc/fstab`. Require the mount and check it on boot.
-The marker is an additional guard against writing to the underlying path.
+## Prepare a recording volume
 
-This one-time setup is for the **first installation** on a 1 TB SSD,
-after checking the actual filesystem size. It gives the volume and
-configuration a matching local ID, reserves 192 GiB and caps total
-filesystem usage at about 750 GB decimal. Review the
-[recorder settings](service.md#required-settings) and
-[space limits](service.md#space-limits) first.
+Confirm where recordings will go with `sudo findmnt -T /srv/argus/recordings`.
+The test can use a directory on the OS filesystem. For a separate volume,
+mount it **before** creating the marker and camera directories. Use the
+persistent filesystem UUID in `/etc/fstab`. Require the mount and check it
+on boot. The marker guards against writing to the underlying path.
+
+On a **new installation**, the following example assigns the same ID to the
+volume and recorder. It reserves 512 MiB of free space and sets the usage
+limit 256 MiB above current usage. Both limits apply to the **whole
+filesystem**, including other applications. They are for the short test
+below. Review [space limits](service.md#space-limits) before recording
+continuously.
+
 Stop if a fixture directory, marker or configuration already exists. Preserve
 existing state and diagnose partial setup before continuing.
 
@@ -212,9 +209,12 @@ do
         exit 1
     fi
 done
+used=$(df -Pm "$volume" | awk 'NR == 2 {print $3}')
+test -n "$used"
 id=$(cat /proc/sys/kernel/random/uuid)
 printf '%s\n' "$id" > "$volume/.argus-volume"
-printf '%s\n' "volume_id=$id" reserve_mib=196608 max_used_mib=715255 > "$config"
+printf '%s\n' "volume_id=$id" reserve_mib=512 \
+    "max_used_mib=$((used + 256))" > "$config"
 chown root:argus "$volume/.argus-volume" "$config"
 chmod 0640 "$volume/.argus-volume" "$config"
 install -d -o argus -g argus -m 0700 "$volume/fixture"
@@ -251,8 +251,8 @@ sudo -u argus argus-recorder history /srv/argus/recordings/fixture 0 8000
 sudo -u argus argus-recorder verify /srv/argus/recordings/fixture 0 8000
 ```
 
-Check every exit status. Expect `indexed 0..8000 ms` followed by four
-two-second `fragment` rows and **no** `unknown` rows. A valid gap query
+Check every exit status. `history` should print `indexed 0..8000 ms`.
+Expect four two-second `fragment` rows from `verify` and **no** `unknown` rows. A valid gap query
 can still exit successfully. Check `sudo journalctl -u argus-recorder@fixture.service`
 if these differ. Leave this fixture stopped and disabled. The package
 and test data can remain in place during evaluation.
@@ -266,19 +266,23 @@ with a compatible package and archive snapshot.
 
 ## Check the host
 
+Set `disk` to the path of the **whole disk** that backs the recording
+volume. Repeat `--disk` for additional devices. Add `--gpu` to test NVIDIA
+hardware decoding.
+
 ```sh
-sudo /usr/sbin/argus-host-check --disk /dev/nvme0n1 --gpu
+sudo /usr/sbin/argus-host-check --disk "${disk:?set disk to the whole device path}"
 ```
 
-Replace the example disk with the actual **whole disk**. Repeat `--disk`
-for each device. Omit `--gpu` for CPU-only commissioning. This read-only
-check reports labels, never raw account names, peers or SMART output.
-It checks default sshd policy, Tailscale node state, synchronized time,
-SMART, NUT and storage. GPU mode compares five synthetic H.264 and
-five HEVC pictures decoded through CUDA hardware download against software
-pixels. Missing utilities or unavailable hardware require review.
-It cannot establish firewall reachability, conditional SSH policy, backup
-quality, actual UPS runtime, camera readiness or inference throughput.
+The read-only check covers the default SSH policy, Tailscale node state,
+clock synchronization, SMART, NUT and storage. It reports labels and
+omits account names, peers and raw SMART output. In GPU mode it compares
+five H.264 and five HEVC pictures from the hardware decoder with a
+software decode of the same synthetic inputs.
+
+Review any missing tools or unavailable hardware. Test firewall
+reachability, conditional SSH rules, backups, UPS runtime, cameras and
+inference throughput separately.
 
 ## Supply an ongoing source
 

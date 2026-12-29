@@ -1,4 +1,4 @@
-# Phase 4.4 · Verification sessions and missed detections
+# Repeated verification and small-object detection
 
 Keep recording independent of inference. Reuse a read-only session for
 repeated archive queries. Preserve a fresh decoder context per fragment
@@ -9,14 +9,10 @@ has been selected for production.
 
 ## Scope
 
-Linux VM, AMD EPYC 9V74, four CPU quota, 16 GiB, overlay storage, Rust
-1.101.0 and FFmpeg 7.1.5. The planned Ryzen 5 5600X3D has six cores,
-twelve threads and no integrated graphics. Budget zero Quick Sync or
-integrated AMD decode capacity. This VM measures software decode. The
-8 GiB RTX 5060 would have to share device memory between any NVDEC
-surfaces, inference engines, activations and display. It was unavailable.
-No speed projection from the VM, no real camera or patient data and no
-power-loss or physical disk tests.
+The Linux VM exposed AMD EPYC 9V74 vCPUs, a four-CPU quota, 16 GiB of
+memory and overlay storage. The runs used Rust 1.101.0 and FFmpeg 7.1.5
+with software decoding. They exclude GPU workloads, physical camera
+inputs, power cuts and disk durability tests.
 
 ## Repeated verification
 
@@ -90,12 +86,12 @@ the three input sizes. This forces the whole grid scan on each call.
 Mean process CPU per scan, including amortized startup, fell from
 131 to 90 µs for generic x86-64 and from 152 to 47 µs when compiling
 the selector for Zen 3 (`znver3`). This second build exercises a target
-instruction set on EPYC. It cannot emulate the 5600X3D's clocks,
-cache or memory system. Both runs competed with other VM tasks.
+instruction set on EPYC. Clock speed, cache and memory bandwidth still
+reflect the host CPU. Both runs competed with other VM tasks.
 Savings in this part of adaptive analysis are small compared with full
 decode. With adaptive sampling off, the selector never runs.
 
-Use the [4.3 fleet mix and playback oracle](phase43.md) with reduced
+Use the [baseline stream mix and playback checks](verification-memory.md#scope-and-controls) with reduced
 FFmpeg for recorder processes. Pace 28 H.264 640×360 and six H.264
 1920×1080 feeds at 10 fps and six HEVC 1280×720 feeds at 15 fps over
 local sockets. Each repeats a four-second source with closed two-second
@@ -117,14 +113,14 @@ not a controlled estimate of the effect of thread count.
 
 | Build, workers, duration | Matched frames | Queue peak, ms | Sync to verified peak, ms | Recorder PSS peak, MiB | Pictures processed / replaced / residual | Windows reached / sent |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4.3, one, 60 s | 25,800 | 70 | 1,789 | 383.5 | 1,027 / 535 / 66 | 765 / 814 |
-| 4.4, one, 60 s | 25,800 | 31 | 1,306 | 387.9 | 1,243 / 306 / 47 | 788 / 798 |
-| 4.4, two, 60 s | 25,800 | 498 | 2,378 | 402.4 | 1,440 / 137 / 25 | 766 / 801 |
-| 4.4, two, 124 s | 53,320 | 1,599 | 3,950 | 407.6 | 1,293 / 1,969 / 142 | 1,083 / 1,702 |
+| Baseline, one, 60 s | 25,800 | 70 | 1,789 | 383.5 | 1,027 / 535 / 66 | 765 / 814 |
+| Revised, one, 60 s | 25,800 | 31 | 1,306 | 387.9 | 1,243 / 306 / 47 | 788 / 798 |
+| Revised, two, 60 s | 25,800 | 498 | 2,378 | 402.4 | 1,440 / 137 / 25 | 766 / 801 |
+| Revised, two, 124 s | 53,320 | 1,599 | 3,950 | 407.6 | 1,293 / 1,969 / 142 | 1,083 / 1,702 |
 
-All 104,920 frames in the three 4.4 runs matched independently, with
+All 104,920 frames in the three revised runs matched independently, with
 no full recorder verification queue during paced capture. The separate
-4.3 control matched another 25,800. Peak sync-to-verified time excludes
+baseline run matched another 25,800. Peak sync-to-verified time excludes
 waiting for a keyframe, muxing, source delay and file synchronization.
 Recorder PSS samples every half second exclude the observer, page cache
 and external scrub. The two-worker experiments allowed an extra CPU for
@@ -146,7 +142,7 @@ event recall. The crop experiment below ran separately.
 
 ## Small and brief appearances
 
-Use the [staged scenes](phase42.md), one minute each at 640×360 H.264
+Use the [staged scenes](adaptive-sampling.md), one minute each at 640×360 H.264
 and 10 fps. Compare identical real 320×180 previews with and without an
 extra crop. Start with every adaptive prediction. Compare consecutive
 previews at most two seconds apart on an 80×45 luma grid. Find the
@@ -226,13 +222,13 @@ recording and deletion paths.
   partial file write. A blocked camera index exposed no uncommitted
   data, its healthy peer kept all 120 frames and all 120 blocked frames
   were playable after releasing the lock.
-- A real camera may lack replay. Keep the independent office recorder
-  and alarm service operational. Treat gaps as unknown activity. Do not
+- A real camera may lack replay. Keep existing recorders and alarms
+  operational during tests. Treat gaps as unknown activity. Do not
   use detection silence to delete the only recording.
 
 ## Reproduce
 
-Follow [Phase 4.3 setup](phase43.md) for stock and reduced libraries,
+Follow the [verification benchmark setup](verification-memory.md#reproduce-in-a-vm) for stock and reduced libraries,
 the public video and pinned input hashes. See [vision inputs](vision.md)
 for model provenance and licenses. Run the following on a disposable VM
 with the offline vision environment and no camera access.
@@ -248,14 +244,18 @@ timeout 140 python3 -B benchmarks/archive_faults.py
 python3 -B benchmarks/scenes.py "$V"
 python3 -B benchmarks/pedestrians.py "$V" "$T/vtest.avi"
 export MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072
-python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 --seconds 60 --scrub 8 --adaptive --workers 1
-python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 --seconds 60 --scrub 8 --adaptive --workers 2
-python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 --seconds 124 --scrub 8 --adaptive --workers 2
+python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 \
+  --seconds 60 --scrub 8 --adaptive --workers 1
+python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 \
+  --seconds 60 --scrub 8 --adaptive --workers 2
+python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 \
+  --seconds 124 --scrub 8 --adaptive --workers 2
 ```
 
-These commands use stock libraries. The accompanying validation directory
-includes the isolated reduced-build launcher, timing probes, timing
-challenge, negative tests and raw results. Keep the reduced profile
-experimental. It omits networking, GPU support and general codecs and
+These commands use stock libraries. The reduced-build launcher and
+timing probes ran separately. The experimental [compact build](compact.md)
+omits networking, GPU support and general codecs and
 requires separate security updates. It is unsuitable as a system-wide
 replacement or proof of camera compatibility.
+
+[All benchmarks](README.md) · [Small subjects and dim scenes](detection-recall.md)

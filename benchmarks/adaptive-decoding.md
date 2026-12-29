@@ -68,8 +68,8 @@ The Rust primitives already include SIMD. An earlier ten-run comparison
 with `RUSTFLAGS='-C target-cpu=znver3'` moved three-worker patch time
 from 17,660 to 17,088 µs and pan from 16,932 to 17,382 µs. Packed chroma
 averaging also failed to yield a consistent benefit. No target-specific
-build flag or new unsafe kernel is required. The test VM cannot establish
-results for a Ryzen 5600X3D or RTX 5060.
+build flag or new unsafe kernel is required. These CPU measurements apply to
+the VM and the specified compiler targets.
 
 ## Same isolated verification workload
 
@@ -133,3 +133,5 @@ ticks, then the Annex B bytes, starting at zero and stepping by 9,000.
 Run `predict input.annex time 3`. Stderr gives picture count, elapsed
 µs, moving block count and residual block count. The pixel mode also
 writes planar video to stdout. Exclude its output I/O from timing.
+
+[All benchmarks](README.md) · [Reconstruction and memory costs](reconstruction.md)

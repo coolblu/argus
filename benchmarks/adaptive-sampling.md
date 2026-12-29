@@ -1,4 +1,4 @@
-# Phase 4.2 · Verification under load and short events
+# Adaptive sampling and short events under load
 
 Keep recording independent of analytics. The recorder now waits for input
 before starting a muxer and publishes each verified fragment separately.
@@ -7,7 +7,7 @@ for deleting video. No model, accelerator or runtime has been selected.
 
 All measurements used the Linux VM with AMD EPYC 9V74, a four-CPU quota,
 16 GiB RAM, overlay storage, Rust 1.101.0 and FFmpeg 7.1.5. We used generated
-video and public stills. The RTX 5060, physical storage, real cameras,
+video and public stills. GPU inference, physical storage, real cameras,
 network outages and power cuts remain untested.
 
 ## Two failures reproduced
@@ -18,7 +18,7 @@ network outages and power cuts remain untested.
    connection. Restrict the diagnostic pipe to delay the worker during
    SIGTERM. Previously FFmpeg tried to probe empty input, exited 187 and
    the supervisor returned 1. Now the supervisor returns 0. Both versions
-   replayed all 40 frames. The [earlier failure](phase41.md) lacked a
+   replayed all 40 frames. The [earlier failure](preview-costs.md) lacked a
    diagnostic log, so the exact cause of that incident remains unknown.
    The worker polls for input within the idle deadline and checks queued
    bytes even on stop. Tests still require corrupt input to produce an
@@ -189,7 +189,7 @@ unknown. A locked writer did not expose pending entries or stop the other
 camera. Both eventually yielded 120 matching frames. A stalled muxer was
 reaped. Restoring the full eight seconds required source replay.
 
-Use the [Phase 4 setup](vision.md#reproduction) with the pinned Nano,
+Use the [detector benchmark setup](vision.md#reproduction) with the pinned Nano,
 YOLO26n and COCO128 inputs. Run in a Linux VM with Unix sockets, on
 disposable media. The benchmarks deliberately interrupt their own workers.
 
@@ -206,8 +206,8 @@ python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 --seconds 120 --scrub 
 python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 --seconds 32 --scrub 6 --adaptive
 ```
 
-The accompanying bundle's `validation/` directory holds the raw results,
-the baseline comparison probes and instructions. The next experiments
-should isolate verification delay under repeatable CPU and storage
-pressure and score unseen moving footage with explicit blind intervals.
-Keep independent recording active and missing coverage marked unknown.
+The historical comparison probes ran separately. The commands above
+exercise the current adaptive scheduler. For a study of verification under
+CPU and storage pressure, see [verification memory](verification-memory.md).
+
+[All benchmarks](README.md) · [Recovering missed samples](sample-recovery.md)

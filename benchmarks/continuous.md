@@ -1,9 +1,10 @@
-# Phase 3 · Continuous recording in the VM
+# Continuous recording with per-clip verification
 
-The Linux recorder keeps one FFmpeg muxer per connected source and decodes
-each closed clip in a separate FFmpeg invocation. It publishes the verified
-interval in a per-camera SQLite database. Verification still costs CPU and
-can throttle a source. Treat these as short functional load tests.
+This experiment kept one FFmpeg muxer per source, decoded each closed
+clip in a separate FFmpeg process and published verified intervals in
+a per-camera SQLite database. The [fragmented archive](archive.md)
+uses a different strategy. Both can slow ingestion when verification
+falls behind.
 
 ## Reproduce
 
@@ -74,3 +75,5 @@ At two seconds per file a continuously active camera creates 43,200 files
 per day. Before a long deployment, test longer segments with independent
 keyframe boundaries, directory partitioning, retention and recovery on
 large histories. Keep the small cuts for fast synthetic fault tests.
+
+[All benchmarks](README.md) · [Fragmented MP4](archive.md)

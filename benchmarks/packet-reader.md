@@ -135,3 +135,5 @@ offset, rewind and clean repair. Each baseline and updated build, with
 system and [compact libraries](compact.md), accepted the same 60 groups
 and withheld coverage on the same 38. The compact release also passed the
 [disk-limit, blocked-index and stalled-muxer drills](archive_faults.py).
+
+[All benchmarks](README.md) · [Decoder buffers and SIMD](decoder-costs.md)

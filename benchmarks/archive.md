@@ -1,16 +1,15 @@
-# Phase 3.6 · VM archive experiments
+# Fragmented MP4 and persistent verification
 
-Keep the archive opt-in. Running one persistent decoder per camera and
-packing independent fragments into longer files reduced end-to-end CPU
-and file count on a matched 30-source workload. The observed CPU reduction
-was 42%, short of the 50% experiment target. The default two-second clip
-path remains available. These runs do not establish a safe production limit.
+On the same 30 synthetic sources, a persistent decoder per camera and
+independent fragments in longer MP4 files reduced CPU time by 42%.
+The archive wrote 30 files instead of 900. Both runs verified all 19,200
+pictures. These short runs cannot establish a production capacity limit.
 
 ## Reproduce
 
 Follow [the build guide](../docs/archive.md#record-an-archive). Use
-a local Linux filesystem. The timing comparison used the Phase 3.5
-release binary and its original watch driver as a baseline.
+a local Linux filesystem. The baseline used [standalone two-second clips](optimization.md)
+and the corresponding release binary and capture driver.
 
 ```sh
 cargo build --release --locked --features archive
@@ -31,7 +30,7 @@ run spread initial connections over two seconds.
 
 | Trial | Profile counts | Video per source | CPU seconds | Peak PSS | Max queue | Max through commit | MP4 files | Frames |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Phase 3.5 | 22/4/4 | 60 s | 229.67 | 925 MiB | 4.816 s | 6.899 s | 900 | 19,200 |
+| Standalone clips | 22/4/4 | 60 s | 229.67 | 925 MiB | 4.816 s | 6.899 s | 900 | 19,200 |
 | Archive, staggered | 16/4/2 | 120 s | 194.97 | 697 MiB | 0.021 s | 1.740 s | 44 | 27,600 |
 | Archive | 22/4/4 | 60 s | 133.97 | 1,004 MiB | 0.955 s | 3.208 s | 30 | 19,200 |
 | Archive | 28/6/6 | 40 s | 157.29 | 1,285 MiB | 3.195 s | 7.037 s | 40 | 17,200 |
@@ -142,4 +141,6 @@ sandbox for untrusted inputs.
 Remaining uncertainties include power cuts, slow physical disks, camera
 timestamp resets, variable frame rates, open GOPs, B-frames, codec changes,
 long outages and multi-day backlog. The test series does not validate any
-vendor integration, desktop GPU, real camera, alarm or production network.
+vendor integration, GPU acceleration, physical camera or production network.
+
+[All benchmarks](README.md) · [Archive storage and playback](../docs/archive.md)

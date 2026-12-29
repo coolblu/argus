@@ -158,7 +158,7 @@ observation between samples or a clip lost before commit.
 Use the `START_MS` and `END_MS` of one fragment from `coverage` for
 `argus-recorder review DIR START_MS END_MS`. This Linux archive command
 returns private **binary video data**. Pipe it into a consumer such as
-[the home benchmark](../benchmarks/home.py). It works even if preview
+[the multi-camera benchmark](../benchmarks/home.py). It works even if preview
 sampling was off at capture time.
 
 The reader checks the stored checksums, compares same-interval replays

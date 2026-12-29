@@ -1,18 +1,14 @@
-# Phase 4 · Detection and recording in the VM
+# Object detection during recording
 
-**Decision.** Keep detection experimental. Use YOLOX-Nano as a low-cost
-reference, retain YOLOX-S as a larger permissive-code comparator, and
-use YOLO26n as a quality challenger pending licensing review. Retain the
-original compressed video independently of these predictions. A detector
-miss, skipped sample, disconnected worker or missing source interval says
-nothing conclusive about whether a scene was empty.
+The CPU trials compare YOLOX-Nano, YOLOX-S and YOLO26n on public images
+and short staged appearances. The choice of model, runtime and sampling
+rate changes which events survive analysis. None of these results justifies
+discarding the original video when a detector returns no match.
 
 The Linux VM used an AMD EPYC 9V74, a four-CPU quota, 16 GiB of memory,
-overlay storage, Rust 1.101.0 and FFmpeg 7.1.5. No camera, patient data,
-private network, GPU or physical production disk participated. All detector
-dependencies are confined to optional Python benchmarks. The recorder
-keeps its Rust and FFmpeg path, with no new Cargo dependency, model,
-inference backend, telemetry endpoint or runtime selection logic.
+overlay storage, Rust 1.101.0 and FFmpeg 7.1.5. The tests used public and synthetic
+inputs, software decoding and local storage. Only the optional Python
+benchmarks need detector libraries. The recorder runs independently.
 
 ## Detection experiment
 
@@ -114,7 +110,7 @@ rough estimates would consume almost the entire four-core quota, above
 the [earlier proposed 2.8-core budget](continuity.md). A short trial is
 insufficient to admit that workload. OpenVINO was faster than ORT on
 YOLO26n in the sequential run. OpenCV used less peak RSS for Nano.
-No single number here predicts performance on a Ryzen or RTX system.
+Measure the full pipeline on each deployment target before sizing it.
 
 ## Small and short appearances
 
@@ -174,7 +170,7 @@ on this experiment.
 | [OpenVINO](https://github.com/openvinotoolkit/openvino) | Apache-2.0 toolkit. CPU engine measured on AMD. Intel device support adds value only if those targets matter. Compilation and plugin packaging carry startup and maintenance costs. |
 | [OpenCV DNN](https://github.com/opencv/opencv) | Apache-2.0 core. Useful independent import and output cross-check. Shipping another large native computer vision stack solely for inference needs a measured benefit. |
 | [tract](https://github.com/sonos/tract) | MIT or Apache-2.0 original code. Attractive for Rust CPU deployment if export compatibility, performance and memory hold. No measured GPU path here. |
-| [TensorRT](https://docs.nvidia.com/deeplearning/tensorrt/latest/performance/best-practices.html) | Test on the actual 5060 later. NVIDIA runtime terms, platform-specific engines, build time, cache invalidation and driver compatibility matter. No CUDA or TensorRT result in this VM. |
+| [TensorRT](https://docs.nvidia.com/deeplearning/tensorrt/latest/performance/best-practices.html) | GPU inference requires compatible drivers and a device-specific engine. Review NVIDIA runtime terms, build time and cache invalidation. These CPU trials exclude CUDA and TensorRT. |
 
 These are upstream signals. No license was selected. Check artifacts,
 training data, binaries and transitive notices independently. Keep dataset
@@ -278,10 +274,11 @@ an alert to playback only after its archive range is available.
 ### Allocator experiment
 
 All single-run 22-source comparisons used the same 20-second profile and
-matched 4,600 frames. Phase 3.8 showed 655.0 and 656.6 MiB peak PSS in
-two trials. Phase 4 showed 661.0 MiB with the default allocator, 633.0
+matched 4,600 frames. The [earlier recorder](continuity.md) reached 655.0
+and 656.6 MiB peak PSS in two trials. The revised build reached 661.0 MiB
+with the default allocator, 633.0
 with a 128 KiB trim threshold and 618.1 with the experimental settings
-below. The last value is 6.5% below the Phase 4 default trial. Worker CPU
+below. The last value is 6.5% below the default on the same build. Worker CPU
 seconds were 44.34, 46.79 and 40.85 respectively. Peak sync-to-commit
 delays were 3.33, 2.30 and 2.38 seconds. Load varied during these tests.
 An older build also reached 602.6 MiB with one arena and a 128 KiB trim
@@ -322,7 +319,7 @@ every export's preprocessing against its training implementation.
    unmatched alerts per camera-hour, onset latency, skipped time and
    confidence intervals. Review missed events against the independent
    recording. A public-image ranking cannot answer those questions.
-2. On the eventual Linux host compare ORT CPU, ORT CUDA and TensorRT FP16
+2. On compatible hardware compare ORT CPU, ORT CUDA and TensorRT FP16
    at batch sizes 1, 4 and 8. Measure transfer, resize, inference, NMS,
    memory, cold start and end-to-end p95 and p99 under decode contention.
    Verify provider assignment per operation. Validate INT8 only with
@@ -336,7 +333,7 @@ every export's preprocessing against its training implementation.
    and repeated restarts. Reject configurations that introduce recording
    gaps, corrupt output, unbounded queues or unacceptable verification
    delay. No production GPU capacity or retention claim follows here.
-4. Keep the independent office recorder and alarm operational. Where a
+4. Keep independent recorders and alarms operational. Where a
    device exposes only event clips, mark unobserved time explicitly. No
    local detector can recover video that the camera never supplied.
 
@@ -375,6 +372,8 @@ MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072 \
   python3 benchmarks/vision_load.py "$V" nano --counts 22 4 4 --seconds 24
 ```
 
-The optional VM evidence bundle includes the separate sequential latency
-runner. From the bundled `argus/` directory, with the exports above, use
-`PYTHONPATH=benchmarks python3 -B ../validation/latency.py "$V"`.
+The sequential latency measurements used a separate runner outside this
+repository. The commands above measure model performance and recorder
+load independently.
+
+[All benchmarks](README.md) · [Detector comparisons](detector-tradeoffs.md)

@@ -39,3 +39,5 @@ This lab exercises the recorder contract. It establishes no [provider
 entitlement or hardware support](../docs/camera-research.md). Account
 storage, authentication, external event delivery, expiry during an open
 stream and renewal across concurrent cameras remain separate tests.
+
+[All benchmarks](README.md) · [Stream integrity](stream-integrity.md)

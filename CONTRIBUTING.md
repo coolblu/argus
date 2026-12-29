@@ -1,5 +1,12 @@
 # Contributing to Argus
 
+Start with the [Linux setup](docs/getting-started.md) and [local checks](docs/ci.md#local-checks).
+For recorder changes, the [benchmark guide](benchmarks/README.md) lists
+workloads and explains how to compare results.
+
+Argus has no project license yet. Check the licenses of any code, media
+or model weights you propose to include.
+
 ## Where code belongs
 
 Keep a feature in its owning module until there is a concrete reason to split

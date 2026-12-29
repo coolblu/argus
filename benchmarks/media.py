@@ -113,7 +113,7 @@ def batch(folder, mode, sources, expected, cache, probe):
         dest = folder / str(i)
         dest.mkdir()
         outputs.append(dest)
-        if mode == 'phase2':
+        if mode == 'record':
             command = [RECORDER, 'record', dest]
         elif mode in ('library', 'rust'):
             command = [probe / mode, source, dest / 'clip.mp4']
@@ -174,7 +174,7 @@ def run(args, root):
     else:
         modes = ['copy', 'segment']
         if args.profile in ('sd', 'hd'):
-            modes.append('phase2')
+            modes.append('record')
     for n in args.counts:
         sources = [fixtures[profiles[i % len(profiles)]] for i in range(n)]
         for trial in range(args.repeat):

@@ -1,4 +1,4 @@
-# Phase 4.3 · Memory, verification and sampling under noise
+# Verification memory, archive reads and noisy scenes
 
 The largest fleet memory saving came from isolating a smaller FFmpeg
 build. The Rust changes bound scratch space for reading the archive and
@@ -25,6 +25,10 @@ identical inputs reuse a playback decode.
 
 ### Separate the effects of the code and build
 
+The baseline uses the [adaptive sampler](adaptive-sampling.md). The revised
+recorder bounds archive reads and changes the SQLite page size. Both
+were tested with the distribution and reduced FFmpeg builds.
+
 Each 24-second trial recorded 480 fragments in 80 files and matched
 10,320 frames. Each scrubbed the first six seconds of one source per
 format while recording. No inference during these four runs. Use the
@@ -34,14 +38,14 @@ observations rather than a speed guarantee.
 
 | Recorder / FFmpeg | Peak recorder PSS, MiB | Worker CPU, s | Worst verification queue, ms | Worst sync to commit, ms |
 | --- | ---: | ---: | ---: | ---: |
-| 4.2 / stock | 1,136.8 | 72.74 | 529 | 2,299 |
-| 4.2 / reduced | 346.0 | 57.98 | 32 | 1,036 |
-| 4.3 / reduced | 379.5 | 67.13 | 88 | 1,647 |
-| 4.3 / stock | 1,143.1 | 84.70 | 837 | 2,660 |
+| Baseline / stock | 1,136.8 | 72.74 | 529 | 2,299 |
+| Baseline / reduced | 346.0 | 57.98 | 32 | 1,036 |
+| Revised / reduced | 379.5 | 67.13 | 88 | 1,647 |
+| Revised / stock | 1,143.1 | 84.70 | 837 | 2,660 |
 
 The reduced build cut sampled fleet memory by 67–70% within each Rust
 revision. The same-build comparisons do **not** demonstrate a fleet
-memory or latency win from Rust alone. The 4.3 pair preceded refinements
+memory or latency win from Rust alone. The revised pair preceded refinements
 to duplicate handling and allocation before supervision. No same-time
 replays occur in this workload. The last two columns measure maxima across
 all sources, from after synchronization. They exclude network, keyframe,
@@ -137,7 +141,7 @@ with process startup included. Require one exact fragment range and the
 same result from all builds. The cold label refers to processes, with
 warm filesystem caches. The reduced profile also includes a shell exec.
 
-| Input | 4.2 stock | 4.3 stock | 4.3 reduced |
+| Input | Baseline, stock | Revised, stock | Revised, reduced |
 | --- | ---: | ---: | ---: |
 | SD H.264 | 52,291 / 114,238 | 42,562 / 124,946 | 5,487 / 33,591 |
 | HD H.264 | 51,743 / 310,028 | 61,756 / 313,155 | 6,835 / 213,201 |
@@ -161,7 +165,7 @@ picture limit and the scheduling policy are unchanged. No detector runs
 inside capture. The extra work occurs during verification only with
 `--adaptive-socket`. Fixed sampling remains available for comparison.
 
-Repeat [the staged experiment](phase42.md) with both models, 10 labeled
+Repeat [the staged experiment](adaptive-sampling.md) with both models, 10 labeled
 appearances in each 60-second 640×360 H.264 scene at 10 fps. Check the
 entire archive against the source, compare sampled pixels with a separate
 decode and verify file hashes after scoring. Score ≥0.25 confidence and
@@ -240,7 +244,8 @@ cargo build --release --locked --all-features
 (
   set -e
   cd "$T"
-  echo 'de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f  ffmpeg_7.1.5.orig.tar.xz' | sha256sum -c -
+  digest=de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f
+  printf '%s  %s\n' "$digest" ffmpeg_7.1.5.orig.tar.xz | sha256sum -c -
   tar -xf ffmpeg_7.1.5.orig.tar.xz
   cd ffmpeg-7.1.5
   ./configure --prefix="$T/lean" --disable-autodetect --disable-everything \
@@ -261,14 +266,19 @@ python3 -B benchmarks/pedestrians.py "$V" "$T/vtest.avi"
 python3 -B benchmarks/scenes.py "$V"
 python3 -B benchmarks/archive_faults.py
 export MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072
-python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 --seconds 60 --scrub 10 --adaptive
+python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 \
+  --seconds 60 --scrub 10 --adaptive
 ```
 
 Set `CAMERA_FIXTURE` to an existing disposable archive. Scope both
 environment variables to the recorder process only. The commands above
-run the Python benchmarks with stock libraries. The accompanying
-validation directory includes the isolated launcher and exact reduced
-profile commands. The reduced build omits networking, GPU acceleration,
+run the Python benchmarks with stock libraries. The historical reduced
+build used an isolated launcher outside the repository. See the
+[compact build](compact.md) for a reproducible configuration.
+
+The reduced build omits networking, GPU acceleration,
 general encoders, fixture generation and many input formats. It is a
 research profile for the supported archive fixtures. It cannot replace
 the system installation or establish real camera compatibility.
+
+[All benchmarks](README.md) · [Repeated verification](verification-sessions.md)

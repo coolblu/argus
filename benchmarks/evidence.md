@@ -21,8 +21,8 @@ and hash the original MP4s before and after. Gaps stay gaps.
   0.25 holds its fragment. An unrelated detection can preserve the right clip
   by accident. A saved visit does not establish correct identification.
 - **Motion** holds fragments with paired samples or an extra region
-  from [the 8-pixel grid](refine.py). The extra fine-grid experiment in
-  [Phase 4.5](phase45.md#why-motion-cannot-be-the-deletion-rule) used a different signal.
+  from [the 8-pixel grid](refine.py). The [fine-grid experiment](retention-costs.md#why-motion-cannot-be-the-deletion-rule)
+  used a different signal.
 - **Either** takes their union. **Padded** adds a second on each side
   of individual triggers. **Context** instead holds each adjacent
   fragment. An opening sample may be the only hit during two seconds
@@ -74,21 +74,20 @@ bytes and 90.03% with Context. In quiet daylight and rain, Context kept
 zero bytes. Withholding four seconds of analysis protected eight seconds
 in each of those two controls.
 
-Two [Phase 4.5](phase45.md) stress cases explain why a low byte count
+Two [staged stress cases](detection-recall.md) explain why a low byte count
 can be misleading. Replaying the two static clips, Motion lost all
 480 event frames. Across the six harder dim clips, Either lost 17 of
 120 visits entirely and 58 of 450 event frames. Padded still lost 12
 whole visits at 80.76% of original bytes. Even perfect labels needed
 86.62% for the padded windows. These use the stock 8-pixel method, so
-they are separate from the fine-grid results in Phase 4.5.
+they are separate from the fine-grid results.
 
-Do not project a household duty cycle from these staged arrivals.
-At a steady 2 Mbit/s per stream, six continuously available feeds would
-produce 47.3 TB in 365 days. A single 14 TB disk reserving 10% would allow
-about 26.6% of those bytes, before index growth and filesystem overhead.
-Measure actual bytes, unavailable intervals and misses on independent
-ground truth before deciding how to spend that budget. A single disk
-also provides no second copy.
+Six continuous feeds at 2 Mbit/s each would produce **47.3 TB** in
+365 days before index growth and filesystem overhead. These staged
+arrivals cannot predict how much an event policy would save on another
+scene. [Calculate the storage budget](retention-costs.md#storage-budget)
+from observed bitrates and available space. Measure missing intervals
+and lost events against independent labels.
 
 ## Reproduce the primary series
 
@@ -108,3 +107,5 @@ ARGUS_RECORDER="$PWD/target/release/argus-recorder" python3 -B benchmarks/test_e
 
 The CI tests require no weights. They exercise an unassessed interval,
 time boundaries, an opening-only hit and sparse replay of a real archive.
+
+[All benchmarks](README.md) · [Storage planning](retention-costs.md#storage-budget)

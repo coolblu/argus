@@ -148,11 +148,11 @@ hash intact. All clean controls and final replays passed.
 | Middle of picture | 5/29 | 5/29 | 26/29 |
 | Both positions, encoder hash present | 58/58 | 58/58 | 58/58 |
 
-Three middle cuts still looked valid to the patched decoder. The
-encoder hash gives us independent information about the intended
-pixels. It must originate before the loss. A checksum computed by
-Argus on arrival cannot provide that guarantee. We have no evidence
-that the home cameras emit these hashes. System libraries remain
+Three middle cuts still looked valid to the patched decoder. An
+encoder hash provides independent information about the intended pixels.
+It must originate before the loss. A checksum computed by Argus on arrival
+cannot provide that guarantee. Check whether the encoder
+includes these hashes before relying on them. System libraries remain
 unchanged. Monitor transport gaps and preserve independent recordings.
 
 ## Recording checks
@@ -242,5 +242,6 @@ across the moving and quiet runs matched, including the picture hints.
 Keep the compact build opt-in. The most promising remaining target is
 1080p packet decoding and first-group discovery. A replacement should
 pass the cadence-change, damaged-input and simultaneous recording
-tests before its speed matters. The VM results do not establish a
-50% reduction across metrics or predict RTX 5060 performance.
+tests before its speed matters. The VM comparison measures CPU decoding only.
+
+[All benchmarks](README.md) · [Rust decoder experiments](native-decoding.md)

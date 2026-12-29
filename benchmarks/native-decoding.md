@@ -182,7 +182,7 @@ tradeoff at this load. Capacity at 30–40 cameras remains unmeasured.
 Run six `serve` processes, two per input, with starts staggered by one
 third of a second. Attach a live subscriber to each camera. Rotate
 after three fragments. Compare system before and after, compact before
-and after, then reverse that order. Use identical phase timers in
+and after, then reverse that order. Use identical timers for each stage in
 disposable builds. The interval starts **after media sync** and ends
 at the durable index commit. It excludes camera transport, waiting
 for the group to close and the preceding sync. Percentiles pool 72
@@ -335,12 +335,12 @@ handling of the MP4 configuration, midstream rate changes, corrupted
 inputs that return partial output, memory under multiple cameras and
 the same exact decoded-span and live-selection checks.
 
-### Does tuning for the server instruction set help?
+### Targeting x86-64-v3
 
 Rebuild the standalone Rust trials with `-C target-cpu=x86-64-v3` and
 repeat the six alternating single-CPU trials with both Rust builds and
-FFmpeg. The VM supports these instructions. It does not reproduce a
-5600X3D's caches, cooling, storage or scheduling.
+FFmpeg. The VM supports these instructions. Cache sizes, cooling and
+scheduling vary across processors that support this target.
 
 | Input | FFmpeg ms | Modified Rust ms | Same Rust with v3 ms |
 | --- | ---: | ---: | ---: |
@@ -366,3 +366,5 @@ default, single-arena and threshold runs peaked at 21,148, 21,040 and
 21,224 KiB RSS respectively. The largest reduction on any input was
 292 KiB. Allocator settings did not recover the memory spent on frame
 parallelism. No allocator environment variables are required.
+
+[All benchmarks](README.md) · [Picture reconstruction](reconstruction.md)

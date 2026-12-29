@@ -1,4 +1,4 @@
-# Phase 5.2 · Direct ingestion in a VM
+# Direct RTSP ingestion and recovery
 
 This tests one client receiving one generated camera stream at a time.
 It measures the cost of getting video to a local reader. The recorder,
@@ -59,7 +59,8 @@ export INGEST="${CARGO_TARGET_DIR:-target}/release/argus-ingest"
 export PYTHONPATH=benchmarks
 for count in 1 15
 do
-    REPEAT="$count" taskset -c 3 timeout 150s target/vision-test/bin/python -B benchmarks/adapters/direct.py
+    REPEAT="$count" taskset -c 3 timeout 150s \
+      target/vision-test/bin/python -B benchmarks/adapters/direct.py
 done
 ```
 
@@ -87,3 +88,5 @@ A disposable build moved the sender mapping forward one picture,
 allowed a clip beginning before activation, accepted a short clip and
 trusted a damaged prior copy. Four independent assertions failed on
 those changes and passed again on the unchanged workers.
+
+[All benchmarks](README.md) · [RTSP inputs and recovery](../docs/direct.md)

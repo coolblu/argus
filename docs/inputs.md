@@ -148,7 +148,7 @@ and waits for independent video. Missing packets can make an entire
 prediction chain unusable. A partial final picture or RTP record ends the
 session with an error after draining the prefix. Query the archive for
 actual coverage. Neither an empty queue nor a healthy connection proves
-that video existed before the receiver. See the [loss tests](../benchmarks/phase49.md).
+that video existed before the receiver. See the [loss tests](../benchmarks/packet-loss.md).
 
 ## Source clocks
 
@@ -190,7 +190,7 @@ the original clock deltas to that PTS. For example, 14 pictures at
 next contiguous connection begins 933 ms later in the header and at
 local tick 31. Rounding each session to milliseconds can invent gaps
 and overlaps. Recompute from the source clock on every connection.
-See the [reconnect experiment](../benchmarks/phase48.md#mapping-a-reconnecting-source).
+See the [reconnect experiment](../benchmarks/archive-timing.md#mapping-a-reconnecting-source).
 
 Pass a separate configuration path to `serve` for each camera that needs
 a different clock. Run `argus-recorder check-config PATH` before switching

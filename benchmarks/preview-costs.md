@@ -1,6 +1,6 @@
-# Phase 4.1 · What we can safely accelerate
+# Preview generation, timeline queries and retention
 
-Keep full recording and independent verification. The new Rust scheduler
+Keep full recording and independent verification. The Rust scheduler
 can feed an experimental detector from an existing decode. One picture
 per two-second GOP missed short appearances. Do not use this signal to
 discard footage or report an empty scene. No production detector or
@@ -141,7 +141,7 @@ deliberate gap, the database occupied 1,338,720,256 bytes, 4,096 bytes
 more than the prior trial. Populating the new index took 91.8 s under
 load. Across 200 warm replies the full-year median was **11.1 µs**
 and p95 was 33.4 µs. That is a three-line reply. Fresh processes took
-53.6, 72.3 and 606 ms, versus 9.20–10.54 seconds in Phase 4. A one-minute
+53.6, 72.3 and 606 ms, down from [9.20–10.54 seconds](vision.md#repeated-timeline-lookups). A one-minute
 query under contention had a 4.13 ms warm p95. These are observed
 round trips including pipes. The scenario does not include video I/O.
 
@@ -161,7 +161,7 @@ and the original snapshot's final gap.
 
 ## Detection and engine experiments
 
-The same [Phase 4 scoring rules](vision.md) apply. At confidence 0.25
+The [detector scoring rules](vision.md#detection-experiment) apply. At confidence 0.25
 and IoU 0.5, cells below show matches / unmatched predictions.
 COCO128 contains training images. VisDrone is a small-target stress
 test with ignored regions. Unmatched predictions are not a measured
@@ -245,7 +245,7 @@ compare missed events by duration before setting any storage budget.
 
 ## Reproduce
 
-Follow [Phase 4 setup and input verification](vision.md#reproduction).
+Follow the [model setup and input verification steps](vision.md#reproduction).
 Use the same offline Python environment. Run from the repository root.
 Allow several GiB of local scratch space and extra time for the independent
 playback checks after capture. Reserve these scripts for synthetic fixtures.
@@ -263,23 +263,13 @@ python3 -B benchmarks/sample_load.py "$V" --counts 28 6 6 --seconds 180 --scrub 
 python3 -B benchmarks/archive_faults.py
 ```
 
-The evidence bundle contains raw measurements and separate VM probes.
-It includes source and export digests in `validation/inputs.txt`. The
-RT-DETRv2 export used the upstream script with CPU PyTorch 2.8.0,
-torchvision 0.23.0, ONNX 1.19.1, pretrained backbone downloads disabled
-and weights-only loading forced. Tracing selected a fixed shape. Check
-the export again before changing batch size or input dimensions. Point
-`T` to a directory containing the verified tract binary and exported graph.
+### Separate experiments
 
-```sh
-export PYTHONPATH=benchmarks
-python3 -B ../validation/tract.py "$T/tract" "$V"
-python3 -B ../validation/detr.py "$T/detr.onnx" "$V"
-python3 -B ../validation/fragmented.py
-python3 -B ../validation/intervals.py
-python3 -B ../validation/reuse.py
-bash ../validation/timing.sh
-```
+The following probes ran outside this repository. The RT-DETRv2 export
+used the upstream script with CPU PyTorch 2.8.0, torchvision 0.23.0 and
+ONNX 1.19.1. Pretrained backbone downloads were disabled and weights-only
+loading was forced. Tracing selected a fixed shape. Recheck the export
+before changing batch size or input dimensions.
 
 The interval probe compares a discrete bitmap with 50 migrations, 5,000
 additional inserts and 600 deletes. Rust tests cover transactional rollback,
@@ -292,3 +282,5 @@ stopped a muxer. The truncated recording retained 20 matching frames
 and marked 2–8 seconds unknown. The independent source and recovered
 backlog each yielded 120 frames. The stalled case recovered eight seconds
 only when the source replayed them. Real devices may lack replay.
+
+[All benchmarks](README.md) · [Adaptive sampling](adaptive-sampling.md)

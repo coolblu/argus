@@ -189,7 +189,7 @@ prior binary. The largest updated unit-input delay was a 358.6 ms HEVC
 verification, including 354.1 ms in the decoder request. The two updated
 unit-input runs used 4.19 and 5.54 worker CPU seconds. Background VM
 work varied, so the short trials cannot attribute the tail to a specific
-instruction or predict the worst delay on Debian hardware.
+instruction or predict worst-case latency on physical hardware.
 
 On the compact patch workload, the new schedule used 31.8% less CPU
 and 14.6% less sampled peak PSS. Its pooled verification p95 fell
@@ -204,3 +204,5 @@ on the intended machine before sizing capacity.
 On system FFmpeg the patch workload used about 5% less CPU and peak PSS,
 with a 15.4% higher median verification time and similar p95. Storage,
 monitoring and detector performance over days remain unmeasured here.
+
+[All benchmarks](README.md) · [Coverage checks](recording-costs.md)

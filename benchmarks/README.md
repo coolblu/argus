@@ -1,162 +1,70 @@
 # Argus benchmarks
 
-These reports describe Linux VM experiments. Each includes its own workload,
-results and limits. Compare runs using the same media and environment.
-The numbers do not establish capacity on a physical recorder.
+[Setup](#setup) · [Methods](methodology.md) · [Test suite](../docs/ci.md)
 
-[Setup](#setup) · [What is timed](#what-is-timed) ·
-[Controls and interpretation](#controls-and-interpretation)
+These reports cover recording, playback and video analysis in Linux VMs.
+Some describe earlier designs. See the [recording guide](../docs/recording.md)
+for current behavior. Use the same media and environment when comparing
+builds. Camera counts in the reports describe test loads.
 
-## Find an experiment
-
-### Capture and recovery
+## Recording and playback
 
 | Topic | Reports |
 | --- | --- |
-| Camera inputs | [Direct RTSP and backfill](phase52.md) · [Vendor adapters](adapters/README.md) · [Finite sessions](sessions.md) |
-| Missing video | [Packet loss and picture boundaries](phase49.md) · [Clocks and integrity](phase47.md) |
-| Service failures | [Crash recovery](soak.md) · [Debian, power and disk tests](phase46.md) |
-| Archive | [Exact timestamps and per-camera recovery](phase48.md) · [History queries](history.md) · [Persistent verification](archive.md) |
-| Storage | [Native fragment retention](evidence.md) · [Scrubbing and shutdown](continuity.md) |
+| Camera inputs | [Direct RTSP and backfill](direct-ingest.md) · [Vendor adapters](adapters/README.md) · [Short sessions](sessions.md) |
+| Missing footage | [Packet loss](packet-loss.md) · [Transport boundaries](transport-recovery.md) · [Source clocks](stream-integrity.md) |
+| Recovery | [Per-camera isolation](camera-isolation.md) · [Recorder crashes](soak.md) · [Service and disk failures](service-reliability.md) |
+| Archive | [Timestamps and upgrades](archive-timing.md) · [History queries](history.md) · [Scrubbing during recording](continuity.md) |
+| Storage | [Endurance and capacity](retention-costs.md) · [Event retention](evidence.md) |
+| Web viewer | [Startup, seeking and large catalogs](phone.md) |
 
-### Playback and analysis
-
-| Topic | Reports |
-| --- | --- |
-| Viewer | [Phone startup, seeking and large catalogs](phone.md) |
-| Detection | [Detector comparisons](vision.md) · [Six home feeds, lighting and bursts](phase45.md) · [Motion and small objects](phase44.md) |
-| Sampling | [Preview isolation and retention](phase41.md) · [Adaptive sampling in rain and changing light](phase42.md) |
-| Read costs | [Bounded reads, SQLite pages and pedestrian footage](phase43.md) |
-
-### Recorder performance
+## Object detection
 
 | Topic | Reports |
 | --- | --- |
-| Rust decoding | [Parallel H.264](adaptive-decoding.md) · [Prediction and publication](reconstruction.md) · [Header parsing and decoder trials](native-decoding.md) |
-| Decoder choices | [Buffer reuse, SIMD and alternative decoders](decoder-costs.md) · [Compact FFmpeg](compact.md) |
-| Verification | [Scheduling and publication latency](recorder.md) · [MP4 packet reads](packet-reader.md) · [Memory and coverage checks](recording-costs.md) |
-| Earlier designs | [Segment length](optimization.md) · [Continuous recording](continuous.md) · [Architecture review](architecture.md) · [Initial media comparison](results.md) |
+| Models | [Detectors and inference engines](vision.md) · [Input size and accuracy](detector-tradeoffs.md) |
+| Missed events | [Small subjects and dim scenes](detection-recall.md) · [Adaptive sampling](adaptive-sampling.md) · [Sample recovery](sample-recovery.md) |
+| Latency | [Time to first detection](detection-latency.md) · [Sharing verified pictures](decoder-reuse.md) |
+| CPU and memory | [Sampling costs](analysis-costs.md) · [Preview generation](preview-costs.md) · [Repeated verification](verification-sessions.md) · [Bounded reads](verification-memory.md) |
 
-Run benchmarks from the repository root on an otherwise idle Linux VM.
-The production build and standard checks do not depend on these workloads.
+## Recorder performance
+
+| Topic | Reports |
+| --- | --- |
+| Verification | [Scheduling and publication](recorder.md) · [Coverage checks](recording-costs.md) · [Fragmented MP4](archive.md) |
+| Rust decoding | [Archive packets](packet-reader.md) · [Decoder trials](native-decoding.md) · [Picture reconstruction](reconstruction.md) · [Parallel H.264](adaptive-decoding.md) |
+| FFmpeg | [Buffer reuse and SIMD](decoder-costs.md) · [Compact build](compact.md) |
+| Design studies | [Architecture](architecture.md) · [Stream copy](results.md) · [Segment length](optimization.md) · [Continuous recording](continuous.md) |
 
 ## Setup
 
-CI runs the small vision tests with FFmpeg and two hash-pinned Python
-wheels. To run the same checks locally on x86-64 Linux with Python 3.12 or 3.13,
-use a disposable environment. No model, GPU or download of footage is
-needed for these tests.
+Start with the [Linux build tools](../docs/getting-started.md#prerequisites),
+Python 3.11 or later and FFmpeg with `libx264`. Add `libx265` for HEVC tests. The memory sampler reads
+`/proc/*/smaps_rollup`. Use a local filesystem and an idle machine.
+The benchmark looks for the release binary under `target/` and writes
+temporary video there.
+
+From the repository root, compare three ways to record four seconds of
+synthetic 1080p H.264 at 10 frames per second.
 
 ```sh
-python3 -m venv target/vision-test
-target/vision-test/bin/python -m pip install \
-  --only-binary=:all: --require-hashes -r benchmarks/vision-ci.txt
-target/vision-test/bin/python -B benchmarks/test_vision.py -v
+cargo build --release --locked \
+  -p argus-recorder --features archive --target-dir target
+python3 -B benchmarks/media.py \
+  --profile hd --counts 1 --seconds 4
 ```
 
-Use Python 3.11 or later, procfs with readable `smaps_rollup`, the pinned Rust
-toolchain and FFmpeg 7.1 with libx264 and libx265. Keep the output directory
-on a local filesystem. The suite writes transient synthetic videos under
-`target/`. Start small, since the 50-worker runs can temporarily consume
-several GiB of memory.
+Expect three JSON lines. Each must report **40 frames**. The benchmark
+decodes the outputs and checks their pixels and timestamps against the
+source before reporting a result.
 
-```sh
-cargo build --release --locked -p argus-recorder
-export PYTHONDONTWRITEBYTECODE=1
-python3 benchmarks/media.py --profile hd --counts 1
-python3 benchmarks/media.py --profile mix --seconds 16 --paced > paced.jsonl
-python3 benchmarks/media.py --profile hd --repeat 3 > hd.jsonl
-python3 benchmarks/verify.py > verify.jsonl
-python3 benchmarks/watch.py --counts 16 4 2 --seconds 120 --stagger > watch.json
-python3 benchmarks/watch.py --counts 22 4 4 --seconds 40 --segment-seconds 8
-timeout 90s python3 benchmarks/failures.py > failures.json
-```
+| `mode` | Files | Work measured |
+| --- | ---: | --- |
+| `copy` | 1 | FFmpeg stream copy |
+| `segment` | 2 | FFmpeg splitting at two-second keyframes |
+| `record` | 1 | Argus recording, verification and publication |
 
-The optional MP4 comparison uses two standalone Rust binaries in the separate
-experiment bundle. They never link into Argus. Build them with the matching
-FFmpeg development headers and libclang, then set `PROBE` to the directory
-containing `library` and `rust`.
+See [measurement methods](methodology.md) for mixed H.264 and HEVC
+workloads, vision tests, failure injection and how to read the timings.
 
-```sh
-python3 benchmarks/media.py --profile hd --counts 1 22 40 --repeat 3 --probe "$PROBE" > mux.jsonl
-```
-
-## What is timed
-
-- **phase2** runs one release Argus process per input, including its FFmpeg
-  remux, full software decode, timestamp checks and hard-link publication.
-- **copy** runs one FFmpeg per input with stream copy and fast start. It omits
-  Argus's stricter checks and its publication protocol.
-- **segment** keeps one FFmpeg per input for the batch and writes two-second
-  MP4s at keyframes. **paced** additionally uses FFmpeg's input rate control.
-  Both write directly into disposable storage. They measure the capture stage
-  only. A closed segment must still be checked before it counts as evidence.
-- **cli-mp4**, **library** and **rust** each receive an already muxed single
-  H.264 track. They repackage the same samples, including process startup.
-  The library path calls FFmpeg from Rust. The Rust path uses the mp4 crate.
-  This isolates container work and excludes live transport and depacketization.
-- **verify** queries the same first second after successively adding two-second
-  clips to a single camera directory. Recovery populates the index outside
-  the timer. `wall_s` includes process sampling during an exhaustive scrub.
-  `mean_indexed_ms` averages 20 separate warm CLI queries including startup.
-  Each indexed result must select exactly the first clip.
-- **watch** runs the continuous recorder with per-camera sockets, full decode,
-  SQLite publication and a graceful stop. Counts select SD, HD and HEVC
-  in that order. Supply a positive multiple of four seconds. Each source
-  loops a four-second fixture with increasing timestamps, sending proportional
-  byte slices every 100 ms. `--stagger` spreads starts across two seconds.
-  Use multiples of the fixture's two-second keyframe interval for
-  `--segment-seconds`. The benchmark checks the final short clip as well.
-  Elapsed time runs from the first scheduled start through shutdown. CPU
-  includes worker startup. PSS is sampled about twice per second. Sender
-  lateness measures the slowest write against its scheduled deadline.
-  `max_queue_ms` measures the longest time from staging a closed file to
-  starting verification, including time blocked enqueueing it.
-  `max_close_to_verified_ms` also includes decoding and publication.
-  Both use a monotonic clock. They exclude time spent waiting for a
-  keyframe or a close notification. Previous runs estimated queue age
-  from file modification time and only measured warnings above two seconds.
-  After shutdown, check every indexed range and compare decoded pictures
-  and timestamps with the inputs. These checks are outside the timer.
-- **failures** reads the segment-close list after a hard stop, blocks one
-  producer during a separate healthy capture and limits individual output files
-  to 128 KiB in a child process. A file-size limit simulates a failed write.
-  It does not reproduce disk exhaustion, latency or power loss.
-
-## Controls and interpretation
-
-The driver generates `testsrc2` once per profile, closes the GOP every two
-seconds and disables B-frames. Profiles are 640×360 H.264 at 10 fps targeting
-0.8 Mb/s, 1920×1080 H.264 at 10 fps targeting 4 Mb/s and 1280×720 HEVC at
-15 fps targeting 1.8 Mb/s. Mixed runs cycle through these in order. Each
-worker reads its own file descriptor, with identical compressed content per
-profile. Use `input_bytes` for observed rates. No network, AI, GPU or camera
-service participates.
-
-Each row represents a complete batch. Test generation and comparison are
-outside the timer. CPU seconds sum user and system time for reaped workers
-and their waited-for children. Wall time includes starting workers, waiting
-for all to exit and polling. Proportional set size (PSS) apportions shared
-pages among processes. Samples span all worker groups, at least 25 ms apart
-plus scan time. This can miss short peaks. Null means no usable sample.
-Short jobs are especially sensitive to launch, polling and VM scheduling.
-Modes rotate across repetitions. Never run separate suites concurrently.
-
-Each source has a known frame count and timestamp grid. Reopen each distinct
-output by content digest, decode with errors fatal and compare the ordered
-presentation timestamps, durations, sample sizes and checksums of decoded
-pictures with the original. Identical files share a cached result. Missing,
-repeated or reordered pictures fail the run. This validates final playback
-for the fixtures. It cannot measure packet arrival jitter, durable writes or
-worst-case playback latency.
-
-For the additional single-input container trial, repeat the probe command
-with `--counts 1 --seconds 60 --repeat 3`. The experiment bundle also
-contains an offset and transport compatibility check in `probe/offsets.py`.
-
-Use `--archive-fragments 30` with the Linux archive feature to rotate
-after 30 source GOPs. The archive driver checks full files and independent
-fragment playback. See [the archive tests](archive.md) for the matched
-baseline, burst backpressure and write failure procedure.
-
-[All guides](../docs/README.md) · [Contributing](../CONTRIBUTING.md)
+[Documentation](../docs/README.md) · [Contributing](../CONTRIBUTING.md)

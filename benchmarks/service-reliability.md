@@ -1,20 +1,19 @@
-# Phase 4.6 · Debian service, recording under load and synthetic camera input
+# Recorder service isolation and deployment checks
 
-**Decision.** Keep the recorder independent of the build system. A complete
-CI job and six synthetic recorders ran together without losing a verified
+A complete CI job and six synthetic recorders ran together without losing a verified
 interval. The slowest verification in the staggered run took 1.618 s with
-CI and 0.810 s alone. This is enough reason to test contention before
-placing routine builds on a recording host.
+CI and 0.810 s alone. Measure contention before placing routine builds
+on a recording host.
 
 The following results are from disposable VMs. There was no GPU, camera,
 vendor account, real UPS, physical power cut or access to a private LAN.
 The [operating procedure](../docs/debian.md) and [build instructions](../docs/ci.md)
 separate commissioning, recording and release checks.
 
-## A. Publication and checks
+## Reproducible package builds
 
 The Linux job is `./scripts/ci`. It runs offline after provisioning the
-[toolchain, locked inputs and advisories](../docs/ci.md). This phase used
+[toolchain, locked inputs and advisories](../docs/ci.md). The test used
 Rust 1.101.0, FFmpeg 7.1.5, Python 3.13.5, NumPy 2.3.5, OpenCV 5.1.0,
 cargo-audit 0.23.0 and [this RustSec revision](https://github.com/RustSec/advisory-db/commit/bc59f0e1a3b483937cc168f612e1fee83e0216ec).
 The old lockfile hit [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
@@ -29,7 +28,7 @@ toolchain. Require matching package bytes, the expected commit in
 isolated guest. A changed byte must fail checksum verification. Neither
 GitHub Actions nor a standing runner is needed.
 
-## B–D. Guest verification
+## Service and power tests in a virtual machine
 
 Separate from the timed runs below, boot Debian 13.8, Linux 6.12.117 and
 systemd 257.13 as PID 1 in QEMU x86-64 software emulation with two CPUs
@@ -82,8 +81,10 @@ H.264 10 fps at 0.8 Mbit/s, 1920×1080 H.264 10 fps at 4 Mbit/s and
 
 ```sh
 cargo build --locked --release -p argus-recorder --features archive
-python3 -B benchmarks/watch.py --service --seconds 120 --archive-fragments 60 --counts 2 2 2
-python3 -B benchmarks/watch.py --service --seconds 120 --archive-fragments 60 --counts 2 2 2 --stagger
+python3 -B benchmarks/watch.py --service --seconds 120 \
+  --archive-fragments 60 --counts 2 2 2
+python3 -B benchmarks/watch.py --service --seconds 120 \
+  --archive-fragments 60 --counts 2 2 2 --stagger
 ```
 
 For each shared run, use a second checkout of the same revision with a
@@ -91,7 +92,8 @@ cold Cargo target and preloaded dependencies. Launch the job after camera
 zero's first `verified archive/` message. Adapt the CPU numbers to the VM.
 
 ```sh
-CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 ionice -c 3 nice -n 15 taskset -c 2,3 timeout 30m ./scripts/ci
+CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 \
+  ionice -c 3 nice -n 15 taskset -c 2,3 timeout 30m ./scripts/ci
 ```
 
 | Order and revision | CI | Capture + drain (s) | Peak recorder PSS (MiB) | Peak CI PSS (MiB) | Worst sender lag (ms) | Max queue wait (ms) | Max close to verified (ms) |
@@ -117,10 +119,10 @@ This is one pair per configuration. Workload order, host contention,
 different code revisions between pairs and filesystem caching limit
 comparisons. There is no consistent speedup. CI and capture shared an
 outer VM, with no nested runner isolation or enforced disk bandwidth cap.
-There was no concurrent GPU inference. These data cannot qualify a Ryzen
-host, predict the 99th percentile, or establish a safe camera limit.
+There was no concurrent GPU inference. These trials are too short to
+estimate the 99th percentile or establish a safe camera limit.
 
-## E. Synthetic media boundary
+## RTSP over loopback
 
 [The RTSP peer](rtsp_fixture.py) serves real H.264 NAL units over loopback
 UDP or interleaved TCP. [The tests](test_ingest.py) use FFmpeg to pull the
@@ -153,4 +155,6 @@ independent clock mapping, explicit uncertainty and evidence for each
 reconnect or delayed clip. RTSP refusal tests do not exercise credential
 renewal. WebRTC negotiation, proprietary transports, talkback, wake delay,
 firmware compatibility and continuous coverage remain open. See the
-[device evidence and validation order](../docs/camera-research.md).
+[camera compatibility checklist](../docs/camera-research.md#integration-checklist).
+
+[All benchmarks](README.md) · [Camera worker setup](../docs/service.md)

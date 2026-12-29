@@ -1,10 +1,9 @@
-# Phase 4.7 · Recorder integrity, clocks and home camera experiments
+# Stream integrity, clock mapping and RTSP track selection
 
-**Keep verification independent of inference.** The six-source VM tests
-found real opportunities to reduce transport lookahead and redundant
-decoding. The hardest faults involved video that decoded successfully,
-incorrect time origins and a stopped log reader. Production camera, GPU
-and physical disk performance are still unmeasured.
+A damaged picture can still decode successfully. These tests examine
+what the recorder can establish from decoder flags, source timestamps
+and transport metadata. The inputs came from synthetic sources in a
+VM. No camera compatibility or GPU performance was measured.
 
 ## What changed
 
@@ -79,7 +78,7 @@ reports. With no usable reports, 90 more frames stayed on a separate
 media timeline and UTC coverage remained empty. The delayed mapping
 needed up to 47 buffered pictures on a repeat. These lab peers shared
 a clock. An actual provider might timestamp transmission, withhold
-timing, end a session or refuse video entirely. See the [home
+timing, end a session or refuse video entirely. See the [camera
 integration constraints](../docs/camera-research.md).
 
 ## Video-only ingest
@@ -165,14 +164,14 @@ and standalone Rust. Keep producers warm and preserve the packet clock.
 
 ## Inference and retention
 
-A 60 s mixed-resolution replay used the [home schedules](phase45.md)
+A 60 s mixed-resolution replay used the [six-stream workload](sample-recovery.md#how-to-read-the-results)
 and a separate CPU reader. All 4,200 pictures survived. All 258 selected
 pictures matched the independently decoded source. YOLO26n at 512×288
 matched a person during 43 of 66 staged appearances. YOLOX-Nano refinement
 on 203 crops raised this to 62. Four visits were missed despite a sampled
 time in each. There were also 13 unmatched person boxes. The class and
 overlap test used confidence ≥0.25 and IoU ≥0.5. The same person appears
-repeatedly. These figures cannot estimate household recall.
+repeatedly. The repeated subject limits how well these results generalize.
 
 Per two-second fragment, median reread and native decode took 203,583 µs,
 the first pass including image preparation 59,067 µs and refinement
@@ -195,3 +194,5 @@ decoder concealment, corrupt prior indexes, changed clock domains, stalled
 pipes and journal sockets, timed session retries, and sparse MP4 replay.
 The comparative muxers, WebRTC peers and model studies are separate VM
 experiments. They are excluded from CI and the Debian package.
+
+[All benchmarks](README.md) · [Packet loss](packet-loss.md)

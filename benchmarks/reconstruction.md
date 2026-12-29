@@ -12,8 +12,8 @@ is too narrow to certify an arbitrary camera feed.
 All measurements used synthetic video in a Debian 13 VM with an AMD EPYC
 9V74, five visible vCPUs and a four-CPU quota. Rust 1.101 release builds,
 Debian FFmpeg 7.1.5 and the [compact 9.1 build](compact.md) ran on the CPU.
-These measurements say nothing about NVDEC, the home server's disks or
-the bitstreams actually delivered by the home cameras.
+The measurements exclude hardware decoding, physical disk performance
+and camera-specific bitstreams.
 
 ## Recorder changes
 
@@ -62,8 +62,10 @@ job do not download or compile these experimental codecs.
 ```sh
 manifest=benchmarks/prediction/Cargo.toml
 cargo fmt --manifest-path "$manifest" -- --check
-cargo clippy --locked --release --manifest-path "$manifest" --target-dir target/prediction -- -D warnings
-cargo build --locked --release --manifest-path "$manifest" --target-dir target/prediction
+cargo clippy --locked --release --manifest-path "$manifest" \
+  --target-dir target/prediction -- -D warnings
+cargo build --locked --release --manifest-path "$manifest" \
+  --target-dir target/prediction
 python3 benchmarks/prediction/check.py target/prediction/release/predict
 ```
 
@@ -218,8 +220,8 @@ do not reach a checkpoint. They isolate the allocator change.
 Memory fell 24% and 14% respectively. The compact p95 rose 3.8% and
 the system maximum rose 26%. An earlier eight-run series under variable
 VM load also reduced memory, with compact p95 103.09 → 108.46 ms and
-system p95 155.03 → 120.43 ms. A 50% improvement across metrics is
-unsupported. The tail is dominated by decoding in this series and is
+system p95 155.03 → 120.43 ms. Memory use improved more consistently than latency.
+Decoding dominates the tail in this series and is
 sensitive to scheduling. The sustained test should separate CPU demand,
 queue delay and storage stalls on the intended host.
 
@@ -255,3 +257,5 @@ pictures and the same 48 selections in both implementations. The
 filtered Rust worker also passed the three file, lock and stall cases.
 There was one run per build with overlapping VM work, so the filtered
 service timings are unsuitable for a speed comparison.
+
+[All benchmarks](README.md) · [Parallel decoding](adaptive-decoding.md)

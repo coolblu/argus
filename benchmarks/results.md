@@ -1,12 +1,10 @@
-# Argus Phase 2.5 · VM results
+# Stream copy, segmentation and verified recording
 
-**Keep stream copy and decouple validation.** A supervisor can keep recording
-while a separate bounded queue handles integrity checks. At 40 streams the
-current full path consumed 9.7 CPU-seconds per second of input in
-this short batch, beyond the VM's four-CPU quota. Moving that same work
-off-thread would still leave a backlog. Preserve unknown intervals while
-testing a lower-cost validation policy. No change to recording or evidence
-semantics shipped with these benchmarks.
+At 40 simultaneous streams, recording and independently decoding each
+clip took 9.7 CPU-seconds per second of input on a VM with a four-CPU
+quota. A queue could absorb a short burst, but sustained input at this
+rate would outrun verification. The [continuous recorder](continuous.md)
+tests the cost of keeping a worker running between clips.
 
 ## Environment
 
@@ -19,7 +17,7 @@ and VM scheduling all affect these numbers. No disk flush guarantee was timed.
 ## Capture with paced mixed inputs
 
 One 16-second trial per count. The three synthetic profiles rotate in the
-order described in [the benchmark guide](README.md). The one-stream case is
+order described in [the workload description](methodology.md#controls-and-interpretation). The one-stream case is
 360p only. Mb/s is the actual aggregate transport input over media time.
 Wall time includes worker startup and shutdown. PSS is the sampled peak
 across all workers. Each closed file was accounted for and decoded content
@@ -42,11 +40,11 @@ long run with independent arrival deadlines and measured queue depth.
 
 Each cell is **wall seconds / aggregate CPU seconds**, medians of three
 trials with rotating order. Each worker received the same 60-frame input
-(4.40 Mb/s). Phase 2 includes a full decode
+(4.40 Mb/s). The Argus `record` command decodes each clip
 before publication. Both other modes omit that check. Differences include
 pipe forwarding, probing, process setup and publication as well as decoding.
 
-| Streams | Phase 2 | FFmpeg copy | FFmpeg 2 s segments |
+| Streams | Argus `record` | FFmpeg copy | FFmpeg 2 s segments |
 |---:|---:|---:|---:|
 | 1 | 0.50 / 0.99 | 0.19 / 0.18 | 0.16 / 0.15 |
 | 16 | 4.47 / 17.29 | 0.93 / 3.55 | 0.78 / 3.01 |
@@ -55,24 +53,24 @@ pipe forwarding, probing, process setup and publication as well as decoding.
 | 40 | 14.90 / 58.48 | 2.43 / 9.40 | 2.30 / 8.93 |
 | 50 | 17.28 / 67.58 | 4.12 / 16.04 | 3.12 / 12.09 |
 
-At 40 streams, median peak PSS was 3072 MiB for Phase 2
+At 40 streams, median peak PSS was 3,072 MiB for `record`
 and 734 MiB for segmentation. The segment path used
 85% less CPU for its narrower job.
 Rushing all cameras through a cold start is a stress case. Avoid interpreting
-these process peaks as steady-state memory or buying guidance.
+these process peaks as steady-state memory requirements.
 
-The three 40-stream Phase 2 runs took 10.625, 19.354 and 14.905 s. For the
+The three 40-stream `record` runs took 10.625, 19.354 and 14.905 s. For the
 same workload, segmentation took 1.649, 3.050 and 2.302 s. The large spread
 limits precise comparisons. All three segmented batches finished faster than
-the fastest Phase 2 batch.
+the fastest `record` batch.
 
 ## Container comparison
 
 Isolated experiments on already framed H.264 samples in MP4, 1080p at 10 fps.
 Each cell is the median aggregate CPU seconds for three batches, including
 process startup. The timed programs each handle one input per process.
-The separate experiment bundle includes source, the lockfile and negative
-cases. No Rust bindings or MP4 dependencies were added to the product.
+The two historical probe binaries came from a separate experiment bundle.
+They are not part of this repository.
 
 | Inputs × media length | FFmpeg CLI | Rust + ffmpeg-next 7.1 | Rust + mp4 0.14 |
 |---|---:|---:|---:|
@@ -132,3 +130,5 @@ channels and accurate gap reporting before promoting any path. The VM work
 covered local replay, stalled pipes, process death and a write limit. It did
 not measure real RTSP over a network, a production disk, crash durability
 after power loss, a long soak, GPU capacity, power or vendor camera support.
+
+[All benchmarks](README.md) · [Measurement methods](methodology.md)
