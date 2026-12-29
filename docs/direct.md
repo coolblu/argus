@@ -6,7 +6,7 @@ also request missed intervals from a separate, trusted history provider.
 Both paths have been tested with simulated sources.
 
 [Run the tests](#reproduce-without-hardware) · [Direct reader](#direct-reader) ·
-[Recovery](#recovery) · [Measurements](../benchmarks/direct-ingest.md)
+[Recovery](#recovery) · [Measurements](../benchmarks/README.md#rtsp-ingestion)
 
 ## Supported inputs
 
@@ -129,7 +129,7 @@ runtime with timeouts and recorder-disconnect cancellation. This optional
 feature adds 105 entries to the workspace lockfile. The release worker was
 2.61 MiB in this VM. The recorder dependency tree excludes Retina and
 Tokio. FFmpeg libraries still mux and verify the archive. See the
-[VM comparison](../benchmarks/direct-ingest.md).
+[VM comparison](../benchmarks/README.md#rtsp-ingestion).
 
 ## Recovery
 

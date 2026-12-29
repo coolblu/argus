@@ -99,14 +99,14 @@ synthetic fixtures.
 | [Source](../benchmarks/test_source.py) | Intact and interrupted H.264, HEVC and RTP through the recorder and independent playback. |
 | [RTSP](../benchmarks/test_ingest.py) | Local TCP and UDP streams, disconnects and corrupt input. |
 | [Direct reader](../benchmarks/test_direct.py) and [recovery](../benchmarks/test_recovery.py) | Rust RTSP client and retrieval of completed clips over a private history socket. |
-| [Adapters](../benchmarks/test_adapter.py) and [sessions](../benchmarks/sessions.md) | Generated station messages, Rust replay and a loopback HTTP lease server. |
+| [Adapters](../benchmarks/test_adapter.py) and [sessions](../benchmarks/test_sessions.py) | Generated station messages, Rust replay and a loopback HTTP lease server. |
 | [Import](../benchmarks/test_clip.py) and [viewer](../benchmarks/test_viewer.py) | Compressed and decoded pictures, damaged MP4s and incorrect timelines. |
-| [Analysis](../benchmarks/test_feed.py) and [retention](../benchmarks/evidence.md) | Interrupted consumers, replay, recorded byte counts and event coverage. |
+| [Analysis](../benchmarks/test_feed.py) and [retention](../benchmarks/vision.md#retention) | Interrupted consumers, replay, recorded byte counts and event coverage. |
 
-The [upstream client comparisons](../benchmarks/adapters/README.md) run
+The [upstream client comparisons](../benchmarks/methodology.md#vendor-adapters) run
 separately. CI needs no vendor libraries, Node, credentials or model
 weights. For playback or rendering changes, also run the [browser
-checks](../benchmarks/phone.md#repeat) with Chromium and Playwright on
+checks](../benchmarks/methodology.md#viewer) with Chromium and Playwright on
 synthetic footage.
 
 ### Runner isolation
@@ -118,7 +118,8 @@ Keep release packaging and deployment separate.
 Prefer a dedicated build host. If trusted jobs share a machine with
 recording, use a disposable VM without device passthrough or shared
 folders. Limit CPU, memory and disk I/O. Monitor capture lag and free
-space. Stop the build first if recording degrades. The [contention tests](../benchmarks/service-reliability.md#six-paced-services-while-compiling)
+space. Stop the build first if recording degrades.
+The [contention tests](../benchmarks/recording.md#load-and-failures)
 show how compilation affects verification latency.
 
 Never run code from forks or pull requests on a recorder. A separate

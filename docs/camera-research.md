@@ -13,7 +13,7 @@ that sends motion alerts may expose neither a live stream nor a recording.
 | [Google Nest](#google-nest) | Research only. | Device Access, stream traits, Pub/Sub events and session expiry. |
 | [Exported MP4](clip-import.md) | Inspect and import a completed clip on its own timeline. | Original file, supported codec and picture timing. |
 
-The [direct reader](direct.md) and [adapter tests](../benchmarks/adapters/README.md)
+The [direct reader](direct.md) and [adapter tests](../benchmarks/recording.md#vendor-adapters)
 use synthetic sources. Compatibility with physical cameras and firmware
 still needs device tests. Argus does not sign in to vendor accounts or
 download recordings directly from those services.
@@ -217,7 +217,7 @@ Neither client establishes access for a specific doorbell or account.
 A [legacy doorbell bridge report](https://github.com/koush/scrypted/issues/2120#issuecomment-7632007198)
 describes buffered audio arriving before the first video keyframe.
 Qualify signaling, track selection and startup latency at the receiver.
-The [loopback test](../benchmarks/stream-integrity.md#video-only-ingest) covers
+The [loopback test](../benchmarks/recording.md#camera-input-and-recovery) covers
 RTSP negotiation. Test WebRTC separately. Keep microphone access and
 talkback off unless enabled for a specific authorized use.
 
@@ -248,7 +248,7 @@ rights. A direct WebRTC media path can still depend on Google signaling.
 
 Choose the [recorder input](inputs.md#picture-and-packet-inputs) that
 preserves the source timestamps and picture boundaries. The
-[loss experiments](../benchmarks/packet-loss.md) show which errors the
+[loss experiments](../benchmarks/recording.md#camera-input-and-recovery) show which errors the
 receiver can detect after handoff.
 
 | Available media | Handoff and checks |
@@ -269,14 +269,14 @@ receiver can detect after handoff.
    receipt time separate. Handle wrap, reboot, drift and late clips before
    merging epochs. Quarantine ambiguous timing. An event timestamp alone
    cannot support a claim of continuous recording.
-3. [Loopback session tests](../benchmarks/sessions.md) exercise denied and
+3. [Loopback session tests](../benchmarks/test_sessions.py) exercise denied and
    exhausted sessions, duplicate and late events, failed renewal, access
    revocation and recovery. For physical tests, stage events with consent.
    Measure event count, first decodable picture, retained lead-in, verified
    end, picture loss, power use and effects on the manufacturer's app.
    Repeat after software, firmware or account permissions change.
 4. The [timed recorder input](inputs.md#source-clocks) accepts a validated
-   mapping from the producer. The [VM transport studies](../benchmarks/stream-integrity.md)
+   mapping from the producer. The [VM transport studies](../benchmarks/recording.md#camera-input-and-recovery)
    used synthetic peers. An RTP sender report can map a packet clock to
    the sender's wall clock. Check that the sender timestamps actual exposure,
    measure delay and drift, and detect resets before trusting that mapping.

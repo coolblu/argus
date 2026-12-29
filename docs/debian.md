@@ -9,7 +9,7 @@ video first. It describes an operator-managed installation. Installing the
 package does not change SSH, firewall, GPU, UPS or boot policy, mount disks,
 enable units, enroll cameras or register a build runner.
 
-The [VM evidence](../benchmarks/service-reliability.md) covers an isolated systemd
+The [VM evidence](../benchmarks/recording.md#load-and-failures) covers an isolated systemd
 guest. The physical host, disk firmware, network, UPS and GPU each need
 separate qualification. Keep existing alarms and recording systems running
 independently.
@@ -165,10 +165,11 @@ window with independent protection.
 ### CPU and GPU support
 
 The Debian recorder uses the system FFmpeg libraries for CPU decoding.
-The [compact build](../benchmarks/compact.md) and experimental Rust
-decoder benchmarks are separate. Some damaged streams can still decode
-without errors, so retain upstream loss information and verify known
-intervals. In the [damaged group tests](../benchmarks/recorder.md#reliability-checks)
+The [compact build](../benchmarks/methodology.md#compact-build) and
+[experimental Rust decoder](../benchmarks/recording.md#rust-h264-decoder)
+are separate. Some damaged streams can still decode without errors,
+so retain upstream loss information and verify known
+intervals. In the [damaged group tests](../benchmarks/recording.md#damaged-video)
 the stock decoder accepted two shortened CABAC groups with altered pixels.
 Recording and replay work without a GPU.
 

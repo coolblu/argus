@@ -23,7 +23,7 @@ when no producer owns it.
 The [media contract](recording.md#timing-and-segment-boundaries) requires a
 stable time origin, supported cadence and decodable independent GOPs.
 Check the rate signaled by the encoded video as well as the container
-timestamps. The [archive verifier](../benchmarks/packet-reader.md)
+timestamps. The [archive verifier](archive.md#verification-and-integrity)
 requires the decoder to report a matching rate. In particular a playable
 HEVC export with no encoded timing can leave an unknown interval.
 For the default 188-byte MPEG-TS packets, use a single picture per PES
@@ -148,7 +148,7 @@ and waits for independent video. Missing packets can make an entire
 prediction chain unusable. A partial final picture or RTP record ends the
 session with an error after draining the prefix. Query the archive for
 actual coverage. Neither an empty queue nor a healthy connection proves
-that video existed before the receiver. See the [loss tests](../benchmarks/packet-loss.md).
+that video existed before the receiver. See the [loss tests](../benchmarks/recording.md#camera-input-and-recovery).
 
 ## Source clocks
 
@@ -190,7 +190,7 @@ the original clock deltas to that PTS. For example, 14 pictures at
 next contiguous connection begins 933 ms later in the header and at
 local tick 31. Rounding each session to milliseconds can invent gaps
 and overlaps. Recompute from the source clock on every connection.
-See the [reconnect experiment](../benchmarks/archive-timing.md#mapping-a-reconnecting-source).
+See the [reconnect experiment](../benchmarks/recording.md#camera-input-and-recovery).
 
 Pass a separate configuration path to `serve` for each camera that needs
 a different clock. Run `argus-recorder check-config PATH` before switching

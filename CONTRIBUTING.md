@@ -49,9 +49,15 @@ Run [the full CI job](docs/ci.md) in a disposable VM before publishing.
 Keep CI independent of GitHub Actions. Never run unreviewed changes on
 a recorder or grant a build access to camera networks or credentials.
 Report the behavior verified, the failure you exercised and any untested risks.
-For performance claims, include hardware, stream count, resolution, codec,
-duration and measured result. For new dependencies, explain the benefit,
-license and runtime or build cost. Commit `Cargo.lock` with dependency changes.
+For new dependencies, explain the benefit, license and runtime or build cost.
+Commit `Cargo.lock` with dependency changes.
+
+Update the relevant [benchmark table](benchmarks/README.md) in place.
+Keep runs of the same workload together and link the command that
+reproduces it. State what the timer includes. Record the revision, hardware,
+storage, stream count, resolution, codec, frame rate, duration and playback
+checks. Separate VM and physical measurements. Report regressions alongside
+gains.
 
 ## Review rules
 

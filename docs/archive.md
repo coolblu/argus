@@ -120,7 +120,7 @@ camera. Rust reads the movie header, checks the sample table and validates
 each length-prefixed H.264 or HEVC unit. A fresh libavcodec context
 reconstructs each group from independently owned packets. Small H.264 groups
 dominated by their opener use one thread. Other groups retain two frame
-threads. The [scheduling measurements](../benchmarks/recorder.md) describe
+threads. The [scheduling measurements](../benchmarks/recording.md#decoder-scheduling) describe
 the thresholds and results.
 
 Archive verification checks the origin in the MP4 edit list, the fragment
@@ -136,8 +136,8 @@ An encoder-supplied decoded-picture checksum can catch additional damage
 in HEVC. Stored CRC32 checks for changes since recording. None of these
 checks establish the identity of the sender.
 
-The optional [compact build](../benchmarks/compact.md) links a reduced
-FFmpeg and [checks H.264 and HEVC slice termination](../benchmarks/native-decoding.md).
+The optional [compact build](../benchmarks/methodology.md#compact-build) links a reduced
+FFmpeg and [checks H.264 and HEVC slice termination](../benchmarks/recording.md#damaged-video).
 It requires manual security updates. Normal builds use system libraries
 and can accept damaged pictures from either codec even with strict decoding.
 

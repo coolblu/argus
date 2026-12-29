@@ -32,8 +32,8 @@ and vendor requirements.
 ## Development
 
 - [Read verified pictures](analysis.md) without blocking the recorder.
-- [Run benchmarks](../benchmarks/README.md) for recording, recovery,
-  playback and object detection.
+- [Compare Argus with FFmpeg](../benchmarks/README.md) and
+  [run the same workload on your hardware](../benchmarks/methodology.md).
 - [Contribute to Argus](../CONTRIBUTING.md) and [run the test suite](ci.md).
 
 [Back to Argus](../README.md)

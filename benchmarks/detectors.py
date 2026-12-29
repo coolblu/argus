@@ -1,4 +1,4 @@
-"""Offline batch-one CPU comparison. See vision.md for the exact exports and labels."""
+"""Offline batch-one CPU comparison. See vision.sources and vision.sha256 for the inputs."""
 import argparse
 from collections import Counter
 import json

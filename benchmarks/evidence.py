@@ -1,4 +1,4 @@
-"""Read-only retention experiment for complete, synthetic 10 Hz archives. See evidence.md."""
+"""Read-only retention experiment for complete, synthetic 10 Hz archives. See vision.md#retention."""
 import argparse
 import hashlib
 from itertools import groupby

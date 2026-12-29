@@ -1,379 +1,251 @@
-# Object detection during recording
+# Detection and retention
 
-The CPU trials compare YOLOX-Nano, YOLOX-S and YOLO26n on public images
-and short staged appearances. The choice of model, runtime and sampling
-rate changes which events survive analysis. None of these results justifies
-discarding the original video when a detector returns no match.
+[Run these tests](methodology.md#vision-tests) · [Recording performance](recording.md) · [Analysis feed](../docs/analysis.md)
 
-The Linux VM used an AMD EPYC 9V74, a four-CPU quota, 16 GiB of memory,
-overlay storage, Rust 1.101.0 and FFmpeg 7.1.5. The tests used public and synthetic
-inputs, software decoding and local storage. Only the optional Python
-benchmarks need detector libraries. The recorder runs independently.
+**Every frame can be playable and a person can still go undetected.**
+The longest labeled run preserved all 126,000 frames. Replaying missed
+samples made all 1,980 staged visits visible to the model. It detected
+1,140. A negative result is insufficient evidence for deleting video.
 
-## Detection experiment
+These are CPU experiments on a shared AMD EPYC 9V74 Linux VM with a
+four-core quota, 16 GiB memory limit and software decoding. The inputs
+are public images, public video and staged scenes. Repeated scenes
+exercise load without adding independent examples. The recorder runs
+without any of these models.
 
-The [input manifest](vision.sources) and [digests](vision.sha256) identify
-eight published ONNX graphs and two public archives. The detector runs
-at batch one, pinned to one logical CPU, one thread requested per library.
-Each engine/model pair runs in a fresh process. The raw records give load
-time, five warmups, p50/p95 in microseconds as
-`[engine call, BGR image to filtered boxes]`, proportional memory at the
-end of each dataset and process peak RSS. The second time includes resize,
-color and layout conversion, normalization, output decoding and suppression
-where required. It excludes reading and decoding JPEGs, scoring, tracking,
-queueing and ingest. Some runs overlapped other VM experiments. The broad
-sweep describes shared-load behavior. Small speed differences cannot rank
-engines. Shared pages also affect PSS while peers run.
+## Cost of analysis during recording
 
-- [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX/blob/main/demo/ONNXRuntime/onnx_inference.py)
-  uses top-left BGR padding, unnormalized float input and stride-grid
-  decoding. Nano and Tiny use 416 pixels. S uses 640.
-- Other exports use 640, centered RGB padding and normalization by 255.
-  The v5 exports take FP16 input. The rest use FP32. OpenVINO requests
-  FP32 internal execution. Input precision does not establish kernel precision.
-  YOLO11 has class scores without a separate objectness term. YOLO10 and
-  YOLO26 return final boxes. For dense outputs use the highest scoring
-  class with class-aware NMS at 0.65 IoU and cap results at 300.
-- [COCO128](https://docs.ultralytics.com/datasets/detect/coco128/) uses
-  training images. Treat the 128 images as a preprocessing sanity check.
-  Two images lack label files. The labels contain 254 people and 65
-  car/bus/truck boxes. They cannot establish generalization.
-- [VisDrone DET validation](https://github.com/VisDrone/VisDrone-Dataset)
-  supplies a domain shift and small-target stress test. Select 96 evenly
-  spaced entries from 548 sorted image paths. Combine pedestrians and
-  people, and separately combine cars, vans, trucks and buses. Exclude
-  invalid labels and all other classes. The denominators are 2,644 people
-  and 2,869 vehicles. Adjacent views may be correlated. The sample does
-  not represent fixed security cameras, night vision, packages or plates.
-- Rank detections by score. Match each to at most one unused same-group
-  label at IoU ≥ 0.5. Evaluate confidence thresholds 0.10, 0.25 and 0.50.
-  Scores across vendors have different calibrations. Predictions on ignored
-  regions can count as unmatched, so these counts are diagnostic. This
-  is neither official AP nor a false alarm rate per hour.
+Six 60-second streams used two of each [profile](methodology.md#comparing-machines).
+Each trial verified 4,200 frames, 180 two-second fragments and the same
+258 selected pictures. Two single-threaded ONNX Runtime workers ran
+YOLO26n at 512×288 and YOLOX-Nano on up to two detail crops per picture.
+[Both paths](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/decoder-reuse.md#six-cameras-with-real-inference)
+saved results before continuing. The order was review, live, live, review.
 
-### What the models found
+| Per minute of video | Reopen archive | Reuse verified pictures |
+| --- | ---: | ---: |
+| Mean recorder + analysis CPU seconds | 129.45 | 82.39 |
+| Peak combined PSS, MiB | 495–507 | 441–443 |
+| Visits matched within two seconds, out of 66 | 29–39 | 42–45 |
+| Visits matched within five seconds | 62 | 62 |
 
-Counts at 0.25 confidence from ONNX Runtime. Each cell lists matched
-labels followed by unmatched predictions. On this criterion, one
-unmatched VisDrone vehicle prediction for v5s differed between engines
-(416 with ORT, 415 elsewhere). All 24 combinations agreed on aggregate
-match counts at this threshold. Agreement in counts does not guarantee
-identical boxes or scores.
+Reusing pictures saved 36.4% of combined CPU time. All fragments still
+underwent verification. On the live path a match took 1.60 s on average.
+Waiting for the group to finish took 928 ms, receiving verified pictures
+498 ms and inference 172 ms. The timer excludes missed visits and notification
+delivery. Model startup and independent playback checks are outside CPU time.
 
-| Export | COCO people | COCO vehicles | VisDrone people | VisDrone vehicles |
-| --- | ---: | ---: | ---: | ---: |
-| YOLOX-Nano | 151 / 70 | 17 / 9 | 74 / 70 | 656 / 397 |
-| YOLOX-Tiny | 176 / 57 | 19 / 11 | 102 / 58 | 863 / 450 |
-| YOLOX-S | 194 / 66 | 25 / 11 | 251 / 104 | 1,253 / 506 |
-| YOLOv5n | 173 / 53 | 18 / 8 | 171 / 95 | 921 / 336 |
-| YOLOv5s | 186 / 58 | 30 / 10 | 277 / 110 | 1,197 / 416 |
-| YOLOv10n | 152 / 24 | 18 / 3 | 111 / 28 | 809 / 181 |
-| YOLO11n | 168 / 39 | 17 / 5 | 170 / 38 | 975 / 251 |
-| YOLO26n | 160 / 25 | 17 / 8 | 142 / 30 | 804 / 128 |
+Shortening the **source keyframe interval** from two seconds to one
+raised matches within two seconds from 45–46 to 62 in a separate paired
+test. Both settings found 62 by five seconds, with one visit gained and
+one lost. CPU rose from 73.42 to 88.70 s per six-stream minute, MP4 size
+from 82.19 to 92.64 MB and unmatched person boxes from 13 to 17.
+Rotating archive files more often leaves the camera's cadence unchanged.
 
-YOLOv5s matched the most VisDrone people at 0.25, only 10.5% of labels.
-YOLOX-S matched the most vehicles at 43.7%. At 0.50 YOLOX-S led both
-counts (131 and 872). Moving YOLO26n from 0.25 to 0.10 roughly doubled
-person matches, 142 to 291, but unmatched person predictions grew from
-30 to 192. YOLO11n also warrants comparison at a matched alert budget.
-The newest export did not dominate. Tune operating points by scene on a
-separate calibration split before scoring held-out events.
+On [six 360p streams](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/detection-latency.md#processing-every-committed-interval),
+CPU contention reduced on-time matches from 47 to 18 within two seconds,
+despite the same 64/66 eventual matches. A second observer on the quiet
+VM found 46 within two seconds and increased summed peak analysis PSS
+from 162 to 279 MiB. Extra workers can compete with the recorder.
 
-### Sequential CPU timing
+### Missed previews and recovery
 
-A separate run executed all 24 pairs sequentially on the same logical
-CPU with the final adapters. Each fresh process loaded the same first
-20 sorted COCO images. Exclude the first four calls and time the next 16.
-Each cell gives **median / p95 milliseconds** from decoded BGR to boxes.
-Peak RSS is in MiB for the three engines in column order, including
-libraries, Python and loading. The small sample makes p95 sensitive to
-single stalls. This is a feasibility screen on a shared VM.
+In [30 minutes of paced video](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/retention-costs.md#mixed-feed-endurance)
+the six streams repeated 66 visits thirty times. A single worker ran
+YOLOX-Nano on previews. All 540 MP4s and 5,400 fragments matched playback.
+Peak recorder PSS was 103.5 MiB. No verification queue filled, yet one
+fragment took 5.43 s to verify. Live analysis missed **147/5,400 intervals**
+and delivered 7,300/7,740 pictures. Median / p95 completion was 2.64 / 4.14 s.
 
-| Export | ONNX Runtime | OpenVINO | OpenCV DNN | Peak RSS |
-| --- | ---: | ---: | ---: | ---: |
-| YOLOX-Nano | 19.8 / 23.4 | 31.0 / 218.4 | 31.2 / 49.9 | 117 / 189 / 88 |
-| YOLOX-Tiny | 103.2 / 135.7 | 111.0 / 144.4 | 117.1 / 186.0 | 154 / 217 / 111 |
-| YOLOX-S | 338.5 / 399.4 | 390.4 / 508.0 | 465.5 / 597.0 | 222 / 282 / 168 |
-| YOLOv5n | 87.7 / 128.3 | 107.4 / 162.8 | 134.0 / 189.8 | 162 / 207 / 144 |
-| YOLOv5s | 252.1 / 288.8 | 289.2 / 330.1 | 382.0 / 572.2 | 222 / 250 / 189 |
-| YOLOv10n | 115.0 / 197.6 | 127.9 / 218.4 | 124.5 / 171.5 | 159 / 210 / 126 |
-| YOLO11n | 117.2 / 167.6 | 131.2 / 227.0 | 142.9 / 203.3 | 177 / 237 / 141 |
-| YOLO26n | 104.2 / 211.4 | 86.8 / 155.3 | 117.1 / 246.0 | 193 / 219 / 131 |
-
-YOLOX-Nano with ORT took 17.95 ms in the engine and 19.77 ms
-end to end at the median. That implies about 51 serial calls per second
-under ideal conditions. At two calls per second on 30 feeds the median
-alone implies roughly 1.19 single-core seconds per second, before decoding,
-tracking or queueing. The 30-source recorder used 64.7 CPU seconds in
-24 seconds of source time including startup and drain. Combining those
-rough estimates would consume almost the entire four-core quota, above
-the [earlier proposed 2.8-core budget](continuity.md). A short trial is
-insufficient to admit that workload. OpenVINO was faster than ORT on
-YOLO26n in the sequential run. OpenCV used less peak RSS for Nano.
-Measure the full pipeline on each deployment target before sizing it.
-
-## Small and short appearances
-
-At 0.25 confidence, four overlapping crops increased YOLOX-Nano's VisDrone
-person matches from 74 to 278, with unmatched person predictions rising
-from 70 to 173. YOLO26n went from 142 to 373 matches and from 30 to 68
-unmatched. Its vehicle matches rose from 804 to 1,292. Each crop spans
-60% of both image dimensions, one at each corner. Merge with class-aware
-NMS at 0.5 IoU. This costs four forward passes. Even the tiled YOLO26n
-missed 2,271 person labels. Prefer evaluating narrow high-resolution
-zones where the scene geometry makes them valuable.
-
-[Shadow replay](shadow.py) staged five appearances of one labeled public
-image (COCO 431) on a neutral canvas. Durations were 200, 500, 1,200,
-1,700 and 3,600 ms. The tile heights were 300, 220, 80, 42 and 265 pixels.
-The first four tiles moved slowly. The last stayed still. This is a
-controlled timing test with abrupt changes and a repeated person, far
-easier than a real entrance. It does not test identities or tracking.
-
-Each model ran on a 12-second 640×360 H.264 recording at 10 fps, without
-B-frames, split into two files and six closed GOPs. The test compared
-timestamps and decoded frame checksums across source, extracted fragments
-and files before analyzing the actual playback. At 0.25 confidence
-YOLOX-Nano matched 55 of 72 labeled frames. YOLO26n matched all 72 with
-three additional unmatched person predictions. A hit requires a matching
-box on a labeled frame.
-
-| Schedule starting at zero | Calls out of 120 | Nano appearances found | YOLO26n appearances found |
+| Preview analysis | Visible visits | Matched visits | Misses |
 | --- | ---: | ---: | ---: |
-| 1 fps | 12 | 2/5 | 3/5 |
-| 2 fps | 24 | 4/5 | 5/5 |
-| 5 fps | 60 | 4/5 | 5/5 |
-| 10 fps | 120 | 4/5 | 5/5 |
-| 1 fps plus motion bursts | 61 | 4/5 | 5/5 |
+| Live including final drain | 1,813 | 1,034 | 946 |
+| After reopening 455 intervals | 1,980 | 1,140 | 840 |
 
-The adaptive schedule uses changes of more than 20 gray levels in at
-least 32 pixels on a 160×90 thumbnail. It samples the changed frame and
-four more, extending on each new trigger. It still needs a cheap frame
-path. Replaying full-rate predictions offline estimates call counts
-and source-clock delays only. It does not demonstrate wall-clock savings.
-The 200 ms event aligned with only two of ten possible 1 fps sampling
-offsets and two of five at 2 fps. Both models saw it at all ten offsets
-with bursts. Nano missed the 42-pixel tile even at full rate. Measure
-low-contrast entries, stationary subjects, weather, occlusion, headlights
-and scene cuts before trusting such a policy. Never expire footage based
-on this experiment.
+Replay recovered all 440 displaced pictures. Six per-camera repair times
+totaled 144.5 s. The slowest took 49.7 s. A single dim scene with short
+visits accounted for 330 of the 840 misses.
 
-## Options and obligations
+<details>
+<summary>Where analysis fell behind</summary>
 
-| Candidate | Evidence and deployment tradeoff |
-| --- | --- |
-| [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) | Apache-2.0 code. The project reports 25.8 and 32.8 COCO AP for Nano and Tiny. Small graphs, explicit decode and NMS, older exports. Review each checkpoint separately. |
-| [YOLOv5 v7.0](https://github.com/ultralytics/yolov5/blob/v7.0/LICENSE) | GPL-3.0 at this tag. Dense FP16 exports increase CPU conversion and output cost. |
-| [YOLOv10](https://github.com/THU-MIG/yolov10/blob/main/LICENSE) and [Ultralytics YOLO11/26](https://www.ultralytics.com/license) | AGPL-3.0 code. Ultralytics also offers commercial terms. Review weights, distribution, modifications and network use before adoption. NMS-free graphs reduce adapter work. |
-| [RT-DETR](https://github.com/lyuwenyu/RT-DETR) | Apache-2.0 project. R18 reports 46.5 AP on COCO at 640. A larger transformer comparator for later GPU testing. Its vendor throughput is hardware-specific. No local result. |
-| [ONNX Runtime](https://onnxruntime.ai/docs/execution-providers/) | MIT core. A common graph supports CPU, CUDA and TensorRT providers. Inspect actual operator placement and reject unapproved CPU partitions in GPU trials. [ort](https://github.com/pykeio/ort) is a Rust binding with a native library and version-matching obligation. |
-| [OpenVINO](https://github.com/openvinotoolkit/openvino) | Apache-2.0 toolkit. CPU engine measured on AMD. Intel device support adds value only if those targets matter. Compilation and plugin packaging carry startup and maintenance costs. |
-| [OpenCV DNN](https://github.com/opencv/opencv) | Apache-2.0 core. Useful independent import and output cross-check. Shipping another large native computer vision stack solely for inference needs a measured benefit. |
-| [tract](https://github.com/sonos/tract) | MIT or Apache-2.0 original code. Attractive for Rust CPU deployment if export compatibility, performance and memory hold. No measured GPU path here. |
-| [TensorRT](https://docs.nvidia.com/deeplearning/tensorrt/latest/performance/best-practices.html) | GPU inference requires compatible drivers and a device-specific engine. Review NVIDIA runtime terms, build time and cache invalidation. These CPU trials exclude CUDA and TensorRT. |
+- A separate hour-long run with an earlier selector preserved all 252,000
+  frames and supplied live pictures for 10,773/10,800 intervals.
+- In a [40-stream load test](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/verification-sessions.md#live-verification-and-inference)
+  with 28 SD, six HD and six HEVC streams, two observers reached only
+  1,083/1,702 delivered windows over 124 s. All 53,320 recorded frames
+  matched. The slowest sync-to-commit time was 3.95 s.
+- A separate [reader outage](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/sample-recovery.md#exact-replay-and-failure-recovery)
+  lasted 60 s. All 600 frames remained playable. Replay supplied all
+  42 missed samples. The detector recognized seven of ten visits.
 
-These are upstream signals. No license was selected. Check artifacts,
-training data, binaries and transitive notices independently. Keep dataset
-and weight downloads outside the repository. No model file is bundled.
+</details>
 
-## Repeated timeline lookups
+## Models and inference engines
 
-Use `argus-recorder history DIR --stdin` for interactive index browsing.
-One read-only SQLite connection reuses a prepared statement. Each bounded,
-newline-terminated time window gets a new view of committed rows. Replies
-end in `done`. A failed or unfinished reply is unusable. This does not cache
-answers or relax CRC, decoding, sync or commit rules.
+The engines are ONNX Runtime (ORT), OpenVINO and OpenCV DNN. Each cell
+shows **median / p95 in ms**, followed by **peak RSS in MiB** in
+parentheses. Timing starts with a decoded image and ends with filtered
+boxes, including resize, conversion and postprocessing. Memory includes
+Python and model load.
 
-[The history benchmark](history.py) built a single-camera 365-day SQLite
-index with 15,767,999 two-second entries and one deliberate two-second gap.
-It verified the exact three output ranges on every request. The index used
-1,338,716,160 bytes. These measurements include pipe round trips and
-formatting, with a warm OS page cache and 200 repetitions of the same
-window after the first request. They exclude media I/O. A new process
-and a first lookup still cost tens to hundreds of milliseconds under load.
+Each model and engine pair used one logical CPU, batch one, a separate
+process, four warmups and 16 timed COCO images. With so few samples a
+single stall can determine the p95.
 
-| Window | Warm median | Warm p95 | New process, three trials |
+| Model | ORT | OpenVINO | DNN |
 | --- | ---: | ---: | ---: |
-| 1 minute | 15.5 µs | 40.3 µs | 55–159 ms |
-| 1 hour | 360 µs | 473 µs | 54–147 ms |
-| 1 day | — | — | 138–249 ms |
-| 365 days | — | — | 9.20–10.54 s |
+| YOLOX-Nano | 19.8 / 23.4 (117) | 31.0 / 218.4 (189) | 31.2 / 49.9 (88) |
+| YOLOX-Tiny | 103.2 / 135.7 (154) | 111.0 / 144.4 (217) | 117.1 / 186.0 (111) |
+| YOLOX-S | 338.5 / 399.4 (222) | 390.4 / 508.0 (282) | 465.5 / 597.0 (168) |
+| YOLOv5n | 87.7 / 128.3 (162) | 107.4 / 162.8 (207) | 134.0 / 189.8 (144) |
+| YOLOv5s | 252.1 / 288.8 (222) | 289.2 / 330.1 (250) | 382.0 / 572.2 (189) |
+| YOLOv10n | 115.0 / 197.6 (159) | 127.9 / 218.4 (210) | 124.5 / 171.5 (126) |
+| YOLO11n | 117.2 / 167.6 (177) | 131.2 / 227.0 (237) | 142.9 / 203.3 (141) |
+| YOLO26n | 104.2 / 211.4 (193) | 86.8 / 155.3 (219) | 117.1 / 246.0 (131) |
 
-A full scan still reads each selected row. A seven-day index returned
-30.9 µs and 327 µs medians on the short windows with an hour-window p95
-of 2.27 ms under contention. There is no microsecond deadline guarantee.
-A later design could maintain merged time summaries transactionally if
-wide browsing needs it. It would require backfill, repair and invalidation
-tests. A summary cannot establish byte availability.
+At 19.8 ms per call the fastest median already takes about 1.19 cores
+for 30 feeds sampled twice per second, before video decode or tracking.
+This estimate assumes the median holds under load. The VM had no GPU.
 
-## Recording isolation and memory
+### What the models detected
 
-The [load harness](vision_load.py) uses one disposable low-priority
-process pinned to one CPU. It polls the newest committed fragment of
-each synthetic camera in round-robin order, releases the read-only
-database connection, checks the exact indexed bytes against CRC32,
-then decodes the first picture in a separate FFmpeg invocation and runs
-YOLOX-Nano with ONNX Runtime. The only backlog is the last timestamp
-per source. Overtaken two-second analysis opportunities count as skipped.
-There is no write access needed by the observer and the recorder never
-waits for it. The experiment shares the VM user and filesystem. Process
-separation alone provides no access control or CPU reservation.
+Matched labels / unmatched predictions at 0.25 confidence with ONNX Runtime.
+A match requires the right class group and intersection over union of at
+least 0.50. Each label can match once. COCO128 includes training images
+with 254 people and 65 vehicle labels. The 96 VisDrone validation images
+have 2,644 people and 2,869 vehicle labels, many very small. Ignored regions
+can contribute unmatched boxes. These counts cannot predict alerts per hour.
 
-The observer sends itself SIGKILL after processing a fragment with end
-time at least 12 seconds. The parent observes death through a Linux pidfd,
-checks the committed end on camera zero, then requires later playback
-through the expected end of every source. Feed generation uses advancing
-timestamps on a repeated four-second test pattern, staggered starts over
-two seconds, six fragments per file, closed two-second GOPs, no B-frames.
-The harness compares timestamps, durations, frame sizes and decoded
-checksums of the originals, extracted fragments and whole archives.
-Byte-identical media share a playback cache. Synthetic senders can wait
-for the receiver, so real-time camera drop resistance remains unproven.
+| People | COCO | VisDrone |
+| --- | ---: | ---: |
+| YOLOX-Nano | 151 / 70 | 74 / 70 |
+| YOLOX-Tiny | 176 / 57 | 102 / 58 |
+| YOLOX-S | 194 / 66 | 251 / 104 |
+| YOLOv5n | 173 / 53 | 171 / 95 |
+| YOLOv5s | 186 / 58 | 277 / 110 |
+| YOLOv10n | 152 / 24 | 111 / 28 |
+| YOLO11n | 168 / 39 | 170 / 38 |
+| YOLO26n | 160 / 25 | 142 / 30 |
 
-The recorder releases each fragment body once written, before sync and
-the next blocking read. Recovery releases the scanned body before it
-re-reads stored bytes for independent verification. The parent truncates
-the shared decoder input only after receiving a full reply. An idle
-decoder now holds zero bytes of compressed input. Across samples with
-at least one decoder active, the 22-feed aggregate median temporary
-file length was 8,192 KiB before and 170 KiB after. This is a measure of
-live buffered bytes, separate from resident memory. Releasing memory can
-cost page faults on reuse. We retained the independent decode, CRC,
-timestamp and keyframe checks and the retry of the same operation on
-worker death. No alternate verification path was added.
+| Vehicles | COCO | VisDrone |
+| --- | ---: | ---: |
+| YOLOX-Nano | 17 / 9 | 656 / 397 |
+| YOLOX-Tiny | 19 / 11 | 863 / 450 |
+| YOLOX-S | 25 / 11 | 1,253 / 506 |
+| YOLOv5n | 18 / 8 | 921 / 336 |
+| YOLOv5s | 30 / 10 | 1,197 / 416 |
+| YOLOv10n | 18 / 3 | 809 / 181 |
+| YOLO11n | 17 / 5 | 975 / 251 |
+| YOLO26n | 17 / 8 | 804 / 128 |
 
-| Cameras · seconds | Matched frames | Detector samples · skipped | Camera zero at death check | Peak queue wait | Max sync to commit | Recorder peak PSS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 22 · 20 | 4,600 | 24 · 46 | 12 s | 34 ms | 1,590 ms | 643.5 MiB |
-| 30 · 24 | 7,680 | 28 · 68 | 14 s | 1,674 ms | 3,359 ms | 864.9 MiB |
+All three engines agreed on aggregate matches at this threshold. The
+YOLOv5s vehicle run on VisDrone had 416 unmatched predictions with ORT
+and 415 with the other engines. Even the strongest person result on
+VisDrone was 10.5%. Lowering
+YOLO26n to 0.10 raised matches from 142 to 291 and unmatched predictions
+from 30 to 192. Compare thresholds at a shared false-alert budget.
 
-The 22-feed mix was 16 H.264 640×360 at 10 fps, four H.264 1920×1080
-at 10 fps, and two HEVC 1280×720 at 15 fps. The 30-feed mix used
-22, four and four respectively. Each source played through the end.
-No verification queue filled. Worst sender delays were 230 and 153 ms.
-The observer processed at least one picture on 22/22 and 28/30 sources
-respectively. Skips count jumps between observed fragment positions,
-excluding unsampled tails, cameras never reached and frames within GOPs.
-The observer alone used 73.5 and 92.0 MiB PSS just before death, excluding
-its transient FFmpeg child. Both trials used glibc with one arena and a
-128 KiB trim threshold. Other benchmark processes ran concurrently.
-These runs exercise contention and loss of the observer. They cannot
-isolate its exact incremental cost.
+<details>
+<summary>Input shape, precision and preprocessing</summary>
 
-An archive observer that launches FFmpeg for each sample is too slow for
-alerts. Keep it as an isolation test. A future live worker should own a
-bounded input independent of the verifier. Prefer substreams from a
-supported source. Compare a second low-resolution decoder with copying
-selected thumbnails out of a healthy decoder into a fixed-size buffer.
-No shared reference can pin verification frames. If analytics stalls,
-overwrite only pending analysis samples, maintain per-camera counters and
-show analysis gaps. Keep recording and verification independent, including
-during restart. Live analysis can run ahead of evidence publication. Link
-an alert to playback only after its archive range is available.
+- On six staged 640×360 H.264 streams, reshaping YOLO26n from 640×640 to
+  512×288 cut mean primary CPU time from 129.3 to 47.3 ms. Primary matches
+  fell from 49 to 45 of 66. Adding local crops brought both to 64.
+  With preview pixels the rectangular model found only 31 before crops.
+- On 80 COCO images and their dimmed copies, FP32 Nano matched 103 / 62
+  people in 20.95 ms median on the originals. FP16 matched 103 / 63
+  in 20.61 ms. Full static INT8 matched 25 / 3 in 26.55 ms. Six-image
+  batches exceeded 130 ms. These results apply to the tested CPU exports.
+- Skipping low-objectness cells reduced Nano adapter time on 224 images
+  from 2.96 to 2.02 ms. YOLOv5n regressed on 24 images. In a separate
+  [offline region search](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/analysis-costs.md#cutting-the-cost-of-a-temporal-revisit),
+  processing 180 two-second luma grids took 4.20 CPU seconds instead of
+  8.23 with identical heat maps. At 1080p the additional peak RSS fell from
+  44.11 to 19.83 MiB with grouped conversion. Both exclude model inference.
 
-### Allocator experiment
+See [input hashes](vision.sha256), [source files](vision.sources) and
+[export and license notes](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/vision.md#options-and-obligations).
+Review each checkpoint and its distribution terms separately.
 
-All single-run 22-source comparisons used the same 20-second profile and
-matched 4,600 frames. The [earlier recorder](continuity.md) reached 655.0
-and 656.6 MiB peak PSS in two trials. The revised build reached 661.0 MiB
-with the default allocator, 633.0
-with a 128 KiB trim threshold and 618.1 with the experimental settings
-below. The last value is 6.5% below the default on the same build. Worker CPU
-seconds were 44.34, 46.79 and 40.85 respectively. Peak sync-to-commit
-delays were 3.33, 2.30 and 2.38 seconds. Load varied during these tests.
-An older build also reached 602.6 MiB with one arena and a 128 KiB trim
-threshold. There is no demonstrated total PSS win from the code change
-alone. The VM measured PSS at intervals, which can miss transients and
-unmapped shared memory. The allocator experiment stays opt-in pending
-longer paired runs with allocation, latency and recovery measurements.
+</details>
 
-```sh
-MALLOC_ARENA_MAX=1 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=65536 \
-python3 -B benchmarks/watch.py --counts 16 4 2 --seconds 20 --stagger --archive-fragments 6
-```
+## Short visits and long gaps
 
-### Reliability checks
+- **Visibility.** A 200 ms visit overlapped only two of ten sampling
+  offsets at 1 fps. A motion burst caught it at all ten. Even at 10 fps
+  Nano missed a 42-pixel subject in the same 12-second SD test.
+- **Detection.** Across [14 staged sequences](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/detection-recall.md),
+  345/402 visits appeared in the initial selection. Adding native crops
+  and a second search through the interval exposed all 402. YOLO26n and
+  Nano detected 290. In a harder six-feed test, 222 adaptive times
+  exposed 31/60 people versus 18–26 at evenly spaced times. Additional
+  regions raised matches from 8 to 46 at the cost of 75 more calls.
+- **False triggers.** On 72 empty 20-second scenes including rain, grain
+  and shake, 12 trigger times and 18 unmatched boxes came from a single
+  background. In a separate sensitivity test 95 extra calls lost one
+  previously detected person and gained none.
 
-The debug and release all-feature suites ran 26 recorder integration
-tests, six timeline tests and one doctest each. The default recorder
-suite ran 12 tests. The new session test failed against the previous
-CLI. A disposable mutant retaining one read transaction across requests
-missed a new interval of 1,500–2,400 ms. A second mutant omitting the
-truncate retained 22,183 bytes on a drained test feed. Both assertions
-passed with the original changes. Dedicated fault probes forced a file
-write limit (only 20 frames published, 2–8 seconds unknown), a blocked
-writer (120 healthy and 120 recovered frames, no uncommitted visibility)
-and a stalled muxer (reaped, eight seconds restored by source replay).
+On the [public pedestrian clip](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/detector-tradeoffs.md#do-full-frame-labels-change-the-conclusion)
+all 22 policies detected all 21 appearances. Across 795 frames at 10 fps,
+each of the 19 labeled tracks could score one hit per two-second window
+in which it appeared. This gave 240 possible hits. The longest gap for one person
+includes unsampled frames and occlusions.
 
-Three separate scoring and sampling tests caught repeated use of one
-label, rejection of an exact IoU boundary and an extra motion-burst frame
-in disposable copies. This validates those oracles, without certifying
-every export's preprocessing against its training implementation.
+The table uses a minimum overlap (IoU) of 0.50. The selected schedule
+made 80 calls, extra sampling made 140 and processing every frame made
+795. YOLO26n used 512×288 inputs. Other boxes had no matching label.
+CPU time covers the model calls.
 
-## What would justify selecting a backend
+| Model × calls | Hits | Gap (s) | Other boxes | CPU (s) |
+| --- | ---: | ---: | ---: | ---: |
+| YOLO26n × 80 | 218 | 11.4 | 66 | 5.0 |
+| YOLO26n × 140 | 231 | 11.4 | 114 | 8.9 |
+| Nano × 140 | 235 | 3.4 | 368 | 4.8 |
+| YOLO26s × 140 | 236 | 7.0 | 104 | 66.5 |
+| YOLO26n × 795 | 236 | 6.4 | 627 | 46.5 |
+| YOLO26s × 795 | 238 | 6.0 | 664 | 396.8 |
 
-1. Use a consented, locally labeled set with separate cameras or days for
-   calibration and evaluation. Include quiet hours, darkness, pets, fast
-   approaches, small distant people, partially visible vehicles and a
-   package left behind. Report event recall by duration and target size,
-   unmatched alerts per camera-hour, onset latency, skipped time and
-   confidence intervals. Review missed events against the independent
-   recording. A public-image ranking cannot answer those questions.
-2. On compatible hardware compare ORT CPU, ORT CUDA and TensorRT FP16
-   at batch sizes 1, 4 and 8. Measure transfer, resize, inference, NMS,
-   memory, cold start and end-to-end p95 and p99 under decode contention.
-   Verify provider assignment per operation. Validate INT8 only with
-   separate calibration data and a new recall comparison. Test the
-   installation, warm restart and model upgrade path without automatic
-   switching of inference engines.
-3. At 22, 30 and 40 continuously available sources, even 2 fps demands
-   44, 60 and 80 inferences per second before crops, bursts or other AI.
-   Test an admission budget for analytics based on measured queue age and
-   headroom. Include simultaneous motion, blocked storage, detector stalls
-   and repeated restarts. Reject configurations that introduce recording
-   gaps, corrupt output, unbounded queues or unacceptable verification
-   delay. No production GPU capacity or retention claim follows here.
-4. Keep independent recorders and alarms operational. Where a
-   device exposes only event clips, mark unobserved time explicitly. No
-   local detector can recover video that the camera never supplied.
+On a dimmed copy, the first two policies each missed one person for
+14 seconds straight. Even YOLO26s on every frame had a 6.1-second gap.
 
-## Reproduction
+## Retention
 
-Use a disposable Linux VM with Python 3.12, procfs and pidfds. Install the
-[archive prerequisites](../docs/archive.md#record-an-archive) first. Review the public inputs and
-their terms before placing them in a scratch directory. Set `V` to that
-absolute directory. The optional environment used NumPy 2.3.5, OpenCV
-headless 5.1.0.95, ONNX Runtime 1.32.0 and OpenVINO 2026.5.1. Obtain the
-files named in `vision.sources` from those exact URLs. The scripts do
-not download files. Run offline after setup. Only run trusted exports.
-The shadow benchmark opens a local Unix socket. The load test deliberately
-kills its own observer. Use temporary synthetic data exclusively.
+The [retention test](evidence.py) copied two-second fragments of original
+640×360 H.264 at 10 fps without re-encoding. It verified the selected
+frames against the source and checked the original files for changes.
+Each sparse test had one 2.5-second visit in a minute. Percentages are
+the share of MP4 bytes kept, excluding indexes and filesystem overhead.
 
-```sh
-cargo build --release --locked -p argus-recorder --features archive
-manifest="$PWD/benchmarks/vision.sha256"
-(cd "$V" && sha256sum -c "$manifest") || exit 1
-export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-export ORT_DISABLE_TELEMETRY=1 OPENVINO_TELEMETRY_DISABLED=1
-python3 benchmarks/test_vision.py -v
-for m in nano tiny yoloxs v5n v5s v10n v11n v26n; do
-  for e in ort ov opencv; do
-    python3 benchmarks/detectors.py "$V" "$m" "$e" || exit 1
-  done
-done
-for m in nano v26n; do
-  python3 benchmarks/detectors.py "$V" "$m" ort --tiles
-  python3 benchmarks/shadow.py "$V" "$m"
-done
-timeout 350 python3 benchmarks/history.py --days 365
-MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072 \
-  python3 benchmarks/vision_load.py "$V" nano
-MALLOC_ARENA_MAX=1 MALLOC_TRIM_THRESHOLD_=131072 \
-  python3 benchmarks/vision_load.py "$V" nano --counts 22 4 4 --seconds 24
-```
+| Policy | Day | Rain | Dim |
+| --- | ---: | ---: | ---: |
+| Motion | 13.05% | 11.05% | 10.01% |
+| Either | 13.05% | 11.05% | 53.31% |
+| Context | 19.61% | 17.68% | 90.03% |
+| Outage | 29.34% | 27.58% | 96.70% |
 
-The sequential latency measurements used a separate runner outside this
-repository. The commands above measure model performance and recorder
-load independently.
+**Either** keeps motion or a model hit. **Context** also keeps adjacent
+fragments. **Outage** applies Context with four seconds of analysis missing.
+Every [policy](https://github.com/coolblu/argus/blob/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks/evidence.md#what-counts-as-evidence)
+preserves unassessed fragments. Removing the subject entirely
+still left 90.03% of the dim scene under Context.
 
-[All benchmarks](README.md) · [Detector comparisons](detector-tradeoffs.md)
+Over 66 dense visits, motion kept 43.80% of bytes and lost 60/426 event
+frames. Either kept all event frames at 69.48%. Context preserved all
+required windows at 98.56%. Even perfect labels needed 80.15% to retain
+one second on each side of those visits. Across 120 harder dim visits,
+Either lost 17 entire visits. Adding one second around triggers still
+lost 12 at 80.76% of the original size. Motion missed all 480 labeled
+frames in two static clips. These tests give no safe fixed savings target.
+
+### Storage budget
+
+Multiply the **sum of measured Mb/s by 10.8** for decimal GB/day.
+Six continuous 2 Mb/s feeds use 129.6 GB/day, or 47.3 TB/year before
+overhead. Measured allocation including indexes projected to 156.45 GB/day
+for six repeating test patterns and 118.47 GB/day for the labeled mix.
+These are VM file allocations. Measure actual day and night traffic and
+subtract the [space reserve](../docs/service.md#space-limits) before
+estimating days of retention. Source outages remain unknown.
+
+[All benchmarks](README.md) · [Run the model comparisons](methodology.md#model-benchmarks)
