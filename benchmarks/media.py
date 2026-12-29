@@ -12,6 +12,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORDER = ROOT / 'target/release/argus-recorder'
+POLL_SECONDS = 0.025
 FF = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror']
 PROFILES = {
     'sd': ('640x360', 'libx264', 10, '800k'),
@@ -89,7 +90,7 @@ def measure(jobs):
             if not alive:
                 break
             peak = max(peak, memory({p.pid for p in alive}))
-            time.sleep(0.025)
+            time.sleep(POLL_SECONDS)
         elapsed = time.monotonic() - start
         used = cpu() - before
         for p in processes:
