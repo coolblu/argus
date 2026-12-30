@@ -43,6 +43,9 @@ the behavior being tested or rely on sleeps.
 
 ## Before opening a pull request
 
+Use a topic branch and open a pull request against `main`. The
+[native and reference checks](docs/ci.md) must pass before merge.
+
 Run `cargo fmt --all`, then `./scripts/check`. CI uses the same formatting,
 Clippy, test, doctest and API documentation checks. Warnings fail CI.
 Run [native Home checks](docs/ci.md) offline. Keep the FFmpeg reference

@@ -1,11 +1,18 @@
 # Testing and continuous integration
 
-The [Linux workflow](../.github/workflows/linux.yml) has independent
-native and reference jobs. Both run for public repository pull requests,
-pushes to main and manual dispatches on standard GitHub-hosted runners.
+The [Linux workflow](../.github/workflows/linux.yml) runs on pull requests
+targeting `main` in public repositories. The `native` and `reference` jobs
+run independently on standard GitHub-hosted Ubuntu runners. Pushing a
+branch without a pull request or merging one does not schedule another run.
 The jobs use read-only repository permissions, discard checkout credentials
 and run project code as an unprivileged user in a Debian container. They
 use synthetic data and never deploy, contact equipment or join a tailnet.
+
+Both checks must pass on the current base before merging into `main`.
+If the base moves, update the branch and wait for the new results.
+Maintainers configuring a fork can require the `native` and `reference`
+checks from GitHub Actions in a branch ruleset. Keep their names in sync
+with the workflow.
 
 ## Local checks
 
