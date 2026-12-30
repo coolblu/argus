@@ -197,7 +197,7 @@ def scrub_prefix(root, profiles, seconds, start):
 
 def capture(root, profiles, seconds, stagger, segment, fragments, scrub_seconds=0, sample_dir=None,
             adaptive=False, fixtures=None, arrivals=None, service=False, restart=False,
-            alternate=False):
+            alternate=False, poll_seconds=0.5):
     options = ['--archive-fragments', str(fragments)] if fragments else ['--segment-seconds', str(segment)]
     inputs, positions = {}, {}
     for key in sorted(set(profiles)):
@@ -267,7 +267,7 @@ def capture(root, profiles, seconds, stagger, segment, fragments, scrub_seconds=
                 if restart:
                     time.sleep(0.04)
                 else:
-                    time.sleep(0.5)
+                    time.sleep(poll_seconds)
             if restart:
                 lag, recovery = crash.result()
                 lag = max([lag] + [f.result() for f in futures[1:]])

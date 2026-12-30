@@ -128,4 +128,4 @@ clip is a playback copy. Preserve the original archive and its index for
 evidence. Vendor camera sign-in, a continuously updated dashboard and
 push notifications are outside this viewer.
 
-[All guides](README.md) · [Archive queries](archive.md) · [Viewer benchmarks](../benchmarks/phone.md)
+[All guides](README.md) · [Archive queries](archive.md) · [Viewer benchmarks](../benchmarks/recording.md#viewer)

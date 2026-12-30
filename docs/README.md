@@ -14,8 +14,9 @@
 ## Development
 
 - [Test the native workspace and run GitHub-hosted comparisons](ci.md).
-- [Review the codec measurements](../benchmarks/README.md) and
-  [provider experiment](home-connections.md).
+- [Compare Argus with FFmpeg](../benchmarks/README.md) and
+  [reproduce the measurements](../benchmarks/methodology.md).
+- [Check linked camera providers](home-connections.md).
 - [Contribute to Argus](../CONTRIBUTING.md).
 
 ## Original archive recorder

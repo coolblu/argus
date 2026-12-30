@@ -98,7 +98,7 @@ For a persistent recording, run one worker per source. A trusted local
 producer listens on a Unix stream socket and sends MPEG-TS on each
 connection. In this example, the producer owns `$XDG_RUNTIME_DIR/argus-cam1.sock`
 in a private runtime directory. Prefer a single video-only program. Buffered
-audio before the first keyframe can [exhaust stream discovery](../benchmarks/stream-integrity.md#video-only-ingest).
+audio before the first keyframe can [exhaust stream discovery](../benchmarks/recording.md#camera-input-and-recovery).
 
 ```sh
 "$recorder" watch recordings/cam1 "$XDG_RUNTIME_DIR/argus-cam1.sock"
@@ -173,7 +173,7 @@ On a cutoff the pump excludes the unfinished video, reports the error
 and forwards the other packet IDs. A new video start ends the previous
 guard. Unsized packets, split PES headers, concurrent video starts and
 spans that cannot fit still rely on the demuxer. Damage can cost the open clip.
-[An unsized HEVC example](../benchmarks/transport-recovery.md)
+[An unsized HEVC example](../benchmarks/recording.md#camera-input-and-recovery)
 produced a wrong final picture with no decoder error. Require trusted
 producer framing before relying on an interrupted tail.
 

@@ -102,6 +102,22 @@ def packets(path):
     return units
 
 
+def write_units(wire, rows):
+    with wire.open("wb") as out:
+        for pts, body in rows:
+            out.write(struct.pack("<Iq", len(body), pts))
+            out.write(body)
+
+
+def reference_pixels(path, height):
+    reference = sp.check_output(FF + [
+        "-threads", "1", "-i", path, "-pix_fmt", "yuv420p", "-threads", "1", "-f", "rawvideo", "-",
+    ], timeout=60)
+    if len(reference) != COUNT * WIDTH * height * 3 // 2:
+        raise ValueError("short reference decode")
+    return reference
+
+
 def check(program, folder, scene, filtered, cabac):
     path = folder / "source.ts"
     wire = folder / "input.annex"
@@ -109,10 +125,7 @@ def check(program, folder, scene, filtered, cabac):
     units = packets(path)
 
     def run(rows, *, workers=1, error=None, mode="pixels"):
-        with wire.open("wb") as out:
-            for pts, body in rows:
-                out.write(struct.pack("<Iq", len(body), pts))
-                out.write(body)
+        write_units(wire, rows)
         result = sp.run([program, wire, mode, str(workers)], capture_output=True, timeout=20)
         if error:
             if result.returncode != 1 or error not in result.stderr:
@@ -129,12 +142,7 @@ def check(program, folder, scene, filtered, cabac):
         print(scene, filtered, cabac, workers, count, micros, moved, residuals, hashlib.sha256(reference).hexdigest())
         return moved, residuals
 
-    reference = sp.check_output(FF + [
-        "-threads", "1", "-i", path, "-pix_fmt", "yuv420p", "-f", "rawvideo", "-",
-    ])
-    height = 360 if scene == "cropped" else HEIGHT
-    if len(reference) != COUNT * WIDTH * height * 3 // 2:
-        raise ValueError("short reference decode")
+    reference = reference_pixels(path, 360 if scene == "cropped" else HEIGHT)
     stats = run(units)
     if stats != run(units, workers=2):
         raise AssertionError("parallel decode changed the macroblock counts")

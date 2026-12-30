@@ -12,6 +12,8 @@ Start with [native tests](getting-started.md) on a trusted build host.
 Keep the previous archive recorder and its data separate. Its
 [operator guide](operations.md) applies only to existing installations.
 Home does not convert the original archives or replace those services.
+The [earlier VM tests](../benchmarks/recording.md#load-and-failures) cover
+that recorder. Test Home with synthetic video before connecting hardware.
 
 ## Prepare the host
 
@@ -61,7 +63,10 @@ pressure, disk usage, memory and process data in [diagnostics](observability.md)
 ### CPU and GPU support
 
 Native validation uses CPU decoding. The package requires no GPU, device
-passthrough, hardware encoder or driver changes.
+passthrough, hardware encoder or driver changes. See the
+[decoder comparison](../benchmarks/recording.md#rust-h264-decoder) and
+[damaged video tests](../benchmarks/recording.md#damaged-video) for
+limitations of the tested configurations.
 
 ## Prepare a recording volume
 
