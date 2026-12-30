@@ -26,17 +26,27 @@ and save clips.
 
 ## Getting started
 
-[Set up Argus on Linux](docs/getting-started.md) with a sample stream or
-[check camera compatibility](docs/camera-research.md).
+[Set up Argus Home](docs/getting-started.md) on Linux. Open the private
+web app from a phone or desktop. Use **Find cameras** or choose a brand,
+check the picture and decide what to record. See
+[camera compatibility](docs/camera-research.md) for device limits.
 
 ## What works today
 
-- **Recording** — The [Rust recorder](docs/recording.md) saves H.264 and HEVC
-  video without re-encoding it.
-- **Playback** — [Review H.264 recordings](docs/phone.md) in a read-only
-  web viewer with English and Vietnamese controls.
-- **Cameras** — [Direct RTSP recording and recovery](docs/direct.md) are
-  experimental. Filling gaps requires a replay source.
+- **Recording** — Home stores video from compatible H.264 and HEVC RTSP
+  feeds without re-encoding. It writes its own MP4 library.
+- **Storage** — [Connect a recording drive](docs/storage.md), select a folder,
+  pause saving or set limits. Existing clips stay in their original locations.
+- **Playback** — Review checked footage, preview a feed and save clips
+  with English and Vietnamese controls. Browser codec support varies.
+- **Household access** — Choose who can use private Tailscale access.
+  Everyone admitted has the same permissions. Admin mode reveals
+  [diagnostics](docs/observability.md).
+- **Development** — The default recorder and Home package are native.
+  The original archive recorder and FFmpeg comparisons live in
+  [GitHub-hosted reference CI](docs/ci.md). The timeline screenshot
+  above shows that original archive viewer.
 
 Argus is in early development. Keep existing alarms and recorders in service.
-Live viewing, vendor sign-in and automatic alerts aren't available yet.
+Vendor sign-in and automatic alerts remain outside Argus. Home works
+with local feeds, existing bridges and finished video exports.

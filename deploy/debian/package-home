@@ -1,0 +1,56 @@
+#!/bin/sh
+set -eu
+umask 022
+cd "$(dirname "$0")/../.."
+
+pair=$(realpath -e "$1")
+out=$(realpath -e "$2")
+revision=$3
+test -d "$out"
+test "$(dpkg --print-architecture)" = amd64
+test "$(cut -d. -f1 /etc/debian_version)" = 13
+printf '%s\n' "$revision" | grep -Eq '^[0-9a-f]{40}$'
+python3 -I -B scripts/check-native --pair "$pair"
+name=argus-home
+base=$(python3 -I -B -c 'import tomllib; print(tomllib.load(open("crates/argus-home/Cargo.toml", "rb"))["package"]["version"])')
+version="$base+git${SOURCE_DATE_EPOCH:?}.$(printf %.12s "$revision")"
+file="${name}_${version}_amd64.deb"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+pkg="debian/$name"
+dest=usr/lib/argus-home
+mkdir -p "$pkg/DEBIAN" "$pkg/$dest"
+install -m 0755 "$pair/argus-home" "$pair/argus-recorder" "$pkg/$dest/"
+printf 'Source: %s\n' "$name" > debian/control
+deps=$(dpkg-shlibdeps -O -e"$pkg/$dest/argus-home" -e"$pkg/$dest/argus-recorder")
+# Like dpkg-gencontrol, charge one KiB per directory and round each installed file up.
+installed_kib=$(find "$pkg" -printf '%y %s\n' |
+    awk '{kib += ($1 == "d" ? 1 : int(($2 + 1023) / 1024))} END {print kib}')
+cat > "$pkg/DEBIAN/control" <<EOF
+Package: $name
+Version: $version
+X-Argus-Revision: $revision
+Installed-Size: $installed_kib
+Section: video
+Priority: optional
+Architecture: amd64
+Maintainer: Argus contributors <coolblu@users.noreply.github.com>
+Depends: util-linux, ${deps#shlibs:Depends=}
+Homepage: https://github.com/coolblu/argus
+Description: Argus Home private camera library and native video verifier
+EOF
+dpkg-deb --root-owner-group --threads-max=1 --build "$pkg" "$file"
+dpkg-deb --extract "$file" check
+for binary in argus-home argus-recorder; do
+    cmp "$pair/$binary" "check/$dest/$binary"
+done
+minimum_kib=$(du --apparent-size -sk "check/$dest" | cut -f1)
+test "$(dpkg-deb --field "$file" Installed-Size)" -ge "$minimum_kib"
+python3 -I -B "$OLDPWD/scripts/check-native" --deb "$work/$file"
+sha256sum "$file" > "$file.sha256"
+mv "$file" "$file.sha256" "$out/"
+cd "$out"
+sha256sum --check "$file.sha256"
+printf 'Argus revision %s\n' "$revision"
+cat "$file.sha256"

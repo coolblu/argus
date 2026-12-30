@@ -11,6 +11,10 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from reference import require_hosted
+
+require_hosted()
 SMOKE = Path(sys.argv[1])
 RECORDER = os.environ["ARGUS_RECORDER"]
 VIEWER = Path(__file__).resolve().parents[1] / "scripts/viewer"

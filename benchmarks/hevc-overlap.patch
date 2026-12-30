@@ -1,0 +1,459 @@
+--- a/src/ctu/inter.rs
++++ b/src/ctu/inter.rs
+@@ -734,8 +734,12 @@
+     /// into scratch when it is not (§8.5.3.3.2's coordinate clipping).
+     /// `RANGE`: the picture is 4:2:2 or 4:4:4.
+     #[allow(clippy::unnecessary_wraps)] // one `Result` signature for every syntax step of the CTU decoder: its siblings can fail, and `?` composes them uniformly
+-    fn motion_compensate<const RANGE: bool>(&mut self, xp: usize, yp: usize, w: usize, h: usize, pu: &PuMv) -> Result<()> {
++    pub(super) fn motion_compensate<const RANGE: bool>(&mut self, xp: usize, yp: usize, w: usize, h: usize, pu: &PuMv) -> Result<()> {
+         crate::prof_scope!(crate::prof::Stage::Mc);
++        if let Some(q)=self.plan.as_deref_mut() {
++            q.ops.push(super::Op::Inter(xp as u16,yp as u16,w as u8,h as u8,*pu));
++            return Ok(());
++        }
+         if self.ablate.mc {
+             return Ok(());
+         }
+--- a/src/ctu/residual.rs
++++ b/src/ctu/residual.rs
+@@ -353,7 +353,11 @@
+     /// range-extension intra rules (4:2:2 / 4:4:4 geometry or filtering,
+     /// `intra_smoothing_disabled_flag`, implicit RDPCM).
+     #[inline(always)]
+-    fn intra_predict_any(&mut self, c: usize, xb: usize, yb: usize, n: usize, mode: u8, residual_follows: bool) -> Option<u16> {
++    pub(super) fn intra_predict_any(&mut self, c: usize, xb: usize, yb: usize, n: usize, mode: u8, residual_follows: bool) -> Option<u16> {
++        if let Some(q)=self.plan.as_deref_mut() {
++            q.ops.push(super::Op::Intra(xb as u16,yb as u16,c as u8,n as u8,mode,residual_follows));
++            return None;
++        }
+         if R && self.intra_range {
+             self.intra_predict::<true>(c, xb, yb, n, mode, residual_follows)
+         } else {
+@@ -1040,8 +1044,22 @@
+     /// §8.6.2–8.6.4 on `self.coeffs`, then adds the residual to the picture.
+     #[allow(clippy::too_many_arguments)]
+     #[allow(clippy::unnecessary_wraps)] // one `Result` signature for every syntax step of the CTU decoder: its siblings can fail, and `?` composes them uniformly
+-    fn reconstruct_residual(&mut self, x0: usize, y0: usize, log2: usize, c_idx: usize, transform_skip: bool, nz_w: usize, nz_h: usize, dc: Option<u16>, ut: Untransformed) -> Result<()> {
++    pub(super) fn reconstruct_residual(&mut self, x0: usize, y0: usize, log2: usize, c_idx: usize, transform_skip: bool, nz_w: usize, nz_h: usize, dc: Option<u16>, ut: Untransformed) -> Result<()> {
+         crate::prof_scope!(crate::prof::Stage::Transform);
++        if let Some(q)=self.plan.as_deref_mut() {
++            let rows = if log2 == 2 || transform_skip || self.cu_transquant_bypass {
++                1 << log2
++            } else {
++                nz_h.max(1)
++            };
++            let len = if log2 > 2 && rows == 1 && nz_w == 1 { 1 } else { rows << log2 };
++            q.ops.push(super::Op::Add(
++                x0 as u16, y0 as u16, log2 as u8, c_idx as u8, nz_w as u8, nz_h as u8,
++                transform_skip, self.cu_intra, self.cu_transquant_bypass, len as u16,
++            ));
++            q.co.extend_from_slice(&self.coeffs[..len]);
++            return Ok(());
++        }
+         if self.ablate.residual {
+             return Ok(());
+         }
+--- a/src/ctu.rs
++++ b/src/ctu.rs
+@@ -186,6 +186,7 @@
+     is_cu_chroma_qp_offset_coded: bool,
+     /// `CuQpOffsetCb` / `CuQpOffsetCr`.
+     cu_qp_offset_c: [i32; 2],
++    plan: Option<&'a mut Plan>,
+     coeffs: Vec<i32>,
+     /// Stage-1 scratch for the inverse transform, reused across blocks.
+     itx_tmp: Vec<i32>,
+@@ -457,6 +458,7 @@
+             cu_chroma_qp_offset_enabled: sh.cu_chroma_qp_offset_enabled,
+             is_cu_chroma_qp_offset_coded: false,
+             cu_qp_offset_c: [0; 2],
++            plan: None,
+             coeffs: vec![0; 32 * 32],
+             itx_tmp: vec![0; 32 * 32],
+             dbg_cu: std::env::var_os("RH265_DBG_CU").is_some(),
+@@ -489,6 +491,10 @@
+     }
+
+     /// §7.3.8.1 `slice_segment_data()`: decodes every CTU of the segment.
++    pub(crate) fn record(mut self, plan: &'a mut Plan) -> Result<()> {
++        self.plan = Some(plan);
++        self.decode()
++    }
+     pub fn decode(mut self) -> Result<()> {
+         let mut rs = self.sh.segment_address as usize;
+         // Checked once per segment: the header was validated against the
+@@ -540,6 +546,9 @@
+             let end_of_slice_segment = self.cab.terminate();
+             ts += 1;
+             if end_of_slice_segment {
++                if let Some(plan) = &mut self.plan {
++                    plan.end_ts = ts;
++                }
+                 if self.pps.dependent_slice_segments_enabled {
+                     self.store.ds = Some(self.cab.ctx.clone());
+                     self.store.ds_qp = Some(self.last_cu_qp);
+@@ -1106,6 +1115,7 @@
+     #[cold]
+     #[inline(never)]
+     fn pcm_samples(&mut self, x0: usize, y0: usize, n: usize) -> Result<()> {
++        if self.plan.is_some() {return Err(Error::invalid("pipeline PCM"));}
+         let start = self.cab.aligned_byte_pos();
+         let data = &self.rbsp.data;
+         if start > data.len() {
+@@ -1175,3 +1185,66 @@
+         }
+     }
+ }
++
++#[derive(Default)]
++pub(crate) struct Plan {
++    ops: Vec<Op>,
++    co: Vec<i32>,
++    pub rbsp: Option<Rbsp>,
++    pub end_ts: usize,
++}
++
++enum Op {
++    Intra(u16, u16, u8, u8, u8, bool),
++    Inter(u16, u16, u8, u8, inter::PuMv),
++    Add(u16, u16, u8, u8, u8, u8, bool, bool, bool, u16),
++}
++
++impl SliceDecoder<'_, false> {
++    pub(crate) fn replay(&mut self, plan: &mut Plan) -> Result<()> {
++        let mut co = plan.co.as_slice();
++        let mut dc = None;
++        for op in plan.ops.drain(..) {
++            match op {
++                Op::Intra(x, y, c, n, mode, follow) => {
++                    dc = self.intra_predict_any(
++                        c as usize, x as usize, y as usize, n as usize, mode, follow,
++                    );
++                }
++                Op::Inter(x, y, w, h, pu) => {
++                    dc = None;
++                    self.motion_compensate::<false>(
++                        x as usize, y as usize, w as usize, h as usize, &pu,
++                    )?;
++                }
++                Op::Add(x, y, l, c, nw, nh, skip, intra, bypass, len) => {
++                    let nn = usize::from(len);
++                    if nn == 1 {
++                        self.coeffs[0] = co[0];
++                    } else {
++                        self.coeffs[..nn].copy_from_slice(&co[..nn]);
++                    }
++                    co = &co[nn..];
++                    self.cu_intra = intra;
++                    self.cu_transquant_bypass = bypass;
++                    self.reconstruct_residual(
++                        x as usize,
++                        y as usize,
++                        l as usize,
++                        c as usize,
++                        skip,
++                        nw as usize,
++                        nh as usize,
++                        dc.take(),
++                        residual::Untransformed::default(),
++                    )?;
++                }
++            }
++        }
++        if !co.is_empty() {
++            return Err(Error::invalid("unused coefficients"));
++        }
++        plan.co.clear();
++        Ok(())
++    }
++}
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -160,6 +160,8 @@
+     /// where the picture pool can only catch the buffers the output queue has
+     /// already released.
+     state_pool: Option<PicState>,
++    pipe: Option<Pipeline>,
++    plan: Vec<crate::ctu::Plan>,
+     /// Pictures the DPB has let go of but somebody else may still hold.
+     /// Swept just before the next picture is allocated -- see `reclaim`.
+     pic_parked: Vec<Arc<Picture>>,
+@@ -219,6 +221,8 @@
+             pending_hash: None,
+             seq_tables: None,
+             filter_scratch: FilterScratch::default(),
++            pipe: None,
++            plan: Default::default(),
+             state_pool: None,
+             pic_parked: Vec::new(),
+             pic_pool: Vec::new(),
+@@ -325,6 +329,7 @@
+
+     /// Next frame in output order, or [`Error::Again`].
+     pub fn next_frame(&mut self) -> Result<Frame> {
++        self.resolve()?;
+         self.output.pop_front().ok_or(Error::Again)
+     }
+
+@@ -368,6 +373,16 @@
+         let cur = self.cur.as_mut().ok_or_else(|| Error::invalid("no current picture"))?;
+         if sh.pps_id != cur.pps.id {
+             return Err(Error::invalid("slice PPS differs within a picture"));
++        }
++        let idx = cur.headers.len();
++        let slice_idx = u16::try_from(idx).map_err(|_| Error::invalid("too many slices"))?;
++        if !first {
++            let ts = cur.tiles.rs_to_ts.get(sh.segment_address as usize).copied();
++            if idx == 0 || cur.nal_type != hdr.nal_type || cur.headers[0].poc_lsb != sh.poc_lsb
++                || ts.map(|x| x as usize) != Some(self.plan[idx - 1].end_ts)
++            {
++                return Err(Error::invalid("noncontiguous HEVC slices or mixed pictures"));
++            }
+         }
+         // Reference lists for this slice (§8.3.4).
+         let lists = if sh.slice_type.is_intra() { RefLists::default() } else { build_ref_lists(&self.dpb, &sh, cur)? };
+@@ -401,9 +416,8 @@
+         if self.headers_only {
+             return Ok(());
+         }
+-        let slice_idx = cur.headers.len() as u16;
+-        cur.headers.push(sh.clone());
+-        let refs = cur.ref_lists.last().cloned().unwrap_or_default();
++        cur.headers.push(sh);
++        let sh = &cur.headers[idx];
+         let poc = cur.poc;
+         // The slice decoder's `R` instantiation: any rule beyond version 1
+         // (4:2:2 / 4:4:4, or a range-extension tool the slice decoder reads).
+@@ -414,30 +428,40 @@
+             || pps.chroma_qp_offset_list_enabled
+             || pps.log2_sao_offset_scale_luma != 0
+             || pps.log2_sao_offset_scale_chroma != 0;
++        if range || sh.dependent_slice_segment || self.verify_sei || self.headers_only
++            || cur.pic.width() > 4096 || cur.pic.height() > 2160 {
++            return Err(Error::invalid("unsupported pipeline layout"));
++        }
++        if self.pipe.is_none() {
++            self.pipe = Some(Pipeline::new()?);
++        }
+         let inputs = SliceInputs {
+             sps: &cur.sps,
+             pps: &cur.pps,
+-            sh: &sh,
++            sh,
+             tiles: &cur.tiles,
+             pic: &mut cur.pic,
+             st: &mut cur.state,
+             store: &mut cur.store,
+             rbsp: &rbsp,
+             scaling: cur.scaling.as_ref(),
+-            refs: &refs,
++            refs: &cur.ref_lists[idx],
+             poc,
+             ablate: self.ablate,
+             slice_addr_rs: cur.slice_addr_rs,
+             slice_idx,
+         };
+-        let r = if range {
+-            SliceDecoder::<true>::new(inputs).and_then(super::ctu::SliceDecoder::decode)
+-        } else {
+-            SliceDecoder::<false>::new(inputs).and_then(super::ctu::SliceDecoder::decode)
+-        };
+-        if let Err(e) = r {
++        if self.plan.len() == idx {
++            self.plan.push(Default::default());
++        }
++        let part = &mut self.plan[idx];
++        if let Err(e) = SliceDecoder::<false>::new(inputs)?.record(part) {
+             cur.errored = true;
+             return Err(e);
++        }
++        part.rbsp = Some(rbsp);
++        if part.end_ts == cur.tiles.ts_to_rs.len() {
++            self.resolve()?;
+         }
+         Ok(())
+     }
+@@ -831,9 +855,13 @@
+             return;
+         };
+         self.stats.pictures += 1;
++        if cur.headers.is_empty() || self.plan[cur.headers.len() - 1].end_ts != cur.tiles.ts_to_rs.len() {
++            self.stats.errors += 1;
++            return;
++        }
+         Self::clear_uncovered(&mut cur);
+         if !self.headers_only {
+-            crate::filters::apply_in_loop_filters(&mut cur, &mut self.filter_scratch);
++            if self.pipe.is_none() {crate::filters::apply_in_loop_filters(&mut cur, &mut self.filter_scratch);}
+             // Compress the motion field to 16×16 for later TMVP (§8.5.3.2.9).
+             let st = &cur.state;
+             let w16 = st.width.div_ceil(16);
+@@ -871,14 +899,32 @@
+                 }
+             }
+         }
++        let (poc, pts, output_flag) = (cur.poc, cur.pts, cur.output_flag);
++        let Some(pipe) = self.pipe.as_mut() else {
++            self.stats.errors += 1;
++            return;
++        };
++        let mut planes = cur.pic.planes.each_mut().map(|p| std::mem::take(&mut p.data));
++        let header = Arc::new(cur.pic.clone());
++        for (a, b) in cur.pic.planes.iter_mut().zip(&mut planes) {
++            std::mem::swap(&mut a.data, b);
++        }
++        let plan = std::mem::replace(&mut self.plan, std::mem::take(&mut pipe.recycled));
++        if pipe.active.is_some()
++            || !pipe.jobs.as_ref().is_some_and(|tx| tx.send((cur, plan, self.ablate)).is_ok())
++        {
++            self.stats.errors += 1;
++            return;
++        }
++        pipe.active = Some(header.clone());
+         self.dpb.push(DpbEntry {
+-            pic: Arc::new(cur.pic),
+-            poc: cur.poc,
++            pic: header,
++            poc,
+             mark: RefMark::ShortTerm,
+-            needed_for_output: cur.output_flag,
++            needed_for_output: output_flag,
+             pic_latency: 0,
+-            pts: cur.pts,
+-            output_flag: cur.output_flag,
++            pts,
++            output_flag,
+         });
+         loop {
+             let n_out = self.dpb.iter().filter(|e| e.needed_for_output).count();
+@@ -893,8 +939,6 @@
+                 break;
+             }
+         }
+-        // The maps are not shared with anything; keep them for the next picture.
+-        self.state_pool = Some(cur.state);
+     }
+
+     /// C.5.2.4 bumping: output the smallest-POC picture waiting for output.
+@@ -1281,3 +1325,121 @@
+         assert!(check_scope(&parsed, &Pps::default()).is_ok());
+     }
+ }
++
++type Task = (CurrentPicture, Vec<crate::ctu::Plan>, Ablate);
++type Done = (Arc<Picture>, PicState, Vec<crate::ctu::Plan>);
++struct Pipeline {
++    jobs: Option<std::sync::mpsc::SyncSender<Task>>,
++    worker: Option<std::thread::JoinHandle<()>>,
++    done: std::sync::mpsc::Receiver<Result<Done>>,
++    active: Option<Arc<Picture>>,
++    recycled: Vec<crate::ctu::Plan>,
++}
++
++fn reconstruct(
++    mut cur: CurrentPicture,
++    mut plan: Vec<crate::ctu::Plan>,
++    ablate: Ablate,
++    scratch: &mut FilterScratch,
++) -> Result<Done> {
++    for (i, sh) in cur.headers.iter().enumerate() {
++        let part = &mut plan[i];
++        let rbsp = part.rbsp.take().ok_or_else(|| Error::invalid("missing saved slice"))?;
++        let inputs = SliceInputs {
++            sps: &cur.sps,
++            pps: &cur.pps,
++            sh,
++            tiles: &cur.tiles,
++            pic: &mut cur.pic,
++            st: &mut cur.state,
++            store: &mut cur.store,
++            rbsp: &rbsp,
++            scaling: cur.scaling.as_ref(),
++            refs: &cur.ref_lists[i],
++            poc: cur.poc,
++            ablate,
++            slice_addr_rs: sh.segment_address as i32,
++            slice_idx: i as u16,
++        };
++        SliceDecoder::<false>::new(inputs)?.replay(part)?;
++    }
++    crate::filters::apply_in_loop_filters(&mut cur, scratch);
++    Ok((Arc::new(cur.pic), cur.state, plan))
++}
++
++impl Pipeline {
++    fn new() -> Result<Self> {
++        let (jobs, rx) = std::sync::mpsc::sync_channel::<Task>(1);
++        let (tx, done) = std::sync::mpsc::sync_channel(1);
++        let worker = std::thread::Builder::new()
++            .spawn(move || {
++                let mut scratch = FilterScratch::default();
++                while let Ok((cur, plan, ablate)) = rx.recv() {
++                    if tx
++                        .send(reconstruct(cur, plan, ablate, &mut scratch))
++                        .is_err()
++                    {
++                        break;
++                    }
++                }
++            })
++            .map_err(|_| Error::invalid("could not start reconstruction"))?;
++        Ok(Self {
++            jobs: Some(jobs),
++            worker: Some(worker),
++            done,
++            active: None,
++            recycled: Default::default(),
++        })
++    }
++}
++
++impl Drop for Pipeline {
++    fn drop(&mut self) {
++        self.jobs.take();
++        if let Some(worker) = self.worker.take() {
++            let _ = worker.join();
++        }
++    }
++}
++
++impl Decoder {
++    fn resolve(&mut self) -> Result<()> {
++        let Some(pipe) = self.pipe.as_mut() else {
++            return Ok(());
++        };
++        let Some(old) = pipe.active.as_ref() else {
++            return Ok(());
++        };
++        let (pic, state, plan) = pipe
++            .done
++            .recv()
++            .map_err(|_| Error::invalid("reconstruction failed"))??;
++        let replace = |p: &mut Arc<Picture>| {
++            if Arc::ptr_eq(p, old) {
++                *p = pic.clone();
++            }
++        };
++        for slot in &mut self.dpb {
++            replace(&mut slot.pic);
++        }
++        for f in &mut self.output {
++            replace(&mut f.picture);
++        }
++        for p in &mut self.pic_parked {
++            replace(p);
++        }
++        if let Some(c) = &mut self.cur {
++            for refs in &mut c.ref_lists {
++                for r in refs.l0.iter_mut().chain(&mut refs.l1) {
++                    replace(&mut r.pic);
++                }
++            }
++        }
++        // The maps are not shared with anything; keep them for the next picture.
++        self.state_pool = Some(state);
++        pipe.active = None;
++        pipe.recycled = plan;
++        Ok(())
++    }
++}

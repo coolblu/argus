@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+export CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
+python3 -I -B scripts/check-native
+cargo build --release --locked -p argus-home
+python3 -I -B benchmarks/codec_build.py --overlap
+python3 -I -B scripts/check-native --pair "${CARGO_TARGET_DIR:-target}/release"

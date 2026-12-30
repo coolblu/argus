@@ -1,49 +1,73 @@
 //! Append-only fragmented MP4.
 //! Only complete, independently decoded moof/mdat pairs enter coverage.
+#[cfg(feature = "archive")]
 mod analysis;
 mod decoder;
+#[cfg(feature = "archive")]
 mod feed;
 mod index;
+#[cfg(feature = "archive")]
 mod recovery;
+#[cfg(feature = "archive")]
 use crate::watch::service::Monitor;
+#[cfg(feature = "archive")]
 pub(crate) use analysis::Offer;
+#[cfg(feature = "archive")]
 pub(crate) use decoder::{Decoded, Pictures, worker};
 use decoder::{Decoder, Request, Verdict};
+#[cfg(feature = "archive")]
 pub(crate) use feed::feed;
+#[cfg(feature = "archive")]
 pub(crate) use index::migrate;
+#[cfg(feature = "archive")]
 use index::open;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+#[cfg(feature = "archive")]
+use rusqlite::params;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+#[cfg(feature = "archive")]
 use rustix::event::{PollFd, PollFlags, poll};
+#[cfg(feature = "archive")]
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{self, BufRead, ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(feature = "archive")]
+use std::io::ErrorKind;
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+#[cfg(feature = "archive")]
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
+#[cfg(feature = "archive")]
+use std::os::unix::fs::MetadataExt;
+#[cfg(feature = "archive")]
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "archive")]
+use std::path::PathBuf;
+#[cfg(feature = "archive")]
 use std::process::{Child, Stdio};
+#[cfg(feature = "archive")]
 use std::sync::Once;
+#[cfg(feature = "archive")]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(feature = "archive")]
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
+#[cfg(feature = "archive")]
 use std::time::{Duration, Instant, SystemTime};
 
-// Bound allocations even for a damaged size field or a missing keyframe.
-const MAX_BYTES: u64 = 64 << 20;
+use crate::fragment::{MAX_BYTES, invalid};
+#[cfg(feature = "archive")]
 const RETAIN_BYTES: usize = 1 << 20;
 
-fn invalid(msg: &str) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, msg.to_owned())
-}
-
+#[cfg(feature = "archive")]
 enum Part<'a> {
     Init(Vec<u8>),
     Media(&'a [u8]),
 }
 
 // An EOF between boxes is clean only at a fragment boundary.
+#[cfg(feature = "archive")]
 fn pair<'a>(input: &mut impl Read, buf: &'a mut Vec<u8>) -> io::Result<Option<Part<'a>>> {
     // Release unusual bursts before waiting for another group. Keep the
     // initialized prefix for normal groups, even after a smaller one.
@@ -106,6 +130,7 @@ enum Replay {
 }
 
 impl Fragment {
+    #[cfg(feature = "archive")]
     fn new(id: u64, init: &[u8], offset: u64, body: &[u8]) -> io::Result<Self> {
         if init.len() as u64 + body.len() as u64 > MAX_BYTES {
             return Err(invalid("fragment too large"));
@@ -210,12 +235,14 @@ impl Fragment {
 
 // A pending name may be the last surviving link after a partial restore.
 // Keep the original inode identity across the verifier queue.
+#[cfg(feature = "archive")]
 struct Pending {
     id: u64,
     path: PathBuf,
     identity: (u64, u64),
 }
 
+#[cfg(feature = "archive")]
 impl Pending {
     fn new(id: u64, path: PathBuf, file: &File) -> io::Result<Self> {
         let meta = file.metadata()?;
@@ -256,12 +283,14 @@ impl Pending {
     }
 }
 
+#[cfg(feature = "archive")]
 enum Job {
     Prepare,
     Verify(Fragment, Instant, Duration),
     Seal(Pending),
 }
 
+#[cfg(feature = "archive")]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Metrics {
     pub(crate) offer: Offer,
@@ -272,6 +301,7 @@ pub(crate) struct Metrics {
     pub(crate) index: Duration,
 }
 
+#[cfg(feature = "archive")]
 impl std::fmt::Display for Metrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -286,6 +316,7 @@ impl std::fmt::Display for Metrics {
     }
 }
 
+#[cfg(feature = "archive")]
 pub(super) struct Writer<'a> {
     dir: &'a Path,
     tx: &'a SyncSender<Job>,
@@ -296,8 +327,10 @@ pub(super) struct Writer<'a> {
 
 // A full queue can block the muxer's output until a decoder times out
 // and its replacement answers. Only extend a wait that overlaps pressure.
+#[cfg(feature = "archive")]
 const VERIFY_GRACE: Duration = decoder::REPLY_TIMEOUT.saturating_mul(2);
 
+#[cfg(feature = "archive")]
 impl Writer<'_> {
     fn send(&self, job: Job) -> io::Result<()> {
         match self.tx.try_send(job) {
@@ -320,11 +353,13 @@ impl Writer<'_> {
     }
 }
 
+#[cfg(feature = "archive")]
 pub(super) struct MuxInput<'a> {
     socket: UnixStream,
     writer: &'a Writer<'a>,
 }
 
+#[cfg(feature = "archive")]
 impl Write for MuxInput<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         // Overlap process startup with the first GOP. A silent source
@@ -360,6 +395,7 @@ impl Write for MuxInput<'_> {
     }
 }
 
+#[cfg(feature = "archive")]
 fn write_stream(writer: &Writer<'_>, mut input: impl Read, limit: usize) -> io::Result<()> {
     let Writer { dir, monitor, .. } = *writer;
     let mut scratch = Vec::new();
@@ -440,6 +476,7 @@ pub(crate) enum SourceClock {
 // A timed producer maps the zero of a connection's local media clock to
 // Unix milliseconds. Apply this offset on MP4 output, after the 33-bit
 // transport clock. Never guess from receipt time or scan media for a header.
+#[cfg(feature = "archive")]
 fn origin(input: &mut UnixStream, idle: Duration, stop: &AtomicBool) -> io::Result<u64> {
     let mut header = [0; 16];
     let started = Instant::now();
@@ -471,6 +508,7 @@ fn origin(input: &mut UnixStream, idle: Duration, stop: &AtomicBool) -> io::Resu
     Ok(ms)
 }
 
+#[cfg(feature = "archive")]
 pub(super) fn capture(
     writer: &Writer<'_>,
     mut input: UnixStream,
@@ -531,6 +569,7 @@ pub(super) fn capture(
     })
 }
 
+#[cfg(feature = "archive")]
 struct Verifier {
     decoder: Decoder,
     max_wait: Duration,
@@ -541,6 +580,7 @@ struct Verifier {
     unresolved: Option<u64>,
 }
 
+#[cfg(feature = "archive")]
 impl Verifier {
     fn new(target: Option<&crate::samples::Target>) -> io::Result<Self> {
         Ok(Self {
@@ -660,10 +700,12 @@ impl Verifier {
     }
 }
 
+#[cfg(feature = "archive")]
 pub(super) fn recover(dir: &Path) -> io::Result<()> {
     reconcile(dir, &open(dir, None)?)
 }
 
+#[cfg(feature = "archive")]
 fn reconcile(dir: &Path, db: &Connection) -> io::Result<()> {
     let mut verifier = Verifier::new(None)?;
     for entry in fs::read_dir(dir.join(".capture-watch"))? {
@@ -747,6 +789,7 @@ fn reconcile(dir: &Path, db: &Connection) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "archive")]
 pub(super) fn run(
     dir: &Path,
     source: &Path,
@@ -898,14 +941,25 @@ impl Units {
 }
 
 pub(super) fn query(dir: &Path, action: &str, args: &[String]) -> io::Result<()> {
+    let (mut second, args) = match args {
+        #[cfg(feature = "native-fragment")]
+        [flag, rest @ ..] if action == "native-verify" && flag == "--parallel" => {
+            (Some(Decoder::native()?), rest)
+        }
+        _ => (None, args),
+    };
     let (units, args) = match args {
         [mode, rest @ ..] if mode == "--ticks90k" => (Units::Ticks, rest),
         _ => (Units::Milliseconds, args),
     };
     let (db, clock, ..) = reader(dir)?;
-    let mut decoder = (action == "verify")
-        .then(|| Decoder::new(None))
-        .transpose()?;
+    let mut decoder = match action {
+        #[cfg(feature = "archive")]
+        "verify" => Some(Decoder::new(None)?),
+        #[cfg(feature = "native-fragment")]
+        "native-verify" => Some(Decoder::native()?),
+        _ => None,
+    };
     let mut respond = |start: &str, end: &str| {
         let window = units.window(start, end)?;
         // A persistent reader can see a new index format between requests.
@@ -914,8 +968,13 @@ pub(super) fn query(dir: &Path, action: &str, args: &[String]) -> io::Result<()>
         }
         match action {
             "history" => indexed(&db, window, units),
-            "review" => review(dir, &db, &window, units),
-            _ => media_window(dir, &db, window, units, decoder.as_mut()),
+            #[cfg(feature = "archive")]
+            "review" => decoder::review(
+                &review_input(dir, &db, &window)?,
+                &window,
+                units == Units::Ticks,
+            ),
+            _ => media_window(dir, &db, window, units, decoder.as_mut(), second.as_mut()),
         }
     };
     match args {
@@ -1023,7 +1082,15 @@ fn page(
 
 // A reconnect may repeat an entire GOP. Check every identical-time
 // copy before emitting pixels. A matching CRC alone cannot prove equality.
-fn review(dir: &Path, db: &Connection, window: &Range<u64>, units: Units) -> io::Result<()> {
+#[cfg(feature = "codec-shadow")]
+pub(super) fn shadow_export(dir: &Path, start: &str, end: &str) -> io::Result<()> {
+    let window = Units::Ticks.window(start, end)?;
+    let (db, ..) = reader(dir)?;
+    decoder::shadow::export(review_input(dir, &db, &window)?, &window)
+}
+
+#[cfg(feature = "archive")]
+fn review_input(dir: &Path, db: &Connection, window: &Range<u64>) -> io::Result<File> {
     let Range { start, end } = *window;
     let (until, through): (_, u64) = db
         .prepare_cached(
@@ -1062,7 +1129,7 @@ fn review(dir: &Path, db: &Connection, window: &Range<u64>, units: Units) -> io:
             }
         }
     }
-    decoder::review(&input, window, units == Units::Ticks)
+    Ok(input)
 }
 
 fn snapshot(db: &Connection, end: u64) -> io::Result<([u64; 4], u64, u64)> {
@@ -1087,12 +1154,42 @@ fn snapshot(db: &Connection, end: u64) -> io::Result<([u64; 4], u64, u64)> {
         .unwrap_or(([0; 4], 0, 0)))
 }
 
+enum GroupCheck {
+    Checked(Replay),
+    Unreadable(io::Error),
+    Invalid,
+}
+
+fn check_group(
+    dir: &Path,
+    decoder: Option<&mut Decoder>,
+    f: &Fragment,
+    times: &Range<u64>,
+    prior: Option<&Fragment>,
+) -> io::Result<GroupCheck> {
+    let Some(d) = decoder else {
+        return Ok(match f.copy_checked(dir, io::sink(), prior) {
+            Ok(replay) => GroupCheck::Checked(replay),
+            Err(e) => GroupCheck::Unreadable(e),
+        });
+    };
+    match d.stage(dir, f, prior) {
+        Err(e) => Ok(GroupCheck::Unreadable(e)),
+        Ok(Replay::Identical) => Ok(GroupCheck::Checked(Replay::Identical)),
+        Ok(replay) => match d.check(Request::Verify)? {
+            Verdict::Verified(e, ..) if e.span == *times => Ok(GroupCheck::Checked(replay)),
+            _ => Ok(GroupCheck::Invalid),
+        },
+    }
+}
+
 fn media_window(
     dir: &Path,
     db: &Connection,
     window: Range<u64>,
     units: Units,
     mut decoder: Option<&mut Decoder>,
+    mut second: Option<&mut Decoder>,
 ) -> io::Result<()> {
     let lo = window.start;
     let (until, longest, through) = snapshot(db, window.end)?;
@@ -1108,21 +1205,38 @@ fn media_window(
         if rows.is_empty() {
             break;
         }
-        for (f, times) in rows {
+        let mut rows = rows.into_iter().peekable();
+        let mut ahead = None;
+        while let Some((f, times)) = rows.next() {
             after = [times.start, times.end, f.id, f.offset];
             if interval != times {
                 copies.clear();
                 interval = times.clone();
             }
             let prior = copies.iter().rev().find(|p| f.could_repeat(p));
-            let read = match &mut decoder {
-                Some(d) => d.stage(dir, &f, prior),
-                None => f.copy_checked(dir, io::sink(), prior),
+            let check = if let Some(result) = ahead.take() {
+                result
+            } else if let Some(peer) = second.as_deref_mut()
+                && let Some((next, span)) = rows.peek()
+                && *span != times
+            {
+                thread::scope(|scope| {
+                    let job = thread::Builder::new()
+                        .spawn_scoped(scope, || check_group(dir, Some(peer), next, span, None))?;
+                    let current = check_group(dir, decoder.as_deref_mut(), &f, &times, prior);
+                    ahead = Some(
+                        job.join()
+                            .map_err(|_| io::Error::other("parallel verifier failed"))?,
+                    );
+                    current
+                })
+            } else {
+                check_group(dir, decoder.as_deref_mut(), &f, &times, prior)
             };
-            let replay = match read {
-                Ok(Replay::Identical) => continue,
-                Ok(replay) => replay,
-                Err(e) => {
+            let replay = match check? {
+                GroupCheck::Checked(Replay::Identical) => continue,
+                GroupCheck::Checked(replay) => replay,
+                GroupCheck::Unreadable(e) => {
                     damaged = true;
                     eprintln!(
                         "excluded changed or missing fragment {} at {}: {e}",
@@ -1130,14 +1244,12 @@ fn media_window(
                     );
                     continue;
                 }
+                GroupCheck::Invalid => {
+                    damaged = true;
+                    eprintln!("excluded invalid fragment {} at {}", f.id, f.offset);
+                    continue;
+                }
             };
-            if let Some(d) = &mut decoder
-                && !matches!(d.check(Request::Verify)?, Verdict::Verified(e, _) if e.span == times)
-            {
-                damaged = true;
-                eprintln!("excluded invalid fragment {} at {}", f.id, f.offset);
-                continue;
-            }
             match replay {
                 Replay::PriorUnavailable(e) => {
                     damaged = true;
@@ -1177,6 +1289,7 @@ fn media_window(
     Ok(())
 }
 
+#[cfg(feature = "archive")]
 #[cfg(test)]
 #[test]
 fn unreadable_prior_cannot_hide_a_valid_replay() -> io::Result<()> {
@@ -1220,6 +1333,7 @@ fn unreadable_prior_cannot_hide_a_valid_replay() -> io::Result<()> {
     fs::remove_dir_all(dir)
 }
 
+#[cfg(feature = "archive")]
 #[cfg(test)]
 #[test]
 fn smaller_fragments_reuse_storage_without_exposing_old_bytes() -> io::Result<()> {
@@ -1243,6 +1357,7 @@ fn smaller_fragments_reuse_storage_without_exposing_old_bytes() -> io::Result<()
     Ok(())
 }
 
+#[cfg(feature = "archive")]
 #[cfg(test)]
 #[test]
 fn a_large_keyframe_does_not_pin_its_buffer_while_idle() -> io::Result<()> {

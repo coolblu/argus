@@ -45,9 +45,10 @@ the behavior being tested or rely on sleeps.
 
 Run `cargo fmt --all`, then `./scripts/check`. CI uses the same formatting,
 Clippy, test, doctest and API documentation checks. Warnings fail CI.
-Run [the full CI job](docs/ci.md) in a disposable VM before publishing.
-Keep CI independent of GitHub Actions. Never run unreviewed changes on
-a recorder or grant a build access to camera networks or credentials.
+Run [native Home checks](docs/ci.md) offline. Keep the FFmpeg reference
+job on GitHub-hosted infrastructure. Run release checks before publishing.
+Never run unreviewed changes on a recorder or grant a build access to
+camera networks or credentials.
 Report the behavior verified, the failure you exercised and any untested risks.
 For performance claims, include hardware, stream count, resolution, codec,
 duration and measured result. For new dependencies, explain the benefit,

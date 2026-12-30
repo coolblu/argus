@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+python3 -I -B benchmarks/reference/__init__.py
+export CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
+target=${CARGO_TARGET_DIR:-target}
+manifest=benchmarks/reference/Cargo.toml
+(
+    export CARGO_TARGET_DIR="$target/reference"
+    cargo clippy --locked --manifest-path "$manifest" --all-targets --all-features -- -D warnings
+    cargo test --locked --manifest-path "$manifest"
+    cargo test --locked --manifest-path "$manifest" --all-features
+    RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --locked --manifest-path "$manifest" --all-features --no-deps
+    cargo build --locked --manifest-path "$manifest" --features archive
+    export ARGUS_RECORDER="$CARGO_TARGET_DIR/debug/argus-recorder"
+    smoke=$(mktemp -d)
+    trap 'rm -rf "$smoke"' EXIT
+    ./scripts/smoke "$ARGUS_RECORDER" "$smoke/recordings"
+    python3 -I -B benchmarks/test_viewer.py "$smoke/recordings"
+)
+export CARGO_TARGET_DIR="$target/home-reference"
+sh scripts/build-home
+python3 -I -B benchmarks/codec_compat.py "$CARGO_TARGET_DIR/release/argus-recorder" --profiles
+python3 -I -B crates/argus-home/tests/acceptance.py "$CARGO_TARGET_DIR/release/argus-home" --extended

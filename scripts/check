@@ -4,6 +4,8 @@ set -eu
 cd "$(dirname "$0")/.."
 
 cargo fmt --all -- --check
+cargo fmt --manifest-path benchmarks/reference/Cargo.toml -- --check
+python3 -I -B scripts/check-native
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -D warnings" cargo doc --locked --workspace --all-features --no-deps

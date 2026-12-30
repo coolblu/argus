@@ -1,5 +1,9 @@
 # Query and verify an archive
 
+> This guide covers the original archive workflow. Its FFmpeg and
+> legacy recorder examples belong to [hosted reference CI](ci.md#reference-comparisons).
+> For the native Linux recorder, use [Argus Home](home.md).
+
 The Linux `archive` feature stores video in fragmented MP4 files and
 indexes verified intervals in SQLite. Each query covers **one camera** and
 a half-open interval. A query from `0` to `9000` includes time zero and

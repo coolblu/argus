@@ -1,5 +1,9 @@
 # Record a stream
 
+> This guide covers the original archive workflow. Its FFmpeg and
+> legacy recorder examples belong to [hosted reference CI](ci.md#reference-comparisons).
+> For the native Linux recorder, use [Argus Home](home.md).
+
 Start with the [Linux prerequisites](getting-started.md#prerequisites).
 Each camera needs a private directory and a consistent clock. For a first
 test of the service and viewer, use the [nine-second walkthrough](getting-started.md).

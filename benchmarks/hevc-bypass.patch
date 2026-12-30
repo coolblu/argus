@@ -1,0 +1,68 @@
+--- a/src/cabac.rs
++++ b/src/cabac.rs
+@@ -553,4 +553,14 @@
+         let scaled = (self.range as u64) << OFF;
+         let (mut low, mut cnt) = (self.low, self.cnt);
++        #[cfg(not(feature = "cabac-trace"))]
++        if (2..=16).contains(&n) && cnt >= n as i32 && low < scaled {
++            let bits = (low >> (OFF - n)) as u32 / self.range;
++            self.low = (low << n).wrapping_sub((bits as u64).wrapping_mul(scaled));
++            self.cnt = cnt - n as i32;
++            if self.cnt < REFILL_AT {
++                self.refill();
++            }
++            return bits;
++        }
+         let mut v = 0u32;
+         for _ in 0..n {
+@@ -586,4 +596,18 @@
+         let scaled = (self.range as u64) << OFF;
+         let (mut low, mut cnt) = (self.low, self.cnt);
++        #[cfg(not(feature = "cabac-trace"))]
++        if !accel::census::ALWAYS && low < scaled {
++            let gap = scaled - low;
++            let guess = gap.leading_zeros() - scaled.leading_zeros();
++            let ones = guess - u32::from((gap << guess) > scaled);
++            if ones < max && ones < cnt as u32 {
++                self.low = (scaled - (gap << ones)) << 1;
++                self.cnt = cnt - ones as i32 - 1;
++                if self.cnt < REFILL_AT {
++                    self.refill();
++                }
++                return ones;
++            }
++        }
+         let mut k = 0;
+         while k < max {
+@@ -635,4 +659,31 @@
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn grouped_bypass_matches_individual_bins_across_refills() {
++        let data: [u8; 64] = core::array::from_fn(|i| (i * 73 + 181) as u8);
++        for len in [0, 1, 3, 4, 7, 8, data.len()] {
++            for skip in 0..32 {
++                let mut single = Cabac::new(&data[..len], 0, Contexts::init(1, 26));
++                let mut group = Cabac::new(&data[..len], 0, Contexts::init(1, 26));
++                for _ in 0..skip {
++                    assert_eq!(single.bypass(), group.bypass());
++                }
++                for n in 0..=32 {
++                    assert_eq!(single.decode(CTX_SPLIT_CU), group.decode(CTX_SPLIT_CU));
++                    let expected = (0..n).fold(0u32, |v, _| (v << 1) | single.bypass());
++                    assert_eq!(expected, group.bypass_bits(n));
++                    let mut ones = 0;
++                    while ones < n && single.bypass() == 1 {
++                        ones += 1;
++                    }
++                    assert_eq!(ones, group.bypass_ones(n));
++                    assert_eq!(single.low, group.low);
++                    assert_eq!(single.cnt, group.cnt);
++                    assert_eq!(single.byte_pos(), group.byte_pos());
++                }
++            }
++        }
++    }
+
+     #[test]

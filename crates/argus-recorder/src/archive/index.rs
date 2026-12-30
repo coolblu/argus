@@ -1,13 +1,20 @@
 //! Archive clock domains. Versions 0–2 used milliseconds. Give both tick
 //! tables different column names so old SQL cannot silently invent coverage.
-use super::{Fragment, SourceClock};
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+#[cfg(feature = "archive")]
+use super::Fragment;
+use super::SourceClock;
+use rusqlite::Connection;
+#[cfg(feature = "archive")]
+use rusqlite::{OpenFlags, Transaction, TransactionBehavior};
+#[cfg(feature = "archive")]
 use std::fs;
 use std::io::{self, ErrorKind};
+#[cfg(feature = "archive")]
 use std::path::Path;
 
 // Arrival order is independent of both media time and file name. Do not
 // recycle receipts even when the most recent fragment is removed offline.
+#[cfg(feature = "archive")]
 const CREATE: &str = "CREATE TABLE archive_info(
     id INTEGER PRIMARY KEY CHECK(id=1), epoch BLOB NOT NULL CHECK(length(epoch)=16),
     edits INTEGER NOT NULL CHECK(edits>=0)
@@ -120,6 +127,7 @@ pub(super) fn validate(db: &Connection) -> io::Result<([u8; 16], u64)> {
     identity(db)
 }
 
+#[cfg(feature = "archive")]
 fn finish(tx: Transaction<'_>, clock: SourceClock) -> io::Result<()> {
     let version = match clock {
         SourceClock::Media => 3,
@@ -131,6 +139,7 @@ fn finish(tx: Transaction<'_>, clock: SourceClock) -> io::Result<()> {
         .map_err(io::Error::other)
 }
 
+#[cfg(feature = "archive")]
 pub(super) fn open(dir: &Path, writer: Option<SourceClock>) -> io::Result<Connection> {
     let path = dir.join("archive/index.sqlite");
     let flags = OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW;
@@ -200,13 +209,16 @@ pub(super) fn open(dir: &Path, writer: Option<SourceClock>) -> io::Result<Connec
     Ok(db)
 }
 
+#[cfg(feature = "archive")]
 const INSERT: &str = "INSERT INTO fragments(id,init,pos,len,crc,start90,end90)
     VALUES(?,?,?,?,?,?,?)";
+#[cfg(feature = "archive")]
 const CHECK: &str = "SELECT commit_id FROM fragments WHERE commit_id=last_insert_rowid()
     AND (id,init,pos,len,crc,start90,end90)=(?1,?2,?3,?4,?5,?6,?7)
     AND (SELECT end90 FROM history_ranges WHERE start90<=?6
          ORDER BY start90 DESC LIMIT 1)>=?7";
 
+#[cfg(feature = "archive")]
 pub(super) fn prepare(db: &Connection) -> io::Result<()> {
     for sql in [INSERT, CHECK] {
         drop(db.prepare_cached(sql).map_err(io::Error::other)?);
@@ -214,6 +226,7 @@ pub(super) fn prepare(db: &Connection) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "archive")]
 pub(super) fn admit(db: &Connection, f: &Fragment, start: u64, end: u64) -> io::Result<u64> {
     // SQLite's change count excludes trigger side effects. Read the actual
     // row and covering range inside this one fragment's transaction.
@@ -223,6 +236,7 @@ pub(super) fn admit(db: &Connection, f: &Fragment, start: u64, end: u64) -> io::
     Ok(id)
 }
 
+#[cfg(feature = "archive")]
 pub(super) fn insert(tx: &Transaction<'_>, f: &Fragment, start: u64, end: u64) -> io::Result<u64> {
     let values = rusqlite::params![f.id, f.init, f.offset, f.len, f.crc, start, end];
     let inserted = tx
@@ -239,6 +253,7 @@ pub(super) fn insert(tx: &Transaction<'_>, f: &Fragment, start: u64, end: u64) -
         .map_err(io::Error::other)
 }
 
+#[cfg(feature = "archive")]
 pub(crate) fn migrate(dir: &Path) -> io::Result<()> {
     let path = dir.join("archive/index.sqlite");
     if !path.try_exists()? {
@@ -328,6 +343,7 @@ pub(crate) fn migrate(dir: &Path) -> io::Result<()> {
     finish(tx, clock)
 }
 
+#[cfg(feature = "archive")]
 #[cfg(test)]
 #[test]
 fn live_and_repair_orders_match_playable_ticks() -> Result<(), Box<dyn std::error::Error>> {

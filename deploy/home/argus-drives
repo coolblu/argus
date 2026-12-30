@@ -1,0 +1,378 @@
+#!/usr/bin/python3 -I
+from collections import Counter
+from contextlib import ExitStack
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import struct
+import subprocess
+
+
+SOCKET = "/run/argus-drives.sock"
+PRIVATE = Path("/run/argus-volume")
+TARGET = PRIVATE / "disk"
+ROOT = "Argus Recordings"
+MARKER = ".argus-volume"
+TYPES = ("ext4", "xfs")
+FORMATTERS = {"ext4": ("/usr/sbin/mkfs.ext4", "-q", "-m", "0", "-E", "nodiscard"),
+              "xfs": ("/usr/sbin/mkfs.xfs", "-q", "-K")}
+DATA_PARTITIONS = ("0x83", "0fc63daf-8483-4772-8e79-3d69d8477de4")
+COLUMNS = "NAME,TYPE,MAJ:MIN,SIZE,RO,ROTA,MODEL,WWN,SERIAL,PARTN,PARTTYPE,PTTYPE,PTUUID,FSTYPE,UUID,LABEL,PARTUUID,MOUNTPOINTS"
+
+
+def digest(*values):
+    return sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("drive unavailable")
+
+
+def command(args, fds=(), timeout=8):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          timeout=timeout, check=True, pass_fds=fds, env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"}).stdout
+
+
+def inventory():
+    raw = command(["/usr/bin/lsblk", "--json", "--bytes", "--tree", "--properties-by", "udev",
+                   "--output", COLUMNS])
+    return json.loads(raw)["blockdevices"]
+
+
+def hardware(block):
+    number = block["maj:min"]
+    require(re.fullmatch(r"[0-9]+:[0-9]+", number))
+    return Path("/sys/dev/block") / number
+
+
+def available(parent, devices):
+    path = hardware(parent).resolve(strict=True)
+    if path.is_relative_to("/sys/devices/virtual") or not path.is_relative_to("/sys/devices"):
+        return None
+    for item in devices:
+        here = hardware(item).resolve(strict=True)
+        if (here != path and here.parent != path) or any((here / "holders").iterdir()):
+            return None
+    reported = {d["maj:min"] for d in devices if d["type"] == "part"}
+    actual = {(p / "dev").read_text().strip() for p in path.iterdir() if (p / "partition").is_file()}
+    if actual != reported:
+        return None
+    return int((path / "diskseq").read_text())
+
+
+def walk(blocks):
+    for block in blocks:
+        yield block
+        yield from walk(block.get("children", []))
+
+
+def provisioning():
+    fs = os.environ.get("ARGUS_FORMAT_NEW")
+    if fs not in FORMATTERS or not all(os.access(path, os.X_OK) for path in
+                                      (FORMATTERS[fs][0], "/usr/sbin/wipefs", "/usr/sbin/blkid")):
+        return None
+    return fs
+
+
+def hardware_id(disk):
+    wwn = (disk.get("wwn") or "").casefold().removeprefix("0x")
+    if re.fullmatch(r"[0-9a-f]{16}|[0-9a-f]{32}", wwn) and wwn.strip("0") and wwn.strip("f"):
+        return "wwn:" + wwn
+    serial = re.sub("[^a-z0-9]", "", (disk.get("serial") or "").casefold())
+    if len(serial) < 4 or not serial.strip("0") or not serial.strip("f"):
+        return None
+    if serial in {"unknown", "none", "null", "notavailable", "notspecified", "defaultstring", "unspecified"}:
+        return None
+    return "serial:" + serial
+
+
+def new_disk(disk):
+    return (disk["type"] == "disk" and disk["size"] >= 1 << 30 and not disk["ro"]
+            and not any(disk.get(key) for key in ("children", "fstype", "uuid", "label", "pttype", "ptuuid",
+                                                  "parttype", "partn", "partuuid"))
+            and bool(hardware_id(disk)))
+
+
+def candidates(blocks, system, check, prepare_as=None):
+    identities = Counter(hardware_id(d) for d in blocks if d["type"] == "disk") if prepare_as else Counter()
+    duplicates = Counter((item.get("uuid") or "").lower() for item in walk(blocks))
+    for disk in blocks:
+        if disk["type"] != "disk" or not disk["size"]:
+            continue
+        parts = disk.get("children", [])
+        devices = [disk, *parts]
+        if any(item["type"] != "part" or item.get("children") for item in parts):
+            continue
+        if any(item["maj:min"] in system or any(item["mountpoints"]) for item in devices):
+            continue
+        layout = disk.get("pttype"), disk.get("ptuuid")
+        reserved = bool(parts and disk.get("fstype")) or any(
+            (p.get("parttype") or "").lower() not in DATA_PARTITIONS
+            or (p.get("pttype") and (not layout[1] or (p["pttype"], p.get("ptuuid")) != layout))
+            for p in parts
+        )
+        if len(parts) > 1 and any(p.get("fstype") not in TYPES for p in parts):
+            reserved = True
+        seq = check(disk, devices)
+        if not seq:
+            continue
+        for item in parts or [disk]:
+            fs = item.get("fstype") or ""
+            uuid = (item.get("uuid") or "").lower()
+            state = "available"
+            if not item["size"] or item["size"] > disk["size"]:
+                continue
+            if disk["ro"] or item["ro"]:
+                state = "read_only"
+            elif not fs:
+                state = "unprepared"
+            elif fs not in TYPES:
+                state = "unsupported"
+            elif reserved or (item is disk and item.get("pttype")):
+                state = "reserved"
+            elif (not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", uuid)
+                  or not uuid.strip("0-")):
+                state = "unidentified"
+            elif duplicates[uuid] != 1:
+                state = "duplicate"
+            model = " ".join((disk.get("model") or "").split())[:48]
+            if not model.isprintable():
+                model = ""
+            public = dict(kind="hdd" if disk["rota"] else "ssd", model=model, size=item["size"],
+                          partition=item.get("partn") or 0, state=state,
+                          filesystem=fs if re.fullmatch(r"[a-zA-Z0-9._+-]{1,20}", fs) else "")
+            if state == "available":
+                key = digest(fs, uuid, disk.get("wwn") or disk.get("serial") or "")
+                public.update(disk=key, stamp=digest(key, seq, item["maj:min"], item["size"]))
+            elif prepare_as and state == "unprepared" and item is disk and new_disk(disk):
+                identity = hardware_id(disk)
+                if identities[identity] == 1:
+                    key = digest("new", identity)
+                    serial = (disk.get("serial") or "").strip()
+                    if len(serial) >= 8 and re.fullmatch("[a-zA-Z0-9]{4}", serial[-4:]):
+                        public["ending"] = serial[-4:]
+                    stamp = digest(key, seq, item["maj:min"], serial, public, prepare_as)
+                    public.update(disk=key, stamp=stamp, state="new", prepare_as=prepare_as)
+                else:
+                    public["state"] = "duplicate"
+            yield public, item
+
+
+def scan():
+    protected = {line.split()[2] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
+    return list(candidates(inventory(), protected, available, provisioning()))
+
+
+def directory(stack, parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def recording_folder(stack, root, uid, identifier, create):
+    require(re.fullmatch(r"drive_[0-9a-f]{32}", identifier))
+    info = os.fstat(root)
+    require(info.st_uid == os.geteuid() and not info.st_mode & 0o022)
+    new = False
+    if create:
+        try:
+            os.mkdir(ROOT, 0o700, dir_fd=root)
+            new = True
+        except FileExistsError:
+            pass
+    fd = directory(stack, root, ROOT)
+    folder = os.fstat(fd)
+    require(folder.st_dev == info.st_dev and stat.S_IMODE(folder.st_mode) == 0o700)
+    expected = (identifier + "\n").encode()
+    if new:
+        require(folder.st_uid == os.geteuid())
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(MARKER, flags, 0o600, dir_fd=fd), "wb") as marker:
+            marker.write(expected)
+            marker.flush()
+            os.fchown(marker.fileno(), uid, -1)
+            os.fsync(marker.fileno())
+        os.fchown(fd, uid, -1)
+        os.fsync(fd)
+        os.fsync(root)
+    else:
+        require(folder.st_uid == uid)
+        with os.fdopen(os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as marker:
+            m = os.fstat(marker.fileno())
+            require(stat.S_ISREG(m.st_mode) and m.st_uid == uid and m.st_dev == info.st_dev
+                    and m.st_nlink == 1 and stat.S_IMODE(m.st_mode) == 0o600)
+            require(marker.read(66) == expected)
+    return fd
+
+
+def find(request, rows):
+    require(request["action"] in ("connect", "reopen"))
+    fresh = request["action"] == "connect"
+    keys = {"action", "disk", "id"}
+    if fresh:
+        keys.add("stamp")
+    require(set(request) == keys and re.fullmatch(r"drive_[0-9a-f]{32}", request["id"]))
+    match, = [(d, item) for d, item in rows if d["state"] == "available" and d["disk"] == request["disk"]]
+    require(not fresh or match[0]["stamp"] == request["stamp"])
+    return match
+
+
+def clear_samples(size, read):
+    edge = 1 << 20
+    block = 4096
+    if size < 4 * edge:
+        return False
+    zeros = bytes(edge)
+    if read(edge, 0) != zeros:
+        return False
+    span = (size - 2 * edge) // block
+    page = bytes(block)
+    for index in range(1, 33):
+        offset = edge + (span * index // 33) * block
+        if read(block, offset) != page:
+            return False
+    return read(edge, size - edge) == zeros
+
+
+def confirm_filesystem(item, probe):
+    tags = {}
+    for line in probe.splitlines():
+        key, separator, value = line.partition(b"=")
+        require(separator and key not in tags)
+        tags[key] = value
+    require(item["fstype"] in TYPES and tags.get(b"TYPE") == item["fstype"].encode())
+    require(tags.get(b"USAGE") == b"filesystem" and b"PTTYPE" not in tags)
+    require(tags.get(b"UUID", b"").lower() == item["uuid"].lower().encode())
+    if item["type"] == "part":
+        require(tags.get(b"PART_ENTRY_TYPE", b"").lower() == item["parttype"].lower().encode())
+        require(tags.get(b"PART_ENTRY_NUMBER") == str(item["partn"]).encode())
+    else:
+        require(b"PART_ENTRY_TYPE" not in tags and b"PART_ENTRY_NUMBER" not in tags)
+
+
+def device_node(stack, item):
+    import fcntl
+
+    require(re.fullmatch(r"[a-zA-Z0-9_-]+", item["name"]))
+    device = os.open("/dev/" + item["name"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    stack.callback(os.close, device)
+    node = os.fstat(device)
+    require(stat.S_ISBLK(node.st_mode) and f"{os.major(node.st_rdev)}:{os.minor(node.st_rdev)}" == item["maj:min"])
+    fcntl.flock(device, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return device, node.st_rdev
+
+
+def new_target(request, rows):
+    keys = {"action", "disk", "stamp", "filesystem"}
+    if request["action"] == "format":
+        keys.add("confirmed")
+        require(request.get("confirmed") is True)
+    else:
+        require(request["action"] == "check")
+    require(set(request) == keys and request["filesystem"] in FORMATTERS)
+    found, = [(d, item) for d, item in rows if d.get("state") == "new" and d.get("disk") == request["disk"]]
+    description, item = found
+    require(description["stamp"] == request["stamp"] and description["prepare_as"] == request["filesystem"])
+    require(new_disk(item))
+    return found
+
+
+def has_no_signatures(fd, source):
+    probe = subprocess.run(["/usr/sbin/blkid", "--probe", "--output", "export", source],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=8, pass_fds=(fd,),
+                           env={"PATH": "/usr/sbin:/usr/bin", "LC_ALL": "C"})
+    if probe.returncode != 2 or probe.stdout or probe.stderr:
+        return False
+    report = command(["/usr/sbin/wipefs", "--no-act", "--json", "--output", "TYPE,OFFSET", source], (fd,))
+    return json.loads(report).get("signatures") == []
+
+
+def prepare_new(stack, request):
+    selected = new_target(request, scan())
+    details, item = selected
+    device, _ = device_node(stack, item)
+    source = f"/proc/self/fd/{device}"
+    require(os.lseek(device, 0, os.SEEK_END) == item["size"])
+    guard = os.open(source, os.O_RDONLY | os.O_EXCL | os.O_NONBLOCK)
+    try:
+        if not has_no_signatures(device, source):
+            return b"!"
+        if not clear_samples(item["size"], lambda size, offset: os.pread(device, size, offset)):
+            return b"!"
+        require(new_target(request, scan()) == selected)
+    finally:
+        os.close(guard)
+    if request["action"] == "check":
+        return b"+"
+    fs = details["prepare_as"]
+    try:
+        command([*FORMATTERS[fs], source], (device,), timeout=480)
+        probe = command(["/usr/sbin/blkid", "--probe", "--output", "export", source], (device,))
+        tags = dict(line.split(b"=", 1) for line in probe.splitlines())
+        uuid = tags[b"UUID"].decode()
+        require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", uuid.lower()))
+        confirm_filesystem({**item, "fstype": fs, "uuid": uuid}, probe)
+        return b"+"
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return b"?"
+
+
+def attach(stack, request, uid):
+    description, item = find(request, scan())
+    require(any(line.split()[4] == str(PRIVATE) and " - tmpfs " in line
+                and " shared:" not in line for line in Path("/proc/self/mountinfo").read_text().splitlines()))
+    TARGET.mkdir(mode=0o700)
+    device, number = device_node(stack, item)
+    source = f"/proc/self/fd/{device}"
+    probe = command(["/usr/sbin/blkid", "--probe", "--output", "export", source], (device,))
+    confirm_filesystem(item, probe)
+    require(find(request, scan()) == (description, item))
+    command(["/usr/bin/mount", "--no-canonicalize", "--internal-only", "--no-mtab", "--types", item["fstype"],
+             "--options", "rw,nodev,nosuid,noexec,nosymfollow", source, str(TARGET)], (device,))
+    root = directory(stack, None, TARGET)
+    require(os.fstat(root).st_dev == number and not os.fstatvfs(root).f_flag & os.ST_RDONLY)
+    try:
+        return recording_folder(stack, root, uid, request["id"], request["action"] == "connect")
+    except (FileNotFoundError, NotADirectoryError, ValueError) as err:
+        if request["action"] == "connect":
+            raise FileExistsError from err
+        raise
+
+
+def main():
+    os.umask(0o077)
+    with socket.socket(fileno=0) as conn, ExitStack() as stack:
+        conn.settimeout(5)
+        try:
+            require(os.geteuid() == 0 and conn.family == socket.AF_UNIX and conn.getsockname() == SOCKET)
+            _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            info = os.stat(SOCKET, follow_symlinks=False)
+            require(uid != 0 and uid == info.st_uid and stat.S_ISSOCK(info.st_mode)
+                    and stat.S_IMODE(info.st_mode) == 0o600)
+            with conn.makefile("rb") as stream:
+                raw = stream.read(1025)
+            require(len(raw) <= 1024)
+            req = json.loads(raw)
+            if req == {"action": "list"}:
+                rows = [d for d, _ in scan()]
+                require(len(rows) <= 64)
+                conn.sendall(json.dumps(rows, separators=(",", ":")).encode())
+                return
+            if isinstance(req, dict) and req.get("action") in ("check", "format"):
+                conn.sendall(prepare_new(stack, req))
+                return
+            fd = attach(stack, req, uid)
+            conn.sendmsg([b"+"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", fd))])
+        except FileExistsError:
+            conn.sendall(b"!")
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            conn.sendall(b"-")
+
+
+if __name__ == "__main__":
+    main()

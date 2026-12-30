@@ -1,39 +1,32 @@
 # Argus documentation
 
-[Get started](getting-started.md) · [Cameras](camera-research.md) · [Playback](phone.md) · [Benchmarks](../benchmarks/README.md)
-
-## Record and review
+## Argus Home
 
 | Task | Guide |
 | --- | --- |
-| Set up Argus | [Build the recorder and make your first recording](getting-started.md) |
-| Connect a video source | [Choose a recording mode](recording.md) or [import an MP4](clip-import.md) |
-| Review footage | [Open the timeline on a phone or desktop](phone.md) |
-| Investigate a gap | [Query the archive and verify playback](archive.md) |
-
-## Cameras
-
-Check [camera compatibility](camera-research.md) for supported inputs
-and vendor requirements.
-
-- [Connect an RTSP source](direct.md) and configure recovery from a
-  separate history provider. Both features are experimental.
-- [Prepare camera input](inputs.md) with the correct timestamps, video
-  format and packet boundaries.
-
-## Deployment
-
-- [Run a camera worker](service.md) from a Linux source build, set a storage
-  budget and check the connection.
-- [Monitor the recorder](operations.md), stop it safely, upgrade or roll
-  back the service and move recordings to another disk.
-- [Install the Debian package](debian.md) to use the optional systemd unit.
+| Build and test | [First recording](getting-started.md) · [Debian package](debian.md) |
+| Connect a phone | [Private installation](home.md#private-installation) · [iPhone setup](home.md#use-on-iphone) |
+| Add cameras | [Discovery and brand guides](home.md#start-with-one-camera) · [Camera compatibility](camera-research.md) |
+| Choose where to save clips | [Recording storage and limits](storage.md) |
+| Share a library | [Household permissions and sessions](home.md#a-shared-household) |
+| Investigate a problem | [Admin graphs and agent diagnostics](observability.md) |
 
 ## Development
 
-- [Read verified pictures](analysis.md) without blocking the recorder.
-- [Run benchmarks](../benchmarks/README.md) for recording, recovery,
-  playback and object detection.
-- [Contribute to Argus](../CONTRIBUTING.md) and [run the test suite](ci.md).
+- [Test the native workspace and run GitHub-hosted comparisons](ci.md).
+- [Review the codec measurements](../benchmarks/README.md) and
+  [provider experiment](home-connections.md).
+- [Contribute to Argus](../CONTRIBUTING.md).
+
+## Original archive recorder
+
+The following material documents the reference implementation and older
+installations. Its recording, service and export commands are outside
+the native Home build. Keep original archives separate from Home.
+
+- [Recording](recording.md), [source formats](inputs.md), [direct ingest](direct.md)
+  and [import](clip-import.md).
+- [Archive queries](archive.md), [viewer](phone.md) and [analysis](analysis.md).
+- [Worker service](service.md) and [operations for existing archives](operations.md).
 
 [Back to Argus](../README.md)

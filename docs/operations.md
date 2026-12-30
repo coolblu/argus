@@ -1,5 +1,9 @@
 # Recorder operations
 
+> This guide covers the original archive workflow. Its FFmpeg and
+> legacy recorder examples belong to [hosted reference CI](ci.md#reference-comparisons).
+> For the native Linux recorder, use [Argus Home](home.md).
+
 Check each [camera worker](service.md) separately. A running process alone
 cannot tell you whether recent video was verified. The systemd examples
 use the [Debian package](debian.md). For a source build, use your own

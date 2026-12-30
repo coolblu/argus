@@ -1,0 +1,185 @@
+#!/usr/bin/python3 -I
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import time
+
+SCHEMA = "argus.health.v1"
+MAX_BYTES = 65536
+
+
+def private(info):
+    return info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
+def check_snapshot(doc, slot):
+    def fields(obj, required):
+        if not isinstance(obj, dict) or set(obj) != set(required.split()):
+            raise ValueError("fields")
+    def numbers(obj, required, labels=()):
+        fields(obj, required)
+        for name, value in obj.items():
+            if value is None:
+                continue
+            if name in labels:
+                if not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z_0-9]{0,39}", value):
+                    raise ValueError("label")
+            elif not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError("invalid counter")
+    nested = "schema pipeline stages observer resources incidents".split()
+    fields(doc, "at_ms started_ms uptime_ms sample_period_s time_window_s sample_cap incident_count " + " ".join(nested))
+    if (doc["schema"] != SCHEMA or any(type(v) is not int or v < 0 for k, v in doc.items() if k not in nested)
+            or doc["at_ms"] // 900000 % 96 != slot):
+        raise ValueError("snapshot")
+    numbers(doc["observer"], "last_write_ms write_failures")
+    pipe = doc["pipeline"]
+    fields(pipe, "decode_free import_free setup_free linked_free camera_sessions storage")
+    numbers({k: v for k, v in pipe.items() if k.endswith("_free")}, "decode_free import_free setup_free linked_free")
+    if pipe["storage"] is not None:
+        if not isinstance(pipe["storage"], dict):
+            raise ValueError("storage")
+        storage = pipe["storage"].copy()
+        if storage.pop("state", "ready") not in ("ready", "offline", "paused", "read_only"):
+            raise ValueError("storage")
+        numbers(storage, "count pending bytes limit free available" + (" reserve" if "reserve" in storage else ""))
+    if pipe["camera_sessions"] is not None:
+        if not isinstance(pipe["camera_sessions"], list):
+            raise ValueError("sessions")
+        for row in pipe["camera_sessions"]:
+            numbers(row, "camera state session started_ms last_group_ms frames video_bytes queue_peak groups "
+                         "interruptions error verification_us watch viewers", ("error", "state"))
+    if not isinstance(doc["incidents"], list) or len(doc["incidents"]) > 32 or not isinstance(doc["stages"], dict):
+        raise ValueError("records")
+    for row in doc["incidents"]:
+        numbers(row, "first_ms last_ms stage code camera count", ("stage", "code"))
+    for name, row in doc["stages"].items():
+        if not re.fullmatch(r"[a-z][a-z_0-9]{0,39}", name):
+            raise ValueError("stage")
+        numbers(row, "ok failed cancelled active bytes last_ok_ms n median_us p95_us max_us sampled_us")
+    resources = doc["resources"]
+    fields(resources, "at_ms interval_ms app host")
+    numbers({k: resources[k] for k in ("at_ms", "interval_ms")}, "at_ms interval_ms")
+    common = "cpu_pct cpu_wait_pct io_wait_pct memory_wait_pct read_bps write_bps "
+    numbers(resources["app"], common + "main_cpu_pct child_cpu_pct rss threads memory peak high limit "
+            "anonymous file kernel high_events oom_kills")
+    numbers(resources["host"], common + "cpus memory_total memory_available swap_used disk_total disk_free rx_bps tx_bps")
+
+
+def records(path):
+    if path.resolve() != path or not path.is_dir() or not private(path.lstat()):
+        raise ValueError("directory")
+    snapshots = []
+    skipped = 0
+    for i in range(96):
+        file = path / f"{i:02}.json"
+        try:
+            fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            skipped += 1
+            continue
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES
+                    or info.st_nlink != 1 or not private(info)):
+                raise ValueError("permissions")
+            raw = os.read(fd, MAX_BYTES + 1)
+            if len(raw) != info.st_size:
+                raise ValueError("size")
+            doc = json.loads(raw)
+            check_snapshot(doc, i)
+            snapshots.append(doc)
+        except (KeyError, ValueError, TypeError, OSError, RecursionError, OverflowError):
+            skipped += 1
+        finally:
+            os.close(fd)
+    return sorted(snapshots, key=lambda x: x["at_ms"]), skipped
+
+
+def findings(doc, age):
+    notes = []
+    if age < -5 or age > 150:
+        return ["check_recorder_and_snapshot_clock"]
+    if doc["observer"]["write_failures"]:
+        notes.append("review_observer_writes")
+    pipe = doc["pipeline"]
+    space = pipe["storage"]
+    if space is None:
+        notes.append("storage_sample_unavailable")
+    elif space.get("state") in ("offline", "paused", "read_only"):
+        notes.append("recording_storage_" + space["state"])
+    elif space["pending"] > 0:
+        notes.append("review_pending_cleanup")
+    elif space["available"] < 1024 ** 3:
+        notes.append("check_quota_and_disk_reserve")
+    cams = pipe["camera_sessions"]
+    if cams is None:
+        notes.append("camera_sample_unavailable")
+    elif any(c["state"] == "retrying" or c["error"] for c in cams):
+        notes.append("check_source_interruptions")
+    if pipe["decode_free"] == 0 and doc["stages"].get("decode_wait", {}).get("active", 0):
+        notes.append("compare_queue_and_decoder_latency")
+    app = doc["resources"]["app"]
+    if app["oom_kills"]:
+        notes.append("review_service_memory_events")
+    if app["memory"] is not None and app["high"] and app["memory"] >= app["high"]:
+        notes.append("check_buffers_and_active_workers")
+    if any(doc["at_ms"] - row["last_ms"] < 900000 for row in doc["incidents"]):
+        notes.append("review_recent_incidents")
+    return notes
+
+
+def summary(doc):
+    stages = [(stage, item) for stage, item in doc["stages"].items() if item["n"]]
+    stages.sort(key=lambda pair: pair[1]["p95_us"], reverse=True)
+    recent = [item for item in doc["incidents"] if doc["at_ms"] - item["last_ms"] < 900000]
+    return {**doc, "stages": dict(stages[:6]), "incidents": recent[:5],
+            "omitted_stages": len(doc["stages"]) - min(len(stages), 6),
+            "omitted_incidents": len(doc["incidents"]) - min(len(recent), 5)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read local Argus health reports without changing the recorder.")
+    parser.add_argument("--data", type=Path, default=Path.home() / "argus-home" / "data")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--full", action="store_true", help="include every stage and retained incident")
+    mode.add_argument("--history", type=int, help="last N quarter-hour slots, 1 to 96")
+    mode.add_argument("--stage", help="one named stage in the latest snapshot")
+    args = parser.parse_args()
+    if args.history is not None and not 1 <= args.history <= 96:
+        parser.error("history must be between 1 and 96")
+    try:
+        rows, skipped = records(args.data.absolute() / "diagnostics")
+        if not rows:
+            raise ValueError("empty")
+        now = time.time_ns() // 1_000_000
+        doc = rows[-1]
+        age = (now - doc["at_ms"]) // 1000
+        stale = age < -5 or age > 150
+        output = {"schema": SCHEMA, "age_s": age, "fresh": not stale, "skipped_slots": skipped,
+                  "investigate": findings(doc, age)}
+        if args.history:
+            output["history"] = [d for d in rows if now - d["at_ms"] <= 86400000][-args.history:]
+        elif args.stage:
+            if args.stage not in doc["stages"]:
+                print(json.dumps({"schema": SCHEMA, "error": "no_stage_sample"}))
+                return 2
+            output.update(at_ms=doc["at_ms"], started_ms=doc["started_ms"],
+                          stage=args.stage, timing=doc["stages"][args.stage])
+        else:
+            output["report"] = doc if args.full else summary(doc)
+        print(json.dumps(output, separators=(",", ":"), allow_nan=False))
+        return 1 if stale else 0
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, AttributeError):
+        print(json.dumps({"schema": SCHEMA, "error": "no_readable_snapshot"}))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

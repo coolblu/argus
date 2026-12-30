@@ -7,6 +7,7 @@ edition = "2024"
 publish = false
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("archive", "codec-shadow", "ffmpeg"))'] }
 unsafe_code = "forbid"
 unused_must_use = "deny"
 missing_docs = "warn"

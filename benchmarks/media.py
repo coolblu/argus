@@ -10,8 +10,11 @@ import subprocess as sp
 import tempfile
 import time
 
+from reference import require_hosted
+
+require_hosted()
 ROOT = Path(__file__).resolve().parents[1]
-RECORDER = ROOT / 'target/release/argus-recorder'
+RECORDER = Path(os.environ.get("ARGUS_RECORDER", ROOT / "target/reference/release/argus-recorder"))
 FF = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror']
 PROFILES = {
     'sd': ('640x360', 'libx264', 10, '800k'),

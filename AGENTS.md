@@ -22,6 +22,13 @@ and privacy rules apply to every change in this repository.
 - Keep tests offline and deterministic. Never use private camera networks,
   real credentials or patient data in cloud work. Leave alarms and recorders alone.
 
+## Home recorder triage
+
+When authorized to inspect a recorder, start with the read-only
+[agent diagnostics](docs/observability.md). Check freshness, stage sample
+counts and resource scope. A successful request does not prove recorded
+coverage. Keep reports private and separate inspection from remediation.
+
 ## Before finishing
 
 - Run the affected crate's tests and `./scripts/check`. Review all changed and

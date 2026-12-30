@@ -1,0 +1,30 @@
+[Unit]
+Description=Argus private recording volume request
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/argus-drives
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+PrivateMounts=yes
+MountFlags=slave
+TemporaryFileSystem=/run/argus-volume:mode=0700,size=1M,nodev,nosuid,noexec
+ProtectHome=read-only
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+RuntimeMaxSec=42
+TimeoutStopSec=2
+TasksMax=8
+LimitCORE=0
+MemoryMax=96M

@@ -1,97 +1,146 @@
 # Testing and continuous integration
 
-Use [`./scripts/check`](../scripts/check) for development and
-[`./scripts/ci`](../scripts/ci) for a full offline run. Both run on
-demand. Neither script deploys to a recorder.
-
-[Local checks](#local-checks) · [Build VM](#prepare-the-build-vm) ·
-[Offline tests](#isolate-and-test) · [Packaging](#build-and-verify-the-debian-package)
+The [Linux workflow](../.github/workflows/linux.yml) has independent
+native and reference jobs. Both run for public repository pull requests,
+pushes to main and manual dispatches on standard GitHub-hosted runners.
+The jobs use read-only repository permissions, discard checkout credentials
+and run project code as an unprivileged user in a Debian container. They
+use synthetic data and never deploy, contact equipment or join a tailnet.
 
 ## Local checks
 
-Install the [build prerequisites](getting-started.md#prerequisites). The
-test suite also needs FFmpeg with `libx265` to generate HEVC fixtures.
-Run the standard checks from the repository root.
+Start with the [build prerequisites](getting-started.md#prerequisites).
+Fetch only the native workspace dependencies before isolating the build.
 
 ```sh
+cargo fetch --locked
+export CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
 ./scripts/check
+sh scripts/check-home
+python3 -I -B benchmarks/test_host.py -v
 ```
 
-Rustup installs the pinned compiler, rustfmt and Clippy on first use.
-For a focused run, use `cargo test -p argus-recorder` or
-`cargo test -p argus-timeline`. The [recorder tests](../crates/argus-recorder/tests/recording.rs)
-use FFmpeg and FFprobe without a display or a camera. They compare decoded
-pictures with an uninterrupted source and exercise corruption, collisions
-and process termination.
+The standard check formats both source trees, checks the native lock and
+connector policy, runs Clippy and tests for all native workspace features,
+and builds documentation with warnings denied. The default recorder
+uses `native-archive`. That reader verifies supported indexed video.
+`native-fragment` keeps just the fragment reader. Neither feature enables
+the legacy FFmpeg recorder.
 
-The full job also checks the lockfile against RustSec and runs commissioning,
-loopback RTSP and [vision tests](../benchmarks/methodology.md#vision-tests) without
-model weights. Give concurrent jobs separate checkouts or `CARGO_TARGET_DIR`
-values so different feature builds cannot replace one another's test binaries.
+[Home checks](../scripts/check-home) build both variants and a tuned
+Home pair under a separate target directory. A small synthetic H.264
+stream exercises actual preview, recording, interruption, replay and a
+malformed verification response. Other cases cover independent viewers,
+device registration, discovery policy, diagnostic reports and provider
+fixtures. Storage cases exercise first setup, pause and live viewing,
+a mid-recording change, a detached or read-only folder, stale settings,
+cross-volume playback, quota and journal recovery. Recommended limits
+use one filesystem at a time, include pending space from other locations
+and change with the destination in a single shared revision. The upgrade case
+opens the earlier catalog layout and checks playback, pending cleanup
+and deletion after selecting a new destination. Drive setup tests use
+synthetic inventories and a local Unix socket with a real directory
+descriptor from a separate filesystem. A rejected first connection must
+leave the previous settings intact and reuse the pending identity on retry.
+The tests check that a slow drive
+leaves the app responsive, the selected drive opens first and shutdown
+can interrupt a stalled drive check without clearing the selection.
+A manual folder registration must preserve previously connected drives.
+The media test compares the video and JPEG against files on a second
+filesystem, then verifies playback after reconnecting. Handing back a
+folder on the catalog filesystem must preserve the previous choice,
+including across a restart. Formatting tests replace the system
+utilities and disk reads at their boundary. They verify the new disk
+checks, explicit one-use review, denied access, replay, changed media
+and failed results. No test runs a formatter.
+The test process needs a writable `/dev/shm` distinct from its temporary
+directory. No test mounts a disk or needs root. These tests use disposable
+folders and synthetic video. Check actual mount and service permissions
+separately before relying on a deployment. The lab does
+not send multicast packets. The [connector
+test](../crates/argus-home/tests/connector.py) simulates the Home Assistant
+boundary. It neither installs a vendor integration nor authenticates
+to a real account.
+
+The native CI job also checks for FFmpeg tools and Debian libraries on
+the build image and assembles the native package. [Dependency
+checks](../scripts/check-native) reject known media packages in the native
+lock, direct FFmpeg references in the connector sources, new unreviewed
+component requirements, unexpected runtime linkage and extra package
+contents. They cannot certify unrelated software on other devices.
+
+### Verify a mapped connector
+
+For the optional connector, also check the two mount paths from
+[administrator setup](home-connections.md#administrator-setup) in an
+isolated Linux test environment. Use a fresh private test directory
+`/work`. Bind its empty, mode 0700 `connections` subdirectory at
+`/config/argus` in the test namespace. Keep both paths writable by the
+same test user. Run from the source root with the test binaries in
+`/app`. Use synthetic data only.
+
+```sh
+python3 -I -B - <<'PY'
+import asyncio
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path("crates/argus-home/tests").resolve()))
+from acceptance import App
+from connector import exercise
+
+root = Path("/work")
+connector = Path("/config/argus")
+assert list(root.iterdir()) == [root / "connections"]
+assert connector.samefile(root / "connections") and not any(connector.iterdir())
+app = App(Path("/app/argus-home"), root)
+asyncio.run(exercise(app, connector))
+PY
+```
+
+This exercises registration, selected devices, reconfiguration and
+socket removal while each process sees its own directory name.
+
+## Reference comparisons
+
+Only the GitHub-hosted `reference` job installs FFmpeg, FFprobe, encoder
+tools and development headers. It fetches a [separate manifest and
+lock](../benchmarks/reference/Cargo.toml). This manifest reuses the
+original recorder sources for the old transport, muxer, index, recovery
+and viewer tests. The workspace never enables these features, even
+with `--all-features`. The reference build and media commands check
+[GitHub's runner environment](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)
+to prevent accidental local use. These flags are workflow checks,
+not a security boundary.
+
+[Reference checks](../scripts/check-reference) build and test the old
+CLI in a separate target directory, exercise the archive and viewer,
+then build a fresh native pair and compare synthetic codec profiles and
+the extended Home suite against independent media tools. Do not point
+a service at the reference target. Never install reference dependencies
+on the recorder. A local native pass cannot establish reference parity.
 
 ## Prepare the build VM
 
-Use a disposable Linux VM with no access to cameras, the management
-network, private recordings or deployment credentials. The release checks
-below use Debian 13 x86-64 as a reference environment for the optional
-package. See [Linux prerequisites](getting-started.md#prerequisites) for
-other distributions.
-
-Leave room for build products and fixtures above the recorder's 512 MiB
-free-space reserve on the temporary filesystem. Below that reserve the
-recorder waits before connecting, which can look like a test timeout.
-
-Install `build-essential git ca-certificates pkg-config libclang-dev
-libavformat-dev libavcodec-dev libavutil-dev ffmpeg python3-venv` and
-[rustup](https://rustup.rs/). Use an ordinary user. Supply a full commit
-ID from a reviewed revision, independently of the branch name. Run these
-commands in a fresh directory with `REV` set to that ID.
-
-```sh
-set -eu
-git clone --no-checkout https://github.com/coolblu/argus.git source
-cd source
-git checkout --detach "$REV"
-test "$(git rev-parse HEAD)" = "$REV"
-cargo fetch --locked
-cargo install --locked --version 0.23.0 cargo-audit
-export RUSTSEC_DB="$PWD/../advisory-db"
-git clone --depth=1 https://github.com/RustSec/advisory-db.git "$RUSTSEC_DB"
-cargo audit --db "$RUSTSEC_DB" --no-fetch --deny warnings
-python3 -m venv target/vision-test
-target/vision-test/bin/python -m pip install \
-  --only-binary=:all: --require-hashes -r benchmarks/vision-ci.txt
-```
-
-Refresh the tooling, OS security updates and advisory data for each
-release. The check after `cargo fetch` looks for yanks in the cached
-registry. Use a fresh cache and resolve any lookup warnings before
-publishing. The isolated job checks RustSec only. It rejects a dirty
-advisory database or a snapshot older than 90 days.
-RustSec includes some advisories for bundled C libraries. Check SQLite,
-FFmpeg, the Python wheels and the build tools against upstream advisories
-and the Debian security tracker separately. Hash pinning establishes
-the identity of each wheel.
-
-The locked installer for cargo-audit 0.23.0 reported yanked versions of
-`pin-project-lite` (0.2.17) and `serde`, `serde_core` and `serde_derive`
-(1.0.229). These belong to the build tool. The Argus lockfile passed the
-separate advisory and yank checks. Review the build tool independently
-when provisioning the VM and keep it off the recorder.
+Use a clean, disposable Debian 13 amd64 environment without access to
+camera networks, private footage or deployment secrets. Pin the compiler
+and review build scripts before running them. Keep enough free space for
+build products and fixtures above the recorder's 512 MiB reserve.
+For release review, check both lockfiles against current RustSec data,
+review yanks, and check bundled SQLite and the relevant system libraries
+against upstream and Debian advisories. Tool and Python wheel audits are
+separate. The two standard jobs do not perform those release audits.
 
 ## Isolate and test
 
-Disconnect the guest network interface. Keep loopback enabled for the
-test servers. The recorder also needs access to private Unix sockets.
-
-```sh
-export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2
-timeout 30m ./scripts/ci
-```
-
-The job checks RustSec advisories, runs the local checks and tests the
-recorder with and without archive support. The additional suites use
-synthetic fixtures.
+Run local tests with loopback and private Unix sockets available. The
+broader [release harness](../scripts/ci) includes legacy media tests and
+is restricted to GitHub-hosted infrastructure. It is separate from the
+two standard jobs. It requires the native and reference caches, the
+reference toolchain, cargo-audit, a clean advisory checkout at `RUSTSEC_DB`
+updated in the last 90 days and the Python environment pinned by
+[vision-ci.txt](../benchmarks/vision-ci.txt). Run its test phase offline.
+Keep simultaneous jobs in separate target directories.
 
 | Area | What the tests check |
 | --- | --- |
@@ -126,28 +175,21 @@ Unix account or container alone cannot isolate untrusted build scripts.
 
 ## Build and verify the Debian package
 
-Use the same clean Git checkout and Debian compiler, linker, C headers
-and library versions for both builds. Install `dpkg-dev` and `python3`.
-Run `./scripts/package` in each of two independently checked out copies
-of the same revision. Compare the actual bytes with `cmp`. The package
-and SHA-256 sidecar are under `target/packages/`. The version contains
-the source timestamp and abbreviated commit ID. The package manager retains
-the full ID even on minimal installs that exclude documentation. Read it
-with `dpkg-query -W -f='${X-Argus-Revision}\n' argus-recorder`.
+Build a trusted, clean commit twice in separate clean environments with
+matching Debian libraries, headers, compiler, Cargo cache and linker.
+Install the native build prerequisites and `dpkg-dev` in the build
+environment. Run `cargo fetch --locked` then `./scripts/package`.
+Compare both `target/packages/argus-home_*.deb` files with `cmp`.
+The source epoch and abbreviated commit identify the version. The
+`X-Argus-Revision` control field records the full revision. Different
+toolchains or Debian updates can change binary output.
 
-Archive both the approved package and its predecessor away from the
-recorder. Obtain the expected SHA-256 from a trusted, independent build
-log. A sidecar travelling with a package detects accidental corruption
-but cannot authenticate a replacement. Do not install or distribute a
-binary from a pull request. Keep builds internal pending licensing review.
-Reproducible builds here require the same toolchain and system libraries.
-Different Debian updates can change both generated code and dependencies.
-Follow the [installation guide](debian.md) and the
-[rollback procedure](operations.md#stop-or-replace-a-build).
-Before installing, run the [unprivileged package test](debian.md#install-a-reviewed-build)
-against the extracted recorder. This catches missing runtime libraries
-and exercises actual synthetic recording and playable MP4s without a camera.
-Repeat the guest boot and fault tests for changes to systemd units, account
-policy, package scripts, storage or shutdown handling.
+Keep an independently authenticated digest, the approved package and its
+predecessor off the recorder. The adjacent checksum detects corruption
+but does not authenticate a replacement. The workflow's package check
+is an assembly test, not a release. Never deploy pull-request artifacts.
+Run the [extracted package tests](debian.md#install-a-reviewed-build)
+before an approved installation. Repeat relevant boot and fault tests
+for changes to units, storage or shutdown handling.
 
 [All guides](README.md) · [Contribution rules](../CONTRIBUTING.md) · [Debian installation](debian.md)

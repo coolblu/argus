@@ -2,6 +2,7 @@
 set -eu
 
 cd "$(dirname "$0")/.."
+python3 -I -B benchmarks/reference/__init__.py
 export CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 
@@ -17,14 +18,11 @@ git -C "$db" log -1 --format='RustSec %H %cs'
 cargo audit --db "$db" --no-fetch --no-yanked --deny warnings
 ./scripts/check
 cargo test --locked -p argus-recorder
+sh scripts/check-home
+sh scripts/check-reference
 python=${PYTHON:-target/vision-test/bin/python}
 "$python" -B benchmarks/test_host.py -v
-cargo build --locked -p argus-recorder --features archive
-export ARGUS_RECORDER="${CARGO_TARGET_DIR:-target}/debug/argus-recorder"
-smoke=$(mktemp -d)
-trap 'rm -rf "$smoke"' EXIT
-./scripts/smoke "$ARGUS_RECORDER" "$smoke/recordings"
-"$python" -B benchmarks/test_viewer.py "$smoke/recordings"
+export ARGUS_RECORDER="${CARGO_TARGET_DIR:-target}/reference/debug/argus-recorder"
 "$python" -B benchmarks/test_ingest.py -v
 "$python" -B benchmarks/test_source.py -v
 cargo build --locked -p argus-ingest --features rtsp

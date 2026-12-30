@@ -1,4 +1,5 @@
 /target/
+/benchmarks/reference/target/
 __pycache__/
 *.py[cod]
 .venv/

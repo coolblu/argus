@@ -32,26 +32,27 @@ builds. Camera counts in the reports describe test loads.
 | Topic | Reports |
 | --- | --- |
 | Verification | [Scheduling and publication](recorder.md) · [Coverage checks](recording-costs.md) · [Fragmented MP4](archive.md) |
-| Rust decoding | [Archive packets](packet-reader.md) · [Decoder trials](native-decoding.md) · [Picture reconstruction](reconstruction.md) · [Parallel H.264](adaptive-decoding.md) |
+| Rust decoding | [Shadow export](codec-shadow.md) · [Archive packets](packet-reader.md) · [Decoder trials](native-decoding.md) · [Picture reconstruction](reconstruction.md) · [Parallel H.264](adaptive-decoding.md) |
 | FFmpeg | [Buffer reuse and SIMD](decoder-costs.md) · [Compact build](compact.md) |
 | Design studies | [Architecture](architecture.md) · [Stream copy](results.md) · [Segment length](optimization.md) · [Continuous recording](continuous.md) |
 
 ## Setup
 
-Start with the [Linux build tools](../docs/getting-started.md#prerequisites),
-Python 3.11 or later and FFmpeg with `libx264`. Add `libx265` for HEVC tests. The memory sampler reads
-`/proc/*/smaps_rollup`. Use a local filesystem and an idle machine.
-The benchmark looks for the release binary under `target/` and writes
-temporary video there.
+Use the [native checks](../docs/ci.md#local-checks) for local
+verification. The historical archive, viewer and FFmpeg measurements in
+this directory describe the original implementation. Commands that
+depend on FFmpeg or the older recorder apply only in [GitHub-hosted
+reference CI](../docs/ci.md#reference-comparisons). Keep synthetic media
+and reference artifacts separate from the Home package.
 
-From the repository root, compare three ways to record four seconds of
-synthetic 1080p H.264 at 10 frames per second.
+For example, the hosted media experiment compares three ways to record
+four seconds of synthetic 1080p H.264 at 10 frames per second. With the
+reference cache prepared, the commands in that job are
 
 ```sh
-cargo build --release --locked \
-  -p argus-recorder --features archive --target-dir target
-python3 -B benchmarks/media.py \
-  --profile hd --counts 1 --seconds 4
+cargo build --release --locked --manifest-path benchmarks/reference/Cargo.toml \
+  --features archive --target-dir target/reference
+python3 -B benchmarks/media.py --profile hd --counts 1 --seconds 4
 ```
 
 Expect three JSON lines. Each must report **40 frames**. The benchmark
