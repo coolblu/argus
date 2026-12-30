@@ -1,3 +1,5 @@
+pub(super) mod ring;
+
 use crate::{
     fault::{Fault, Result},
     library,
@@ -277,6 +279,10 @@ impl Group {
         }
         let time = f.timestamp().timestamp();
         let data = Bytes::from(f.into_data());
+        self.push(time, key, data)
+    }
+
+    fn push(&mut self, time: i64, key: bool, data: Bytes) -> Result<()> {
         self.bytes += data.len();
         if data.len() > MAX_FRAME || self.bytes > 60 * 1024 * 1024 || self.frames.len() >= 1800 {
             return Err(Fault("size"));
@@ -287,14 +293,24 @@ impl Group {
 }
 
 async fn receive(
+    service: &Service,
     raw: &str,
-    lab: bool,
     limit: Option<Duration>,
     mut stop: watch::Receiver<bool>,
     tx: mpsc::Sender<Pending>,
     preview: bool,
 ) -> Result<()> {
-    let (url, creds) = endpoint(raw, lab)?;
+    if raw.starts_with("ring:") {
+        return Box::pin(service.ring.receive(
+            raw,
+            limit.ok_or(Fault("limit"))?,
+            stop,
+            tx,
+            preview,
+        ))
+        .await;
+    }
+    let (url, creds) = endpoint(raw, service.access.laboratory())?;
     let group = Arc::new(SessionGroup::default());
     let capture = async {
         let opening = observe::start("connect");
@@ -354,10 +370,10 @@ async fn receive(
     result
 }
 
-pub(super) async fn sample(raw: &str, lab: bool) -> Result<(Movie, bool)> {
+pub(super) async fn sample(service: &Service, raw: &str) -> Result<(Movie, bool)> {
     let (_guard, stop) = watch::channel(false);
     let (tx, mut rx) = mpsc::channel(1);
-    let ended = match receive(raw, lab, Some(Duration::from_secs(18)), stop, tx, true).await {
+    let ended = match receive(service, raw, Some(Duration::from_secs(18)), stop, tx, true).await {
         Ok(()) => false,
         Err(Fault("stream" | "timeout")) if !rx.is_empty() => true,
         Err(error) => return Err(error),
@@ -499,6 +515,18 @@ impl Jobs {
     }
 }
 impl Service {
+    fn validate_capture(&self, brand: &str, method: &str, raw: &str, setting: &str) -> Result<()> {
+        if method == "files" {
+            return Err(LINK);
+        }
+        if brand == "ring" && method == "ringLive" && raw.starts_with("ring:") {
+            self.ring.connected()?;
+        } else {
+            validate(brand, method, raw, self.access.laboratory())?;
+        }
+        mode(brand, method, setting)
+    }
+
     pub(super) fn start(
         self: &Arc<Self>,
         id: i64,
@@ -531,11 +559,7 @@ impl Service {
             return Err(Fault("busy"));
         }
         let (brand, method, raw, setting) = self.library.source(id)?;
-        if method == "files" {
-            return Err(LINK);
-        }
-        validate(&brand, &method, &raw, self.access.laboratory())?;
-        mode(&brand, &method, &setting)?;
+        self.validate_capture(&brand, &method, &raw, &setting)?;
         let limit = duration(&brand, &setting, seconds)?;
         let began = library::now();
         if jobs.get(&id).is_some_and(|j| j.state.retry_after > began) {
@@ -667,7 +691,7 @@ impl Service {
         stop: watch::Receiver<bool>,
     ) -> Result<()> {
         let (tx, mut rx) = mpsc::channel(3);
-        let read = receive(raw, self.access.laboratory(), limit, stop, tx, false);
+        let read = receive(self, raw, limit, stop, tx, false);
         let store = async {
             let policy = self
                 .jobs

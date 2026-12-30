@@ -11,7 +11,7 @@ const read = name => fs.readFileSync(path.join(home, name), "utf8")
 const pageHtml = read("index.html").replace('<template id="illustrations"></template>', read("art.svg"))
 const types = { ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" }
 
-async function open(browser, errors, init) {
+async function open(browser, errors, init, ring = null) {
   const page = await browser.newPage({
     viewport: { width: 360, height: 800 }, colorScheme: "light", locale: "en-US",
     reducedMotion: "reduce", serviceWorkers: "block", isMobile: true, hasTouch: true,
@@ -26,7 +26,7 @@ async function open(browser, errors, init) {
     if (url.origin === origin && request.method() === "GET") {
       if (name === "/") return route.fulfill({ contentType: "text/html", body: pageHtml })
       if (name === "/api/home") return route.fulfill({ json: {
-        cameras: [], jobs: {}, storage: { state: "paused" }, destination: { choices: 0 },
+        ring, cameras: [], jobs: {}, storage: { state: "paused" }, destination: { choices: 0 },
       } })
       if (name.startsWith("/api/clips/")) {
         return route.fulfill({ json: { clips: [], more: false } })
@@ -125,4 +125,148 @@ test("Home keeps appearance local and usable across themes", async t => {
   await page.getByRole("heading", { name: "No recordings yet" }).waitFor()
   assert.equal(await add.count(), 1)
   assert.deepEqual(errors, [])
+})
+
+test("An empty local search offers Ring without treating it as a discovered device", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
+  t.after(() => browser.close())
+  const errors = []
+  const page = await open(browser, errors)
+  let searches = 0
+  await page.route(origin + "/api/setup/discover", route => {
+    searches++
+    return route.fulfill({ json: { cameras: [], partial: false } })
+  })
+  await page.getByRole("button", { name: "Find cameras", exact: true }).click()
+  const dialog = page.getByRole("dialog")
+  await dialog.getByRole("button", { name: "Find again", exact: true }).waitFor()
+  const ring = dialog.getByRole("button", { name: "Ring", exact: true })
+  assert.equal(await ring.count(), 1, "Choose Ring directly after an empty search")
+  await ring.click()
+  await dialog.getByRole("heading", { name: "Ring", exact: true }).waitFor()
+  assert.equal(searches, 1)
+  assert.deepEqual(errors, [])
+})
+
+test("Only a selected, previewed Ring camera is added to the household", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
+  t.after(() => browser.close())
+  const errors = []
+  const ring = { phase: "off", revision: "start", remembered: false }
+  const page = await open(browser, errors, null, ring)
+  const dialog = page.getByRole("dialog")
+  const actions = []
+  let added
+  const marker = require("node:crypto").randomUUID()
+  const choices = [{name:"Porch",source:"ring:first"},{name:"<b>Other</b>",source:"ring:other"}]
+  await page.route(origin + "/api/ring", async route => {
+    const req = route.request()
+    const data = req.postDataJSON()
+    actions.push(data.action)
+    if (req.method() !== "POST" || req.headers()["x-argus"] !== "1" || data.revision !== ring.revision) errors.push("Wrong request")
+    if (data.action === "connect") {
+      if (data.login.password !== marker || data.login.remember !== false) errors.push("Wrong sign-in preference")
+      if (!data.login.code) {
+        ring.revision = "second"
+        return route.fulfill({ json: { verify:true, revision:ring.revision } })
+      }
+      if (data.login.code.length !== 6) errors.push("Missing verification")
+      Object.assign(ring,{phase:"ready",revision:"shown"})
+    } else if (data.action === "disconnect") {
+      Object.assign(ring,{phase:"off",revision:"end"})
+    }
+    return route.fulfill({ json: {status:ring,cameras:choices} })
+  })
+  await page.route(origin + "/api/setup/preview", route => {
+    const data = route.request().postDataJSON()
+    if (data.method !== "ringLive" || data.source !== "shown/ring:first" || data.brand !== "ring" || !data.sample) errors.push("Wrong camera preview")
+    actions.push("preview")
+    return route.fulfill({
+      body:fs.readFileSync(path.join(web,"icon.svg")),contentType:"image/svg+xml",
+      headers:{"x-width":"640","x-height":"360","x-codec":"h264","x-frames":"15","x-duration":"90000"},
+    })
+  })
+  await page.route(origin + "/api/cameras", route => {
+    added = route.request().postDataJSON()
+    actions.push("add")
+    return route.fulfill({json:{id:1}})
+  })
+  const choose = () => page.getByRole("button",{name:"Ring",exact:true}).click()
+  await choose()
+  await dialog.getByRole("button",{name:/Connect Ring/}).click()
+  assert.deepEqual(actions,[])
+  assert.equal(await dialog.getByLabel("Stay connected",{exact:true}).isChecked(),false)
+  await dialog.getByLabel("Ring email").fill("camera@example.invalid")
+  await dialog.getByLabel("Ring password").fill(marker)
+  await dialog.getByRole("button",{name:"Sign in",exact:true}).click()
+  await dialog.getByLabel("Verification code").fill("0".repeat(6))
+  await dialog.getByRole("button",{name:"Verify",exact:true}).click()
+  const porch = dialog.getByRole("button",{name:/Porch/})
+  await porch.waitFor()
+  assert.equal(await dialog.locator("input[type=password], b").count(),0)
+  assert.deepEqual(actions,["connect","connect"])
+  await porch.click()
+  await dialog.locator("#confirm").waitFor()
+  assert.equal(added,undefined)
+  assert.equal(await dialog.locator("#name").inputValue(),"Porch")
+  await dialog.locator("#confirm button").click()
+  await dialog.waitFor({state:"hidden"})
+  assert.deepEqual(added,{name:"Porch",brand:"ring",method:"ringLive",source:"shown/ring:first",mode:"",device:null})
+  assert.deepEqual(actions,["connect","connect","preview","add"])
+  const local = await page.evaluate(() => JSON.stringify([location.href,localStorage,sessionStorage,document.body.innerHTML]))
+  assert.equal(local.includes(marker) || local.includes("camera@example.invalid"),false)
+  await choose()
+  await dialog.getByRole("button",{name:"Disconnect Ring",exact:true}).click()
+  assert.equal(actions.includes("disconnect"),false)
+  await dialog.getByRole("button",{name:"Disconnect",exact:true}).click()
+  await dialog.getByRole("button",{name:/Connect Ring/}).waitFor()
+  assert.equal(actions.at(-1),"disconnect")
+  assert.deepEqual(errors,[])
+})
+
+test("Ring keeps account setup private and leaves existing bridges available", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
+  t.after(() => browser.close())
+  const errors = []
+  const page = await open(browser,errors)
+  await page.getByRole("button",{name:"Ring",exact:true}).click()
+  const panel = page.getByRole("dialog")
+  await panel.getByText(/recorder owner connects Ring/).waitFor()
+  assert.equal(await panel.locator("input[type=password]").count(),0)
+  await panel.getByRole("button",{name:/Wired Doorbell Plus/}).click()
+  await panel.getByRole("button",{name:/Use an existing bridge/}).waitFor()
+  assert.deepEqual(errors,[])
+})
+
+test("Closing a Ring challenge clears the form and does not retry a refused connection", async t => {
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM})
+  t.after(() => browser.close())
+  const errors = []
+  const ring = {phase:"off",revision:"before",remembered:false}
+  const page = await open(browser,errors,null,ring)
+  const panel = page.getByRole("dialog")
+  const marker = require("node:crypto").randomUUID()
+  let submitted = 0
+  await page.route(origin+"/api/ring",route=>{
+    submitted++
+    if (submitted===1) return route.fulfill({json:{revision:"after",verify:true}})
+    return route.fulfill({status:422,json:{error:"ring_blocked"}})
+  })
+  await page.getByRole("button",{name:"Ring",exact:true}).click()
+  async function submit() {
+    await panel.getByRole("button",{name:/Connect Ring/}).click()
+    assert.equal((await panel.getByLabel("Ring password").inputValue()).length,0)
+    await panel.getByLabel("Ring email").fill("test@example.invalid")
+    await panel.getByLabel("Ring password").fill(marker)
+    await panel.getByRole("button",{name:"Sign in",exact:true}).click()
+  }
+  await submit()
+  await panel.getByLabel("Verification code").waitFor()
+  await panel.getByRole("button",{name:"Back"}).click()
+  assert.equal(await panel.locator("input").count(),0)
+  await submit()
+  await panel.getByText(/Ring declined/).waitFor()
+  assert.equal((await panel.getByLabel("Ring password").inputValue()).length,0)
+  assert.equal(submitted,2)
+  assert.deepEqual(errors,[])
 })

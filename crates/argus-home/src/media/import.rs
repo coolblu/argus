@@ -108,15 +108,6 @@ impl Format {
         };
         let width = u16::from_be_bytes(get(item.body, 24)?);
         let height = u16::from_be_bytes(get(item.body, 26)?);
-        if width == 0
-            || height == 0
-            || width > 4096
-            || height > 2160
-            || width % 2 != 0
-            || height % 2 != 0
-        {
-            return Err(Fault("dimensions"));
-        }
         let extra = boxes(item.body.get(78..).ok_or(BAD)?)?;
         let raw = one(&extra, *config)?;
         if find(&extra, *b"sinf")?.is_some()
@@ -127,13 +118,7 @@ impl Format {
         {
             return Err(BAD);
         }
-        Ok(Self {
-            width,
-            height,
-            codec,
-            config: raw.to_vec(),
-            matrix: super::IDENTITY,
-        })
+        Self::video(width, height, codec, raw.to_vec())
     }
 }
 

@@ -122,6 +122,47 @@ impl Movie {
 }
 
 impl Format {
+    pub(super) fn h264(sps: &[u8], pps: &[u8]) -> Result<Self> {
+        use h264_reader::{
+            nal::sps::SeqParameterSet,
+            rbsp::{BitReader, decode_nal},
+        };
+        if sps.len() < 4 || sps[0] & 0x9f != 7 || pps.len() < 2 || pps[0] & 0x9f != 8 {
+            return Err(BAD);
+        }
+        let sps_len = u16::try_from(sps.len())?;
+        let pps_len = u16::try_from(pps.len())?;
+        let bits = decode_nal(sps).map_err(|_| BAD)?;
+        let parsed = SeqParameterSet::from_bits(BitReader::new(bits.as_ref())).map_err(|_| BAD)?;
+        let (width, height) = parsed.pixel_dimensions().map_err(|_| BAD)?;
+        let mut config = vec![1, sps[1], sps[2], sps[3], 255, 225];
+        config.extend(sps_len.to_be_bytes());
+        config.extend(sps);
+        config.push(1);
+        config.extend(pps_len.to_be_bytes());
+        config.extend(pps);
+        Self::video(width.try_into()?, height.try_into()?, "h264", config)
+    }
+
+    fn video(width: u16, height: u16, codec: &'static str, config: Vec<u8>) -> Result<Self> {
+        if width == 0
+            || height == 0
+            || width > 4096
+            || height > 2160
+            || width % 2 != 0
+            || height % 2 != 0
+        {
+            return Err(Fault("dimensions"));
+        }
+        Ok(Self {
+            width,
+            height,
+            codec,
+            config,
+            matrix: IDENTITY,
+        })
+    }
+
     pub(super) fn mime(&self) -> String {
         if self.codec == "h264" {
             format!(

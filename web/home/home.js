@@ -178,9 +178,9 @@ async function request(url, body, method = body === undefined ? "GET" : "POST", 
   if (method === "GET" && AbortSignal.timeout) opts.signal = AbortSignal.timeout(10000)
   const r = await fetch(url, opts)
   if (r.status === 403) {
-    if (url.startsWith("/api/storage/drives") && r.headers.get("content-type")?.includes("application/json")) {
+    if (r.headers.get("content-type")?.includes("application/json")) {
       const problem = await r.json()
-      if (problem.error === "drive_owner") throw Error(problem.error)
+      if (problem.error === "drive_owner" || problem.error === "ring_owner") throw Error(problem.error)
     }
     throw expired()
   }
@@ -971,10 +971,10 @@ function testButton(brand) {
     <button id="test" class="btn primary">${icon("video")}<span>${t.testStream}</span></button>`
 }
 
-function probe(brand, method, source, current, back, selectedName, mode = "", plan = null) {
+function probe(brand, method, source, current, back, selectedName, mode = "", plan = null, trigger = null) {
   task(async () => {
     if (brand === "ring" && /_event(?:\?|$)/i.test(source)) throw Error("ring")
-    const button = $("#test")
+    const button = trigger || $("#test")
     const before = button.innerHTML
     button.innerHTML = `<span class="spinner"></span>${t.testWorking}`
     const body = JSON.stringify({ brand, method, source, sample: true })
@@ -1003,7 +1003,7 @@ function probe(brand, method, source, current, back, selectedName, mode = "", pl
       const width = Number(r.headers.get("x-width"))
       const height = Number(r.headers.get("x-height"))
       const codec = r.headers.get("x-codec") === "hevc" ? "HEVC" : "H.264"
-      const description = method === "bridge" ? t.confirmHintBridge : t.confirmHint
+      const description = method === "ringLive" ? t.confirmRing : method === "bridge" ? t.confirmHintBridge : t.confirmHint
       const name = current?.name || plan?.profile.name || selectedName || suggestion(brand)
       dialog(t.confirmCamera, `<div class="screen">
         <video id="sample" playsinline muted loop autoplay controls hidden></video>
@@ -1785,7 +1785,7 @@ function setAdmin() {
 }
 
 function context(root) {
-  return { root, t, language, h, icon, device, size, stamp, brandName, request, dialog, close, task, refresh,
+  return { root, t, language, h, icon, device, size, stamp, brandName, choices, request, dialog, close, task, refresh,
     setup, probe, testButton, showNotice, getHome: () => home, getShared: () => shared, adminSwitch, expired, showError,
     onLeave: fn => { clean = fn }, add: actions.add, manage,
     linkStatus: () => linkIssue ? "offline" : home?.linked ? "ready" : "missing",
@@ -1990,7 +1990,11 @@ const actions = {
     manage(id)
   },
   manage,
-  edit: id => setup(camera(id).brand, camera(id)),
+  edit: id => {
+    const current = camera(id)
+    if (current.brand === "ring" && home.ring) return toolsForDevice("ringSettings",current)
+    setup(current.brand,current)
+  },
   remove: id => confirmation(t.remove, t.removeConfirm, camera(id).name, endpoint(id), () => manage(id)),
   quota,
   locations,
@@ -2045,6 +2049,11 @@ function openLink() {
   const m = location.hash.match(/^#add\/(eufy|vivint|nest|ring|other)(?:\/([A-Za-z]{1,12}))?$/)
   if (!m) return false
   history.replaceState(null, "", "#cameras")
+  if (m[1] === "ring" && !m[2] && home.ring) {
+    remember()
+    toolsForDevice("connect","ring")
+    return true
+  }
   remember([m[1], ...stepPath(m[2])])
   resumeSetup()
   if (!panel.open) setup(m[1])

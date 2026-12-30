@@ -38,6 +38,7 @@ pub(super) struct Service {
     pub(super) access: Access,
     pub(super) library: Arc<Library>,
     pub(super) jobs: Jobs,
+    pub(super) ring: camera::ring::Connection,
     pub(super) monitor: observe::Monitor,
     reader: PathBuf,
     link: linked::Connection,
@@ -59,6 +60,20 @@ impl Drop for StorageTask<'_> {
 }
 
 impl Service {
+    fn camera_source<'s>(
+        &self,
+        viewer: Viewer,
+        brand: &str,
+        method: &str,
+        source: &'s str,
+    ) -> Result<&'s str> {
+        if brand == "ring" && method == "ringLive" {
+            return self.ring.selection(viewer, source);
+        }
+        camera::validate(brand, method, source, self.access.laboratory())?;
+        Ok(source)
+    }
+
     fn start_storage(&self, action: &'static str) -> Result<StorageTask<'_>> {
         let mut active = self.storage_task.lock().map_err(|_| Fault("busy"))?;
         if active.is_some() {
@@ -91,6 +106,7 @@ impl Service {
         let access = Access::load(root)?;
         Ok(Self {
             link: linked::Connection::new(root, &access),
+            ring: camera::ring::Connection::new(root, access.laboratory()),
             library: Arc::new(
                 Library::open(root, access.laboratory()).map_err(|e| io::Error::other(e.0))?,
             ),
@@ -182,8 +198,11 @@ async fn guard(
     next: Next,
 ) -> Response {
     let gate = observe::start("access");
-    let fresh = req.method() == axum::http::Method::POST
-        && req.uri().path().starts_with("/api/storage/drives");
+    let path = req.uri().path();
+    let fresh = (req.method() == axum::http::Method::POST
+        && (path.starts_with("/api/storage/drives")
+            || matches!(path, "/api/ring" | "/api/setup/preview" | "/api/cameras")))
+        || (req.method() == axum::http::Method::PATCH && path.starts_with("/api/cameras/"));
     let Some(viewer) = s
         .access
         .viewer(peer, req.headers(), req.method(), fresh)
@@ -200,6 +219,7 @@ async fn guard(
     gate.end(None, 0);
     let route = match req.uri().path() {
         "/api/home" => "home",
+        "/api/ring" => "ring_setup",
         "/api/setup/preview" => "preview",
         "/api/setup/streams" => "bridge",
         "/api/setup/discover" => "discovery",
@@ -274,7 +294,7 @@ async fn overview(
 ) -> Result<Json<Value>> {
     let (cameras, storage, destination) = s.library.list()?;
     Ok(Json(
-        json!({"cameras":cameras,"storage":storage,"destination":destination,"storage_task":s.storage_task()?,"drive_setup":s.library.drive_setup(viewer),"jobs":s.jobs.states()?,"now":library::now(),"lab":s.access.laboratory(),"linked":s.link.present(),"all_serve_users":s.access.allow_all_serve_users}),
+        json!({"cameras":cameras,"ring":s.ring.overview(viewer),"storage":storage,"destination":destination,"storage_task":s.storage_task()?,"drive_setup":s.library.drive_setup(viewer),"jobs":s.jobs.states()?,"now":library::now(),"lab":s.access.laboratory(),"linked":s.link.present(),"all_serve_users":s.access.allow_all_serve_users}),
     ))
 }
 
@@ -330,31 +350,50 @@ fn parse<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T> {
     serde_json::from_slice(b).map_err(|_| Fault("input"))
 }
 
-async fn add(State(s): State<App>, body: Bytes) -> Result<Json<Value>> {
+async fn ring(
+    State(s): State<App>,
+    Extension(viewer): Extension<Viewer>,
+    body: Bytes,
+) -> Result<Json<Value>> {
+    if viewer != Viewer::Owner || s.access.laboratory() {
+        return Err(Fault("ring_owner"));
+    }
+    Ok(Json(s.ring.manage(viewer, parse(&body)?).await?))
+}
+
+async fn add(
+    State(s): State<App>,
+    Extension(viewer): Extension<Viewer>,
+    body: Bytes,
+) -> Result<Json<Value>> {
     let c: NewCamera = parse(&body)?;
-    camera::validate(&c.brand, &c.method, &c.source, s.access.laboratory())?;
+    let source = s.camera_source(viewer, &c.brand, &c.method, &c.source)?;
     camera::mode(&c.brand, &c.method, &c.mode)?;
     let id = s.library.add(
         camera::name(&c.name)?,
         &c.brand,
         &c.method,
-        &c.source,
+        source,
         &c.mode,
         c.device.as_ref(),
     )?;
     Ok(Json(json!({"id":id})))
 }
 
-async fn change(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<StatusCode> {
+async fn change(
+    State(s): State<App>,
+    Extension(viewer): Extension<Viewer>,
+    Id(id): Id<i64>,
+    body: Bytes,
+) -> Result<StatusCode> {
     let c: Update = parse(&body)?;
     let name = camera::name(&c.name)?;
     if let Some(method) = c.method {
         let (brand, _, _, _) = s.library.source(id)?;
         camera::mode(&brand, &method, &c.mode)?;
-        camera::validate(&brand, &method, &c.source, s.access.laboratory())?;
+        let source = s.camera_source(viewer, &brand, &method, &c.source)?;
         s.jobs.idle(id, || {
-            s.library
-                .change(id, name, Some((&method, &c.source, &c.mode)))
+            s.library.change(id, name, Some((&method, source, &c.mode)))
         })?;
     } else {
         if !c.source.is_empty() || !c.mode.is_empty() {
@@ -591,6 +630,7 @@ pub(super) fn routes(service: App) -> Router {
         .route("/icon.svg", get(delivery::icon))
         .route("/touch.png", get(delivery::touch))
         .route("/api/home", get(overview))
+        .route("/api/ring", post(ring).layer(DefaultBodyLimit::max(8192)))
         .route("/api/connections", get(linked::list))
         .route(
             "/api/connections/view",

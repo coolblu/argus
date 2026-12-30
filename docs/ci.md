@@ -32,7 +32,9 @@ on a development machine with the Playwright JavaScript package and its
 Chromium browser. Set `CHROMIUM` to use another local Chromium executable.
 The browser loads the actual Home assets with synthetic API responses.
 Every request is intercepted. The test checks appearance, legibility,
-local preferences and empty-library actions without contacting a recorder.
+local preferences, empty discovery and the Ring setup flow without
+contacting a recorder. The Rust tests simulate the provider and a WebRTC
+sender locally. No real account or camera belongs in CI.
 Playwright (Apache-2.0) and Node are optional test tools. Neither is
 needed to build or run Home.
 

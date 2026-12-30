@@ -1,7 +1,7 @@
 # Camera compatibility
 
 [Argus Home](home.md) offers guided eufy, Vivint, Ring and Nest setup
-for existing local RTSP feeds, finished exports and an optional
+for local RTSP feeds, finished exports, optional [Ring Live View](home.md#connect-ring) and a lab
 [Home Assistant connection](home-connections.md). Home can list selected
 devices and request receive-only WebRTC views. A provider offer or a
 registered device alone cannot establish video compatibility. Check the
@@ -16,14 +16,14 @@ that sends motion alerts may expose neither a live stream nor a recording.
 | [IP camera](#standards-based-ip-cameras) | Accept MPEG-TS, complete H.264 or HEVC pictures, or ordered H.264 RTP from a local producer. | Codec, timestamps, keyframes and stream access. |
 | [Vivint](#vivint) | The experimental RTSP reader can select a direct endpoint from a supported camera record. | Direct access, panel permissions and concurrent recording. |
 | [eufy](#eufy) | The experimental reader can open a short session on a supported, already published endpoint. | Camera or station ownership, power use and clip availability. |
-| [Ring](#ring) | Home accepts clips and bridged feeds. The optional connector filters out history entities. | Account eligibility, webhook delivery, WebRTC sessions and clip rights. |
+| [Ring](#ring) | Home also accepts clips and bridged feeds. Native Ring setup requests video on demand. | Account eligibility, webhook delivery, WebRTC sessions and clip rights. |
 | [Google Nest](#google-nest) | Home accepts clips and bridged feeds. The optional connector supports requesting the Nest WebRTC data channel. | Device Access, stream traits, Pub/Sub events and session expiry. |
 | [Exported MP4](clip-import.md) | Inspect and import a completed clip on its own timeline. | Original file, supported codec and picture timing. |
 
 The [direct reader](direct.md) and [adapter tests](../benchmarks/recording.md#vendor-adapters)
 use synthetic sources. Compatibility with physical cameras and firmware
-still needs device tests. Argus does not sign in to vendor accounts or
-download recordings directly from those services.
+still needs device tests. The optional Ring connection handles sign-in
+on the private recorder. Argus does not download vendor recordings.
 
 ## Test alongside an existing recorder
 
@@ -183,9 +183,18 @@ operation during a vendor outage still need device tests.
 
 ### Ring
 
-Account linking and a public callback make the expected maintenance
-moderate to high. Subscription-free API entitlement, local streaming,
-historical video and talkback are unconfirmed.
+Ring documents [Live View](https://ring.com/support/articles/sjo2f/Using-Live-View)
+for owners and Shared Users without a plan. This does not grant a local
+RTSP feed. The official [developer FAQ](https://developer.amazon.com/docs/ring/developer-faq.html)
+requires an active plan or trial for private apps.
+
+Home offers an experimental [community connection](home.md#connect-ring).
+[Home Assistant](https://www.home-assistant.io/integrations/ring/) and
+[python-ring-doorbell](https://github.com/python-ring-doorbell/python-ring-doorbell)
+provide protocol references. The Rust implementation requests Live View
+only for a chosen camera. Account access, provider eligibility, firmware
+and network compatibility require real-device verification. Synthetic
+tests cover account lifecycle and video reception independently.
 
 Start with Amazon's official examples before considering an unofficial
 client. [Ring API Hello World](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/README.md#L76-L128)

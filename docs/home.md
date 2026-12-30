@@ -2,7 +2,7 @@
 
 Argus Home is a private Linux camera library. Its web app, SQLite
 catalog, video-only MP4 writer and native picture verifier work with
-compatible local RTSP feeds and finished video. Home has its own
+compatible local RTSP feeds, optional Ring Live View and finished video. Home has its own
 library. Keep older recorder archives in their original locations.
 
 ## Start with one camera
@@ -18,7 +18,7 @@ be elsewhere on Tailscale. There is no inventory file to prepare.
    Port 554 is an editable suggestion when only ONVIF was announced.
    Use **Set up another way** for a complete address.
 2. Choose the brand. Select **Shared by a bridge** for a stream supplied
-   by another device. Nest and Ring require this setting. **Test
+   by another device. Nest and Ring RTSP sources require a bridge. **Test
    connection** requests a short video sample only from the selected
    source. Test a battery camera sparingly.
 3. Confirm the picture, name it, and choose **Save camera**. Discovery
@@ -47,7 +47,7 @@ an RTSP feed exists. The brand guides offer these options.
 | eufy | Check the label and lens. On a supported model use [NAS (RTSP)](https://service.eufy.com/article-description/Device-NAS-RTSP-Configuration-Guide) only if already published. T8170 / `SoloCam S340` has a separate bridge path. Solar power alone cannot establish continuous operation. |
 | Vivint | Choose a camera, Smart Hub, door or window, glass break or motion sensor. Keep monitoring and panel settings intact. An IP address cannot establish video access or playback rights. |
 | Google Nest | Confirm Google Home shows a current picture, and check power. An existing bridge must renew [Google’s stream sessions](https://developers.google.com/nest/device-access/traits/device/camera-live-stream). |
-| Ring | Check Live View independently of saved events. With [ring-mqtt](https://github.com/tsightler/ring-mqtt/wiki/Video-Streaming), use `_live`. The `_event` feed plays an earlier recording. |
+| Ring | Try the [optional Ring connection](#connect-ring) for Live View. Check live video independently of saved events. With [ring-mqtt](https://github.com/tsightler/ring-mqtt/wiki/Video-Streaming), use `_live`. The `_event` feed plays an earlier recording. |
 
 Existing saved videos have a separate path under **Recordings**.
 The first successful import creates the chosen camera and its clip
@@ -56,6 +56,47 @@ later without replacing its imported clips.
 
 See the [camera research](camera-research.md) for capability limits.
 No synthetic test certifies a physical camera or firmware version.
+
+### Connect Ring
+
+On a private HTTPS recorder, the owner can open **Cameras → Ring →
+Connect Ring**. Start from **Add camera** if you already have cameras.
+No local search or subscription purchase is part of setup. First confirm
+that [Live View](https://ring.com/support/articles/sjo2f/Using-Live-View)
+works in Ring. A separate Ring Shared User can limit the account's access
+to the cameras you choose.
+
+1. Sign in through your own trusted recorder. Complete Ring verification
+   if prompted. **Stay connected** is off by default.
+2. Choose a camera for a short video-only preview. Check the picture.
+3. Choose **Save camera** to let everyone with Argus access watch and
+   record that camera. Recording requires a separate action and available
+   recording storage. Other camera names stay in the owner's picker.
+
+This experimental community connection uses Ring's cloud. Ring can change
+or decline it. The recorder contacts Ring only for explicit account or
+camera requests. It needs outgoing HTTPS, secure WebSocket signaling and
+UDP to public IPv4 media endpoints. It does not require a public callback,
+a forwarded port, a local bridge or another process. It receives H.264
+video on demand. It has no talkback, doorbell event subscription, motion
+automation, cloud recording retrieval or continuous recording. Keep the
+Ring app for alerts. Use **Other options** for an existing bridge.
+
+The recorder handles sign-in details in memory and never saves your Ring
+password. One account can be linked at a time. Without **Stay connected**,
+restart requires sign-in again. With it, the recorder stores renewable
+Ring access and a device identifier in `data/ring-access.v1.json` with
+mode `0600`. The file has no separate at-rest encryption. The recorder
+user, Linux administrators and anyone with a copy of that file may gain
+account access. Exclude it from backups, support bundles and logs.
+The vendor may authorize broader account rights than Argus uses.
+
+Open **Ring → Disconnect Ring** to end linked views for everyone and remove
+local authorization. Saved camera entries and previous clips remain.
+Reconnecting the same devices restores access to saved entries. Remove
+unwanted entries before reconnecting. To revoke access at Ring, review
+authorized devices in Ring Control Center. Never share sign-in details,
+verification codes or provider responses in bug reports.
 
 ### Already have a bridge?
 
@@ -88,7 +129,9 @@ authentication enabled.
 
 ## A shared household
 
-Every authorized account has the same access to the recorder. Adding a
+Authorized users share the library. The recorder owner alone manages
+the Ring account and chooses its cameras. Drive setup has its own
+[permissions](storage.md). Adding a
 camera, changing storage settings, starting or stopping a recording, and
 deleting footage affect everyone. Pins are local to this browser.
 Search, date filters and **Admin mode** are independent in each tab.
@@ -119,8 +162,8 @@ does not end the recording.
   reported. Complete verified groups can survive a disconnect. Compatible
   groups are combined without crossing a known interruption. Missing video
   remains unknown.
-- Input is one H.264 or HEVC video track. The live reader expects RTP
-  with a 90 kHz video clock over RTSP/TCP. Imports accept supported,
+- Local streams use a single H.264 or HEVC video track with a 90 kHz
+  RTP clock over RTSP/TCP. Ring uses H.264 over WebRTC. Imports accept supported,
   unencrypted, self-contained MP4, M4V and MOV files. Limit each to
   192 MiB, 54,000 pictures, 4 MiB per picture and 4096 × 2160 coded
   dimensions. A batch can contain up to 200 videos. Ring ZIP imports
@@ -302,6 +345,16 @@ Closing the dialog discards its results. The isolated test listener never
 sends discovery traffic. No daemon or additional inbound listener is needed.
 
 ## Dependencies
+
+Ring support uses `str0m` for WebRTC, `h264-reader` for picture dimensions,
+`tokio-rustls` for TLS, `getrandom` for connection identifiers and `zeroize`
+for clearing sensitive buffers. Each uses MIT or Apache-2.0 terms.
+`tokio-tungstenite` (MIT) handles WebSocket signaling. `webpki-roots`
+(CDLA-Permissive-2.0) supplies trust anchors. Both transports use AWS-LC,
+which builds native code and includes ISC, Apache-2.0 and other notices.
+These dependencies increase compile time and binary size. Each active
+stream uses a UDP socket, a signaling connection and bounded recording
+queues. Idle cameras need no polling service.
 
 The native build uses `simple-dns` (MIT) for DNS records and `roxmltree`
 (MIT or Apache-2.0) for namespace-aware ONVIF XML parsing. These compile
