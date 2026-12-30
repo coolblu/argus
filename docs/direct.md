@@ -1,5 +1,9 @@
 # Direct RTSP recording and gap recovery
 
+> This guide covers the original archive workflow. Its FFmpeg and
+> legacy recorder examples belong to [hosted reference CI](ci.md#reference-comparisons).
+> For the native Linux recorder, use [Argus Home](home.md).
+
 The experimental `argus-ingest` worker reads an authorized RTSP stream
 and forwards video to a [camera worker](service.md). The recorder can
 also request missed intervals from a separate, trusted history provider.

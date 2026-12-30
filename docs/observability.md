@@ -1,0 +1,164 @@
+# Argus Home diagnostics
+
+Use the report before looking through system logs. The recorder samples
+itself. It does not run a metrics server, send telemetry outside the home,
+or require a separate database, collector or chat service.
+
+## Triage from an agent
+
+Run the reader as the account that owns the recorder data. It is a
+read-only Python standard library tool in this checkout. The default
+data directory is `~/argus-home/data`. For another installation pass
+`--data` with the absolute path of its private data directory.
+
+```sh
+scripts/argus-health
+scripts/argus-health --stage verify_hevc
+scripts/argus-health --history 4
+scripts/argus-health --full
+```
+
+The script prints one JSON object with schema `argus.health.v1`. Start
+with `fresh`, `age_s`, `skipped_slots` and `investigate`. Its exit status
+is about report availability. It does not certify that a camera is
+recording. A quiet log does not prove continuous coverage.
+
+| Exit | Meaning | Next check |
+| --- | --- | --- |
+| 0 | A recent snapshot was read. | Review activity, time and capacity before drawing conclusions. |
+| 1 | Age is over 150 seconds or the clock is over five seconds ahead. | Check the clock, recorder uptime, current service state and write errors. |
+| 2 | No valid snapshot, unknown stage or invalid arguments. | Check the selected installation, ownership and schema. Never loosen permissions to make a report readable. |
+
+By default `report` includes the six highest p95 stages with samples
+and up to five recent incident groups. Omitted counts include stages
+with no recent successes. Use `--full` for failures without successes,
+`--stage` for one timing record and `--history N` for up to 96 retained
+quarter-hour snapshots from the last day. The tool rejects unexpected
+objects, oversized files, links, unsafe permissions and invalid slots.
+Check skipped slots even when the newest valid one is fresh.
+
+## Decide what to investigate
+
+1. Compare `started_ms` and `uptime_ms` first. Counters restart with the
+   process. Never subtract counts across a restart. Timestamps ending in
+   `_ms` are Unix milliseconds except durations and intervals. Timings
+   ending in `_us` are microseconds. All byte rates ending in `_bps`
+   are **bytes per second**. Null means the reading was unavailable.
+2. Check `pipeline.camera_sessions` for numeric IDs, state, frames, bytes,
+   last group, interruptions, peak queue and aggregate verification time.
+   A null list indicates a busy lock. An empty list means no active local
+   jobs. `viewers` counts registered on-demand viewers. Watching a recording
+   does not register a separate capture job. In the loopback lab, `linked_free` reports spare
+   provider slots. Production disables that provider. A free slot says
+   nothing about available cameras.
+3. Look at recent `incidents` by `stage`, `code` and optional numeric
+   `camera`. The last 32 groups are retained. Repetitions less than 60
+   seconds apart increase `count`. A single failure can surface in several
+   stages. Check `first_ms` and `last_ms` against the incident interval.
+4. Compare `n`, `median_us`, `p95_us`, `max_us` and `sampled_us`. Only
+   successful completions from the last 15 minutes count, capped at the
+   newest 256 per stage. Median averages the middle pair to whole
+   microseconds. p95 uses nearest rank. A single observation is weak
+   evidence. `sampled_us` sums those elapsed durations. Parent and child
+   stages overlap, and elapsed time includes waiting. Do not add stages
+   to infer CPU cost. `active` is instantaneous. `ok`, `failed`,
+   `cancelled` and successful `bytes` are cumulative since startup.
+5. Compare the stage with `resources.app` and `resources.host` over the
+   same period. Explain the evidence, uncertainty, and smallest next
+   read-only check. Get authorization before any configuration change,
+   service operation, device action or deployment.
+
+| Signal | What to distinguish |
+| --- | --- |
+| `connect`, `first_keyframe`, `capture` or `retry` | Transport establishment, waiting for a decodable group, gaps and reconnects. A frozen or cached preview is not proof of current video. |
+| `queue_wait` and `decode_wait` | Queued media versus waiting for one of two decode slots. A high peak alone does not establish sustained congestion. |
+| `verify_h264`, `verify_hevc` and `thumbnail` | Native validation of one group, including subprocess and result validation, versus conversion of a checked frame to JPEG. Compare similar clips and frame counts. |
+| `index`, `live_pack`, `pack` and `consolidate` | Preparation for verification, live fragment packaging, MP4 generation and grouping complete segments. |
+| `catalog_wait`, `file_sync`, `commit` and `publish` | Catalog lock contention, durable file work, the database transaction and the outer publication path. Compare disk pressure and available space. |
+| `discovery` | One user-requested search, including the three-second listening window. An empty list is a successful search. A partial result means one method failed. `discovery_wait` means the ten-second cooldown is active. No candidate addresses or stream paths are retained in diagnostics. |
+| `devices`, `linked_view` and `linked_answer` | Listing shared devices, accepting a request and receiving a provider answer. An answer alone never proves a picture reached the browser. A later provider error appears as `linked_signal`. |
+| `storage` | Listing, connecting and selecting recording drives. Check for a changed drive, unavailable helper or active recording before retrying. |
+| `drive_review` | Owner checks for a new drive. Existing signatures, nonzero sample data or incomplete reads block formatting. |
+| `drive_format` | Single confirmed operation. For an unknown result, verify the actual filesystem. Never automate a retry. |
+| `drive_reopen` | Startup check for a registered drive. The selected drive runs first. While a check is pending the app remains available. Check drive power and the helper if it fails. |
+| `access`, `home`, `media_open` and `admin` | Access decision, library overview, opening a media response and diagnostics. HTTP timings end when the response is created, before streaming finishes. |
+
+During setup, `storage_task` in `GET /api/home` shows checking, formatting,
+connecting, selecting, importing, verifying or limits. An idle recorder
+reports null. It names the operation without identifying a person or disk.
+A busy response means the request did not start. Never retry a format
+automatically if its result is unknown.
+
+Check `pipeline.storage.state` first. Only `ready` permits saving.
+`paused` means there is no selection, `offline` means the selected
+location could not be verified, and `read_only` means it cannot be
+written. Older snapshots omit this field. The agent report flags
+blocked states without exposing paths or labels. Compare `available`
+with the library-wide `limit`, `bytes` including `pending`, and the
+selected location's `free` space minus `reserve`. See
+[recording storage](storage.md) for recovery. Do not clear clips, pending files,
+or unknown paths during triage. `observer.write_failures` counts failed
+diagnostic writes. Capture continues if a report cannot be saved.
+The stored report describes the preceding completed write. Its own
+`at_ms` is the timestamp to use for freshness.
+
+## In the app
+
+Choose **Admin mode** from the privacy button or **Storage**. It is a
+personal display preference. Every authorized family member has the same
+rights. On **Admin**, choose **Argus**, **Linux host**, **Stages** or
+**Incidents**. Drag the timeline through 5, 15 or 60 minutes of readings,
+then choose **Go live**. Missing observations break the line. Sort stages
+by p95, median, total sampled time, sample count or failures. **Agent
+report** downloads a private JSON copy of the current in-memory report.
+
+`GET /api/admin/diagnostics` uses the normal private application checks
+and returns up to 360 readings at ten-second intervals. Use
+`?after=<last sample at_ms>` for newer samples only. A changed start time
+or a backward clock change invalidates the cursor. Fetch the full history
+again. The browser pauses diagnostic polling in the background. No camera
+is opened to generate a report.
+
+## Reading Linux metrics
+
+- Total CPU is a fraction of the whole host. A service at 100% uses one
+  logical CPU and may exceed 100%. Process CPU and CPU charged for
+  completed children are separate readings. A busy child may only appear
+  when it exits. Avoid adding these to the service total.
+- When the recorder runs in its own `argus-home.service`
+  [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html), the
+  service counters include workers, memory, file cache, kernel memory,
+  limits, pressure and I/O when available. A standalone test falls back
+  to the main process. RSS and a cgroup memory charge measure different
+  things. External connector processes have their own resource costs.
+- [Pressure](https://docs.kernel.org/accounting/psi.html) uses the Linux
+  `some avg10` percentage. Compare CPU, memory and I/O stalls over time.
+  [Disk counters](https://www.kernel.org/doc/html/latest/block/stat.html)
+  describe the selected recording filesystem where exposed. Changing
+  devices resets the rate baseline. A paused or missing location has no
+  current disk sample. Service I/O can still include catalog activity.
+  Network traffic sums
+  non-loopback interfaces and can count a tunnel and its transport.
+- The first sample has no counter deltas. Missing kernel files, resets,
+  unavailable service boundaries and transient locks remain unknown.
+
+## Retention and privacy
+
+The sampler keeps one hour in memory. At startup, roughly once per
+minute and when new incidents are observed, it writes the latest report
+into one of 96 rotating slots under `data/diagnostics`. Each slot covers
+15 minutes and is capped at 64 KiB, for at most 6 MiB of completed
+snapshots. Slots are replaced on use. An interrupted write can leave a
+staging file. There are eight staging names, `.pending-0` through
+`.pending-7`, capped at 512 KiB of additional Argus data in total.
+Argus skips occupied names. If all eight are occupied, new reports
+pause, the service records a write failure and capture continues.
+Check these names when reports are stale. Confirm the cause and get
+approval before any cleanup. Stopping the service does not erase old
+files. The directory is private and files are owner-only.
+Stderr receives compact incident notices and observer health failures.
+Existing journal retention applies.
+
+Reports omit device labels, stream URLs, account details, WebRTC
+payloads, media and raw provider messages. They still reveal usage
+patterns, timing, capacity and numeric IDs. Keep them private.

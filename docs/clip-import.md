@@ -1,5 +1,9 @@
 # Inspect and import an exported clip
 
+> This guide covers the original archive workflow. Its FFmpeg and
+> legacy recorder examples belong to [hosted reference CI](ci.md#reference-comparisons).
+> For the native Linux recorder, use [Argus Home](home.md).
+
 Use these Linux commands on a trusted, completed file. They need no vendor
 account or camera connection. Keep originals. The importer copies one video
 track, drops audio and container tags, and leaves the source unchanged.

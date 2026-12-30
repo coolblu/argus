@@ -5,23 +5,27 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-argus-timeline = { path = "../argus-timeline" }
-ffmpeg-next = { version = "=9.1.0", default-features = false, features = ["format"] }
+argus-timeline = { optional = true, path = "../argus-timeline" }
 
 [lints]
 workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
-rustix = { version = "1", features = ["fs", "event", "net"] }
-signal-hook = "0.3"
+rusqlite = { optional = true, version = "0.41", features = ["bundled", "fallible_uint"] }
+rustix = { optional = true, version = "1", features = ["fs", "event", "net"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["process"] }
 allocation-counter = "0.8.1"
 
 [features]
-archive = ["dep:crc32fast", "rustix/process", "rustix/stdio"]
+default = ["native-archive"]
+native-fragment = ["dep:h264-reader", "dep:rusty_h264-common", "dep:rusty_h264-decoder", "dep:rusty_h265"]
+native-archive = ["native-fragment", "dep:argus-timeline", "dep:rusqlite", "dep:crc32fast", "dep:rustix", "rustix/process", "rustix/stdio"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 crc32fast = { version = "1.5", optional = true }
+rusty_h264-decoder = { version = "=1.0.0", optional = true }
+rusty_h265 = { version = "=1.0.0", optional = true }
+h264-reader = { version = "=0.9.0", optional = true }
+rusty_h264-common = { version = "=1.0.0", optional = true }

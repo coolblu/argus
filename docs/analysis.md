@@ -1,5 +1,9 @@
 # Analysis and sampling
 
+> This guide covers the original archive workflow. Its FFmpeg and
+> legacy recorder examples belong to [hosted reference CI](ci.md#reference-comparisons).
+> For the native Linux recorder, use [Argus Home](home.md).
+
 | Command | When to use it |
 | --- | --- |
 | [`feed`](#connect-a-worker) | Process committed footage per camera and catch up from the archive. |

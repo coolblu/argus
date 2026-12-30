@@ -1,0 +1,73 @@
+name: Linux checks
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: rust:1.101.0-slim-trixie
+    steps:
+      - name: Prepare native build tools
+        run: |
+          apt-get update -q
+          apt-get install -y --no-install-recommends git ca-certificates build-essential python3 util-linux binutils dpkg-dev
+          rustup component add clippy rustfmt
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Run native checks without privileges
+        run: |
+          toolchain="$(rustc --print sysroot)"
+          runuser -u nobody -- env -i PATH="$toolchain/bin:/usr/bin:/bin" \
+            GITHUB_SHA="$GITHUB_SHA" sh -eu -c '
+            HOME=$(mktemp -d)
+            export HOME CARGO_HOME="$HOME/.cargo" CARGO_TARGET_DIR="$HOME/target"
+            export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+            cargo fetch --locked
+            export CARGO_NET_OFFLINE=true
+            python3 -I -B scripts/check-native --clean-host
+            ./scripts/check
+            sh scripts/check-home
+            python3 -I -B benchmarks/test_host.py -v
+            export SOURCE_DATE_EPOCH=$(date +%s)
+            sh deploy/debian/package-home "$CARGO_TARGET_DIR/home-check/release" "$HOME" "$GITHUB_SHA"
+          '
+
+  reference:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container: rust:1.101.0-trixie
+    steps:
+      - name: Prepare FFmpeg reference build tools
+        run: |
+          apt-get update -q
+          apt-get install -y --no-install-recommends git ca-certificates build-essential python3 util-linux binutils libclang-dev libavformat-dev libavcodec-dev libavutil-dev pkg-config ffmpeg x265
+          rustup component add clippy rustfmt
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Run FFmpeg reference checks without privileges
+        run: |
+          toolchain="$(rustc --print sysroot)"
+          runuser -u nobody -- env -i PATH="$toolchain/bin:/usr/bin:/bin" \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" sh -eu -c '
+            HOME=$(mktemp -d)
+            export HOME CARGO_HOME="$HOME/.cargo" CARGO_TARGET_DIR="$HOME/target"
+            export CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+            cargo fetch --locked
+            python3 -I -B benchmarks/reference/__init__.py
+            cargo fetch --locked --manifest-path benchmarks/reference/Cargo.toml
+            sh scripts/check-reference
+          '

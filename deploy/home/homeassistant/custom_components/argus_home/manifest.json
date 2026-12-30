@@ -1,0 +1,14 @@
+{
+  "domain": "argus_home",
+  "name": "Argus Home",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": [
+    "camera"
+  ],
+  "documentation": "https://github.com/coolblu/argus",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

@@ -1,5 +1,9 @@
 # Run a camera worker on Linux
 
+> This guide covers the original archive workflow. Its FFmpeg and
+> legacy recorder examples belong to [hosted reference CI](ci.md#reference-comparisons).
+> For the native Linux recorder, use [Argus Home](home.md).
+
 Use the `argus-recorder` binary from the [first recording](getting-started.md).
 Run one `serve` process per camera. This example starts a worker in your
 shell, sends it eight seconds of synthetic video and checks the archive.

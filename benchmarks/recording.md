@@ -103,7 +103,7 @@ producer needs reliable frame boundaries upstream to realize the gain.
 
 ### Decoder scheduling
 
-The [reader](../crates/argus-recorder/src/archive/decoder/timing.rs)
+The [reader](../crates/argus-recorder/src/archive/decoder.rs)
 uses one thread for H.264 when the opener occupies at least half the
 payload and the group contains at most 41,472,000 pixels. Other groups
 use two threads. With the moving patch this reduced CPU by 31.8% and

@@ -1,0 +1,28 @@
+{
+  "title": "Argus Home",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Chia sẻ với Argus",
+        "description": "Chỉ chọn thiết bị mà mọi người trong Argus được phép xem. Có thể xem trực tiếp theo yêu cầu nếu hỗ trợ WebRTC. Mọi người có thể xem dữ liệu cảm biến. Chỉ Home Assistant có quyền điều khiển báo động. Để trống để không chia sẻ thiết bị nào.",
+        "data": {
+          "devices": "Thiết bị chia sẻ"
+        }
+      },
+      "reconfigure": {
+        "title": "Chia sẻ với Argus",
+        "description": "Chỉ chọn thiết bị mà mọi người trong Argus được phép xem. Có thể xem trực tiếp theo yêu cầu nếu hỗ trợ WebRTC. Mọi người có thể xem dữ liệu cảm biến. Chỉ Home Assistant có quyền điều khiển báo động. Để trống để không chia sẻ thiết bị nào.",
+        "data": {
+          "devices": "Thiết bị chia sẻ"
+        }
+      }
+    },
+    "error": {
+      "unsupported": "Chọn tối đa 128 thiết bị hỗ trợ từ eufy, Vivint, Ring hoặc Nest."
+    },
+    "abort": {
+      "single_instance_allowed": "Argus Home đã được thiết lập.",
+      "reconfigure_successful": "Đã cập nhật thiết bị chia sẻ."
+    }
+  }
+}

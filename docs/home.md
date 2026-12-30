@@ -1,0 +1,321 @@
+# Argus Home
+
+Argus Home is a private Linux camera library. Its web app, SQLite
+catalog, video-only MP4 writer and native picture verifier work with
+compatible local RTSP feeds and finished video. Home has its own
+library. Keep older recorder archives in their original locations.
+
+## Start with one camera
+
+On **Cameras**, tap **Find cameras**. If cameras are already set up,
+choose **Add camera → Find cameras**. This asks the Linux recorder to
+look for advertised video services on its own network. The phone can
+be elsewhere on Tailscale. There is no inventory file to prepare.
+
+1. Pick a result you recognize. An RTSP announcement can supply the port
+   and a published stream path. ONVIF identifies a camera service, not a
+   playable URL. Supply the camera's published RTSP path if missing.
+   Port 554 is an editable suggestion when only ONVIF was announced.
+   Use **Set up another way** for a complete address.
+2. Choose the brand. Select **Shared by a bridge** for a stream supplied
+   by another device. Nest and Ring require this setting. **Test
+   connection** requests a short video sample only from the selected
+   source. Test a battery camera sparingly.
+3. Confirm the picture, name it, and choose **Save camera**. Discovery
+   alone never opens a video, enrolls a camera or starts a recording.
+
+An empty list can mean multicast is blocked, the camera is asleep or
+its video is only available through the vendor. Try the brand under
+**Cameras** or **Devices → Add device**. Keep the original app for
+account setup. A private IP, hub entry or online status never proves
+an RTSP feed exists. The brand guides offer these options.
+
+- **Existing local video** — use a published private RTSP feed or
+  select a stream from a bridge. Check the picture before saving.
+  Testing may wake a battery camera. Compare a natural change in the
+  scene against the vendor app. A decodable picture can be cached or
+  belong to another lens.
+- **Finish later** — save a name and optional details. Use **Devices**
+  to resume, revise or remove them. Notes about power, signal, recording
+  or subscription describe what you entered. They are neither live
+  measurements nor a change to a camera. Removing details leaves the
+  camera, recordings and vendor equipment intact. If someone else
+  edited the same details, refresh before saving again.
+
+| Device | First check |
+| --- | --- |
+| eufy | Check the label and lens. On a supported model use [NAS (RTSP)](https://service.eufy.com/article-description/Device-NAS-RTSP-Configuration-Guide) only if already published. T8170 / `SoloCam S340` has a separate bridge path. Solar power alone cannot establish continuous operation. |
+| Vivint | Choose a camera, Smart Hub, door or window, glass break or motion sensor. Keep monitoring and panel settings intact. An IP address cannot establish video access or playback rights. |
+| Google Nest | Confirm Google Home shows a current picture, and check power. An existing bridge must renew [Google’s stream sessions](https://developers.google.com/nest/device-access/traits/device/camera-live-stream). |
+| Ring | Check Live View independently of saved events. With [ring-mqtt](https://github.com/tsightler/ring-mqtt/wiki/Video-Streaming), use `_live`. The `_event` feed plays an earlier recording. |
+
+Existing saved videos have a separate path under **Recordings**.
+The first successful import creates the chosen camera and its clip
+together. Select the same camera for later uploads. Add a live connection
+later without replacing its imported clips.
+
+See the [camera research](camera-research.md) for capability limits.
+No synthetic test certifies a physical camera or firmware version.
+
+### Already have a bridge?
+
+Use a bridge already running on a different device. Argus neither installs
+it nor verifies what it runs. It may depend on `FFmpeg`. For an entirely
+native workflow, choose a camera with a directly published feed.
+The production recorder rejects loopback and its own local addresses.
+The same-machine [provider experiment](home-connections.md) is lab-only.
+[go2rtc](https://github.com/AlexxIT/go2rtc) can list streams by name. Provide
+one private IP or its local HTTP home page on port 1984. Argus requests
+`/api/streams` on that host only. It returns up to 128 suitable names, omits
+source details and tests only the stream you choose. The open tab can reuse
+that list for another camera for five minutes. The default RTSP
+port in the picker is 8554. If the API is private or bound to a different
+port, keep its protections and use a published stream instead.
+
+With [Scrypted](https://docs.scrypted.app/add-camera.html), make sure the
+relevant plugin already shows the camera. Use that camera’s local RTSP
+rebroadcast. A bridge can handle an upstream cloud connection that Argus
+cannot open directly. A bridge that pulls video continuously can drain a
+battery camera. Use an on-demand source and check that it really disconnects.
+
+Keep stream addresses private. Paste a complete address only in Argus,
+never in logs, a shell command, a screenshot or an issue report. The
+recorder needs a reachable private IP on the camera side. The URL is masked
+in the browser and saved in the recorder’s private SQLite database. It is
+not encrypted separately at rest. A local RTSP feed may be unencrypted on
+the camera network. Use a trusted segment and keep the source’s own
+authentication enabled.
+
+## A shared household
+
+Every authorized account has the same access to the recorder. Adding a
+camera, changing storage settings, starting or stopping a recording, and
+deleting footage affect everyone. Pins are local to this browser.
+Search, date filters and **Admin mode** are independent in each tab.
+The Admin toggle controls visibility. It grants no extra permissions.
+See [diagnostics](observability.md) for Linux graphs, stage timings and
+agent reports.
+
+Multiple viewers can join a local camera's current short live session.
+Each viewer leaves independently. The shared deadline does not extend
+when another viewer joins. A viewer leaving a recording in progress
+does not end the recording.
+
+## What gets stored
+
+- **Testing and viewing** do not save video. A test ends at a suitable
+  group boundary or after a brief sequence of forward-ordered frames.
+  A usable short sample that ended early carries a warning. Missing packets
+  fail the test. Live view runs for up to 30 seconds. Closing it requests
+  an early stop when the last registered viewer leaves.
+- **Record** offers 15, 30, 60 or 120 seconds. A supported wired eufy feed
+  explicitly set to Continuous Mode, or a suitable Vivint or standard RTSP
+  feed, also offers recording until stopped. Only the latter sessions
+  resume on service restart. Timed sessions do not imply automatic motion
+  detection. Allow two minutes between successful sessions on Ring and
+  non-continuous eufy feeds.
+- Four active camera sessions share two verification slots, a single
+  import slot and bounded queues. A slow reader or a transport gap is
+  reported. Complete verified groups can survive a disconnect. Compatible
+  groups are combined without crossing a known interruption. Missing video
+  remains unknown.
+- Input is one H.264 or HEVC video track. The live reader expects RTP
+  with a 90 kHz video clock over RTSP/TCP. Imports accept supported,
+  unencrypted, self-contained MP4, M4V and MOV files. Limit each to
+  192 MiB, 54,000 pictures, 4 MiB per picture and 4096 × 2160 coded
+  dimensions. A batch can contain up to 200 videos. Ring ZIP imports
+  support standard stored or deflated entries. Unzip locally if necessary.
+- The browser preview uses its own decoder. Some browsers cannot play
+  HEVC. A JPEG test image and a verified file download can still be
+  available. Prefer H.264 when multiple compatible profiles exist.
+- Keep the original export. The library saves video without sound,
+  preserves supported sample timing and rotation, and discards unrelated
+  metadata. The displayed save time is the recorder’s time. It is not
+  evidence of when an imported event happened.
+- Choose a [recording location](storage.md) and limits in **Storage**.
+  With the optional Linux drive helper, a compatible preformatted disk
+  can be connected directly in the app. The operator can separately
+  enable formatting for new, empty disks. Existing folders can also be
+  offered without the helper. The default limit is 50 GiB with an 8 GiB
+  reserve. Both are adjustable. **Use recommended limits** sizes them
+  from the selected filesystem's free space and the existing library.
+  Argus stops saving at capacity. It never expires earlier footage to make
+  room. Review and download wanted recordings before deleting anything.
+  A cleanup journal counts outstanding deletions until the filesystem
+  confirms removal. A restart retries only journaled files.
+
+## Change the appearance
+
+Choose the half-filled circle in the top bar. **System** follows your
+device’s light or dark mode. Choose **Light** or **Dark** to keep one
+mode, then pick an accent or enter a six-digit hex color. The canvas takes a
+subtle tint and Argus adjusts text contrast. **Reset** restores System and Graphite.
+
+Appearance stays in this browser. It does not change the recorder or
+another browser. If the browser blocks storage, changes last until you
+reload. The offline page and exported archive viewer follow the system.
+
+## Use on iPhone
+
+On the phone, connect Tailscale with the account allowed by the recorder.
+Open the full private HTTPS URL in Safari. A shared device needs its
+[full DNS name](https://tailscale.com/docs/features/sharing). The
+desktop **Set up on phone** button displays a QR code for that
+address. A camera-specific code can also resume a setup step. No camera
+address, password or authorization is included.
+
+Open the Share menu, tap **Add to Home Screen**, turn on **Open as Web App**
+where offered and tap **Add**. If the action is missing, use **Edit Actions**
+in the Share menu. See [Apple’s guide](https://support.apple.com/guide/iphone/open-as-web-app-iphea86e5236/27/ios/27).
+The new icon opens the camera list. Linux runs the recorder independently
+of the phone. Tailscale must be connected while using the app.
+
+The browser remembers the language preference. The current tab can
+remember a brand and setup steps while you switch apps. The service
+worker only handles visits to the start page. It can show reconnect
+instructions if the network or recorder is down. It stores no responses
+in Cache Storage and never handles media requests. Access denials pass
+through unchanged. Keep exported files and downloads private on the
+device that stored them.
+
+## Build and check
+
+Follow the [prerequisites](getting-started.md#prerequisites). Use
+a Linux build environment without camera access or deployment credentials.
+
+```sh
+cargo fetch --locked
+export CARGO_TARGET_DIR="$PWD/target/home"
+sh scripts/build-home
+```
+
+The build verifies the native dependency graph, applies the reviewed
+[decoder changes](../benchmarks/codec-shadow.md) in a temporary directory
+and checks the resulting binaries. Keep `argus-home` and `argus-recorder`
+from the same release directory together. The recorder's default build
+includes indexed native verification. Home uses the tuned build for
+capture and playback checks. Neither has an `FFmpeg` fallback. See
+[offline acceptance and reference tests](ci.md#local-checks).
+
+The home service runs a separate, resource-limited native reader via
+`/usr/bin/prlimit`. Production authorization uses
+`/usr/bin/tailscale whois --json`. The private library belongs to one
+existing Linux account. Anyone controlling that account, the system
+administrator or the disk can access the data. Take appropriate backups.
+
+## Private installation
+
+1. Pick an existing non-root Linux account and a fresh private directory
+   named `argus-home` under its home. Use mode 0700 for the directory
+   and its `bin` and `data` children. Install the two executables under
+   `bin`. Do not share `data` with another service or the archive recorder.
+2. In `data/service.json`, set `hostname` to the recorder’s full `MagicDNS`
+   name without a trailing dot. Set `owner` to the positive numeric
+   `UserProfile.ID` reported on the recorder for your own untagged
+   Tailscale client. Verify the same ID is present in `Node.User` and that
+   the address belongs to the client. Keep this file private with mode
+   0600. These example values are fictitious.
+
+   ```json
+   {"hostname":"argus.example.ts.net","owner":77}
+   ```
+
+   Choose one access policy for this private service.
+
+   - Omit both optional fields for owner-only access.
+   - Add `members` for a list of up to 16 other distinct positive numeric
+     profile IDs. Only the owner and those people can enter.
+   - Set `"allow_all_serve_users": true` to admit **every verified person
+     who can reach this private Serve endpoint**, including external users
+     who accepted a device share. New people with network access inherit
+     the same permissions. This permits changing settings and deleting
+     footage. Do not combine it with a nonempty `members` list.
+
+   Keep `owner` set in every production mode. Network restrictions still
+   apply. Policy changes require a reviewed configuration update and
+   service restart. Admin mode in the app cannot change the policy.
+   Older builds reject unknown fields. Restore their matching configuration
+   before restarting a previous version.
+
+   Before first start, [configure recording storage](storage.md) if video
+   should go on a separate drive or saving should start paused. Otherwise
+   a new installation saves recordings and JPEGs under `data/media`.
+
+3. In a copy of the [service definition](../deploy/home/argus-home.service),
+   replace `User=argus` and the `/home/argus/` prefix with the intended
+   account and home directory. Verify the resulting paths and unit.
+   A system administrator can install this reviewed definition as
+   `/etc/systemd/system/argus-home.service`, then enable and start that
+   unit. It runs as the selected account. The socket is `data/argus.sock`.
+   A second process cannot take over an open library.
+4. Check existing Serve routes and permission to use TCP 443. Only on a
+   free HTTPS endpoint, have the administrator connect private
+   [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve)
+   to the socket, using the actual absolute path.
+
+   ```sh
+   tailscale serve --bg --https=443 unix:/home/argus/argus-home/data/argus.sock
+   ```
+
+   Use a version with Unix socket support and a root-owned Tailscale
+   daemon. Do not expose the recorder through Funnel. Issuing the
+   [HTTPS certificate](https://tailscale.com/docs/how-to/set-up-https-certificates)
+   publishes the machine DNS name in public certificate logs. Access is
+   still subject to the owning network’s rules. Reachability on SSH
+   port 22 alone does not prove HTTPS access.
+5. Confirm the unit is active, that the Serve route targets only that
+   socket and that Funnel is disabled. Open the full HTTPS name from
+   the intended client with normal certificate checks. Confirm the
+   shield in the top bar after the SSH session has closed. Open it to
+   review who can reach this address.
+   A timeout means no HTTP response arrived. Check device connectivity
+   and access rules with the network owner. A denial calls for checking
+   the exact hostname, the client's untagged identity and the selected audience.
+
+Production accepts a privileged Unix peer, the configured HTTPS host
+and the authenticated Tailscale device. The app verifies the forwarded
+IP with the Tailscale daemon. The address must belong directly to an
+unexpired, untagged device whose numeric user and profile agree. The
+[Serve identity](https://tailscale.com/docs/features/tailscale-serve#identity-headers)
+must be present. Funnel requests are refused. A positive device lookup
+is cached for at most five seconds. Writes also require a
+matching browser origin and an application header. The test configuration
+with `owner` zero and `address` set to an unprivileged loopback socket
+has no identity check. Use it only in an isolated test environment.
+Never forward a test instance.
+
+## Local discovery
+
+A tap starts a three-second search on the recorder's default private
+IPv4 multicast route. Argus sends one [DNS-SD](https://www.rfc-editor.org/rfc/rfc6763)
+`_rtsp._tcp.local` question and one [ONVIF](https://www.onvif.org/specs/core/ONVIF-Core-Specification.pdf)
+streaming-scope request with one-hop multicast limits. It checks
+request identifiers, service types and sender addresses. It does not
+scan address ranges, try ports, fetch control URLs or send credentials.
+Results are untrusted hints. Verify the source before use.
+
+A single reply must contain the matching RTSP service and IPv4 records.
+A proxy, separate VLAN, secondary interface, sleeping device or incomplete
+announcement can leave a device undiscovered. Results are limited to
+24, shared setup runs one at a time and searches are ten seconds apart.
+Closing the dialog discards its results. The isolated test listener never
+sends discovery traffic. No daemon or additional inbound listener is needed.
+
+## Dependencies
+
+The native build uses `simple-dns` (MIT) for DNS records and `roxmltree`
+(MIT or Apache-2.0) for namespace-aware ONVIF XML parsing. These compile
+into Home. Each search bounds datagram sizes, reply counts and XML nodes.
+No discovery process runs between searches.
+
+The web service uses Axum, Hyper, the HTTP body utilities and Tokio
+utilities for HTTP, bounded uploads, local bridge queries and streaming
+downloads. They add compiled Rust code and connection buffers. Axum,
+Hyper, http-body-util and tokio-util are MIT licensed. The HTTP stack
+also includes Apache-2.0 and dual MIT/Apache-2.0 terms, and matchit uses
+MIT and BSD-3-Clause terms. The QR library uses MIT or Apache-2.0 and
+renders an SVG on demand. The JPEG encoder uses MIT or Apache-2.0
+together with IJG terms. It creates a preview from a checked picture.
+Preserve all applicable notices before distribution. The other direct
+dependencies are shared with the workspace. SQLite is built into the
+binary and keeps the catalog on the local disk.

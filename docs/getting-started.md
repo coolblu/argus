@@ -1,141 +1,61 @@
 # Your first recording
 
-Record two four-second clips with a one-second disconnect between them.
-Then open the viewer to see how Argus marks that gap on the timeline.
-
-Run the walkthrough as a regular user on Linux. It builds Argus from
-source and sends synthetic video over a private Unix socket. You can
-try it without a camera, GPU or system service.
+[Argus Home](home.md) runs on Linux and opens as a private web app.
+It uses a native video verifier. Start with a synthetic test. No camera,
+account, GPU, service installation or FFmpeg is needed for that test.
 
 ## Prerequisites
 
-Install [rustup](https://rustup.rs/) for the [pinned Rust toolchain](../rust-toolchain.toml).
-Use your distribution's package manager for the remaining tools.
-
-| Component | What you need |
-| --- | --- |
-| Build tools | Git, a C compiler and linker, C headers, `pkg-config` and the `libclang` shared library. |
-| FFmpeg libraries | Development headers and matching libraries for `libavformat`, `libavcodec` and `libavutil`. |
-| Test and export tools | A supported Python 3 release, `ffmpeg` with the `libx264` encoder and `ffprobe` on your path. |
-| Storage | Linux with `/proc` mounted and a local filesystem supporting hard links and SQLite locking. Leave more than 512 MiB free after building. |
-
-<details>
-<summary>Package examples for APT and pacman</summary>
-
-**APT** (Ubuntu or Debian)
-
-```sh
-sudo apt update
-sudo apt install build-essential git ca-certificates python3 ffmpeg \
-  pkg-config libclang-dev libavformat-dev libavcodec-dev libavutil-dev
-```
-
-**pacman** (Arch Linux)
-
-```sh
-sudo pacman -S --needed base-devel git ca-certificates python \
-  pkgconf clang ffmpeg
-```
-
-</details>
-
-Check that the build can find all three libraries and that FFmpeg can
-encode a test frame. Expect three version numbers and a successful exit.
-
-```sh
-pkg-config --modversion libavformat libavcodec libavutil
-ffmpeg -v error -f lavfi -i color=size=320x192 \
-  -frames:v 1 -c:v libx264 -f null -
-```
-
-- **Missing FFmpeg library** — Install its development package or point
-  `PKG_CONFIG_PATH` at the directory containing its `.pc` file.
-- **Unknown encoder `libx264`** — Use an FFmpeg build with x264 enabled
-  for the synthetic source.
-- **Unable to find libclang** — Install the shared library. If it lives
-  outside the standard search paths, set `LIBCLANG_PATH` to its directory.
+Use a trusted Linux build environment with [the pinned Rust toolchain](../rust-toolchain.toml),
+Clippy, rustfmt, Git, a C compiler and linker, libc headers, binutils,
+Python 3.12 or newer and util-linux. Allow room for Rust build products,
+the dependency cache and temporary video on a local filesystem with
+SQLite locking. Keep development away from private cameras and recordings.
+The installed app needs the two executables, their system libraries,
+`prlimit` and private Tailscale Serve. It does not need a compiler.
 
 ## Build from source
 
-Skip the clone if you already have a checkout.
+From the source root, fetch the native dependencies before isolating the build.
 
 ```sh
-git clone https://github.com/coolblu/argus.git
-cd argus
+cargo fetch --locked
+export CARGO_NET_OFFLINE=true
+./scripts/check
+sh scripts/check-home
 ```
 
-From the repository root, build the recorder with archive support. Keep
-this shell open for the rest of the walkthrough.
+The second check builds a matched pair under
+`${CARGO_TARGET_DIR:-target}/home-check/release`. It runs the real
+Home service against disposable libraries and loopback cameras. Look
+for `onboarding passed`, `watch passed`, `discovery_policy passed`
+and `malformed_reader passed`. The last case checks that an invalid
+verification result cannot publish a clip. Test data is temporary.
 
-```sh
-cargo build --locked --release \
-  -p argus-recorder --features archive
-target=${CARGO_TARGET_DIR:-target}
-recorder=$target/release/argus-recorder
-```
+For a separate release build, use `sh scripts/build-home`. Keep
+`argus-home` and `argus-recorder` together in the release directory.
+See [Debian packaging](debian.md) for the optional binary package.
 
-For an offline build, fetch the pinned toolchain and run
-`cargo fetch --locked` while connected, then add `--offline` to `cargo build`.
+## Connect and record
 
-## Record and reconnect
+1. Follow [private installation](home.md#private-installation) for an
+   approved recorder. Keep the service and library private. Choose
+   [where to store video](storage.md) before the first recording.
+2. Open the HTTPS address with Tailscale connected. On iPhone, open in
+   Safari and follow the [Home Screen steps](home.md#use-on-iphone).
+3. Choose **Find cameras** or the brand. Confirm a current picture
+   before saving. See [setup options](home.md#start-with-one-camera)
+   for cameras that do not advertise a feed.
+4. Start a short recording on a compatible feed. Check the camera, time
+   and playback under **Recordings**. A saved name or a preview alone
+   never establishes coverage.
 
-Choose a new output directory.
+## Existing archives
 
-```sh
-demo=recordings/smoke
-python3 -I scripts/smoke \
-  "$recorder" "$demo"
-```
-
-The [smoke test](../scripts/smoke) starts the actual recorder, checks both
-connections, then drains and verifies the archive. Watch for three results.
-
-| Output | Meaning |
-| --- | --- |
-| `ready=1` on each connection | The recorder received video before and after the disconnect. |
-| `unknown 4000..5000 ms` | Exactly one second is unaccounted for. Activity during that second is unknown. |
-| `PASS 80 pictures` | The decoded pictures and timestamps match the source across all four fragments and both playback copies. |
-
-A reconnect warning is expected. If a command fails, inspect its output.
-Both the smoke test and the viewer require **new output directories** on
-each run. To repeat the example, change the value of `demo` and choose a
-new viewer directory. Keep test data separate from camera archives.
-
-## Open the viewer
-
-In the same shell, export the full nine-second window.
-
-```sh
-python3 -I scripts/viewer \
-  "$recorder" "$demo/fixture" 0 9000 \
-  recordings/view --name 'Test camera'
-```
-
-Open `recordings/view/index.html` in a desktop browser that allows access
-to adjacent files, or [open the snapshot privately on your phone](phone.md#open-it-privately-on-your-phone).
-The test uses moving color bars. Play the first clip, stop at the striped
-gap and choose **Next recording** to continue. The globe switches between
-English and Vietnamese.
-
-## Inspect the result
-
-`history` reads the index. `verify` reads and decodes the stored video again.
-Both use elapsed milliseconds here. These commands query the same window.
-
-```sh
-"$recorder" history "$demo/fixture" 0 9000
-"$recorder" verify "$demo/fixture" 0 9000
-```
-
-To play just the two MP4 copies on a machine with a display, use FFplay.
-
-```sh
-ffplay -autoexit "$demo/0-4000.mp4"
-ffplay -autoexit "$demo/5000-9000.mp4"
-```
-
-For a longer run, see [continuous recording](recording.md#continuous-recording-on-linux)
-or [run a camera worker](service.md). This short CPU test cannot establish
-camera compatibility, inference speed or physical power-loss durability.
+Home uses a separate library. Preserve the original archive, its index
+and the compatible tools together. The default reader supports native
+verification of compatible existing fragments. It does not capture,
+migrate or repair legacy archives. See the [reference workflow](ci.md)
+for the original recorder and viewer tests.
 
 [All guides](README.md)

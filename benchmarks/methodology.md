@@ -4,15 +4,17 @@
 
 ## Setup
 
-Run one test at a time from the repository root on an idle Linux host.
-Use the [build prerequisites](../docs/getting-started.md#prerequisites),
-Python 3.11 or newer, `ffprobe` and FFmpeg with `libx264` and `libx265`.
+Run FFmpeg comparisons only in the [GitHub-hosted reference job](../docs/ci.md#reference-comparisons).
+Use its prepared Cargo cache, Python 3.11 or newer, `ffprobe` and FFmpeg
+with `libx264` and `libx265`. Run one test at a time from the repository root.
+For local Home verification use the [native tests](../docs/ci.md#local-checks).
 Use a short, private scratch path on a local filesystem with room for the
 build and several GiB of temporary files. Keep the test separate from live
 recordings. All camera inputs below are generated locally.
 
 ```sh
-cargo build --locked --release -p argus-recorder --features archive --target-dir target
+cargo build --locked --release --manifest-path benchmarks/reference/Cargo.toml \
+  --features archive --target-dir target/reference
 python3 -B benchmarks/compare_recording.py --counts 1 1 1 --seconds 4 --repeat 1
 ```
 
@@ -57,7 +59,7 @@ tmpfs size and the memory limit. The archive service reserves 256 MiB
 of free space.
 
 Allow about 20 minutes for the first four comparisons on the reference VM.
-The last three stress the recorder. Run those only on an idle test host.
+The last three stress the recorder. Run those separately on an idle hosted runner.
 
 ```sh
 (
@@ -151,6 +153,16 @@ to balance order. Check the trial rows for outliers.
 
 ## Other recording tests
 
+With the same reference release, compare stream copy, segmentation and
+verified recording on a four-second synthetic clip.
+
+```sh
+python3 -B benchmarks/media.py --profile hd --counts 1 --seconds 4
+```
+
+Expect three results, each with 40 frames. The benchmark checks decoded
+pixels and timestamps before reporting CPU time, memory and file counts.
+
 ```sh
 python3 -B benchmarks/media.py --profile hd --seconds 6 --counts 1 6 --repeat 6
 python3 -B benchmarks/verify.py
@@ -194,7 +206,8 @@ It checks the [manifest digest](https://deb.debian.org/debian/pool/main/f/ffmpeg
 and applies the [slice checks](../scripts/slice-end.patch).
 
 ```sh
-cargo build --offline --locked --release -p argus-recorder --features archive
+cargo build --offline --locked --release --manifest-path benchmarks/reference/Cargo.toml \
+  --features archive --target-dir target/reference
 ./scripts/build-compact /path/to/ffmpeg_9.1.orig.tar.xz
 export ARGUS_RECORDER="${CARGO_TARGET_DIR:-target}/compact/release/argus-recorder"
 readelf -d "$ARGUS_RECORDER" | grep NEEDED

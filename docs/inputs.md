@@ -1,5 +1,9 @@
 # Source formats and clocks
 
+> This guide covers the original archive workflow. Its FFmpeg and
+> legacy recorder examples belong to [hosted reference CI](ci.md#reference-comparisons).
+> For the native Linux recorder, use [Argus Home](home.md).
+
 A local producer supplies video to a [Linux camera worker](service.md).
 Choose the format that preserves the original picture boundaries and
 timestamps. Keep a single source clock for each camera directory.

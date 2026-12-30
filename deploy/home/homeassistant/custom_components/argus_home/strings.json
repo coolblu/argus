@@ -1,0 +1,28 @@
+{
+  "title": "Argus Home",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Share with Argus",
+        "description": "Choose only devices everyone in Argus may see. Shared cameras can be viewed on demand when WebRTC is available. Sensor readings are visible to everyone. Alarm controls stay in Home Assistant. Leave this empty to share nothing.",
+        "data": {
+          "devices": "Devices to share"
+        }
+      },
+      "reconfigure": {
+        "title": "Share with Argus",
+        "description": "Choose only devices everyone in Argus may see. Shared cameras can be viewed on demand when WebRTC is available. Sensor readings are visible to everyone. Alarm controls stay in Home Assistant. Leave this empty to share nothing.",
+        "data": {
+          "devices": "Devices to share"
+        }
+      }
+    },
+    "error": {
+      "unsupported": "Choose up to 128 supported cameras, hubs or sensors from eufy, Vivint, Ring or Nest."
+    },
+    "abort": {
+      "single_instance_allowed": "Argus Home is already set up.",
+      "reconfigure_successful": "Shared devices updated."
+    }
+  }
+}

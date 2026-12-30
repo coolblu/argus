@@ -12,6 +12,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 fn ranges(report: &str) -> Vec<String> {
+    ranges_for(report, "fragment")
+}
+
+fn ranges_for(report: &str, tag: &str) -> Vec<String> {
     report
         .lines()
         .map(|row| {
@@ -20,7 +24,7 @@ fn ranges(report: &str) -> Vec<String> {
             }
             let fields = row.split_whitespace().collect::<Vec<_>>();
             assert_eq!(fields.len(), 7);
-            assert_eq!(fields[0], "fragment");
+            assert_eq!(fields[0], tag);
             format!("{}-{}", fields[5], fields[6])
         })
         .collect()
@@ -28,6 +32,160 @@ fn ranges(report: &str) -> Vec<String> {
 
 fn recover(dir: &Path) -> io::Result<()> {
     success(Command::new(RECORDER).arg("recover").arg(dir).output()?);
+    Ok(())
+}
+
+#[cfg(feature = "codec-shadow")]
+fn shadow_export(dir: &Path, start: usize) -> io::Result<std::process::Output> {
+    Command::new(RECORDER)
+        .arg("shadow-export")
+        .arg(dir)
+        .arg((start * 90_000).to_string())
+        .arg(((start + 2) * 90_000).to_string())
+        .output()
+}
+
+#[cfg(feature = "codec-shadow")]
+fn reject_shadow(dir: &Path, start: usize) -> io::Result<()> {
+    let result = shadow_export(dir, start)?;
+    assert!(!result.status.success() && result.stdout.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "native-fragment")]
+fn check_native(dir: &Path, start: usize, expected: &[u8]) -> io::Result<()> {
+    let input = dir.join("extract.bin");
+    let run = |mode: &str| Command::new(RECORDER).arg(mode).arg(&input).output();
+    let result = run("native-decode")?;
+    let summary = format!(
+        "frames=20 width=160 height=90 start90={} end90={}",
+        start * 90_000,
+        (start + 2) * 90_000
+    );
+    assert_eq!(String::from_utf8_lossy(&result.stderr).trim(), summary);
+    assert!(success(result) == expected);
+    assert_eq!(success(run("native-check")?), [] as [u8; 0]);
+    let mut file = fs::read(&input)?;
+    let trun = file
+        .windows(4)
+        .position(|w| w == b"trun")
+        .ok_or_else(|| io::Error::other("missing trun"))?;
+    assert_eq!(&file[trun + 4..trun + 8], &[0, 0, 2, 5]);
+    let size = |i: usize| -> io::Result<usize> {
+        let pos = trun + 20 + 4 * i;
+        Ok(u32::from_be_bytes(file[pos..pos + 4].try_into().map_err(io::Error::other)?) as usize)
+    };
+    let first = file
+        .windows(4)
+        .position(|w| w == b"mdat")
+        .ok_or_else(|| io::Error::other("missing mdat"))?
+        + 4
+        + size(0)?;
+    let mut swapped = file.clone();
+    swapped[first..first + size(1)? + size(2)?].rotate_left(size(1)?);
+    swapped[trun + 24..trun + 32].rotate_left(4);
+    fs::write(&input, swapped)?;
+    let out_of_order = run("native-check")?;
+    assert_eq!(out_of_order.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_of_order.stderr).contains("AVC picture order"));
+    let at = file
+        .windows(4)
+        .position(|w| w == b"tfhd")
+        .ok_or_else(|| io::Error::other("missing tfhd"))?
+        + 12;
+    assert_eq!(&file[at..at + 4], &9000_u32.to_be_bytes());
+    file[at..at + 4].copy_from_slice(&6000_u32.to_be_bytes());
+    fs::write(&input, &file)?;
+    let wrong_rate = run("native-check")?;
+    assert_eq!(wrong_rate.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&wrong_rate.stderr).contains("encoded frame rate"));
+    file[at..at + 4].copy_from_slice(&9000_u32.to_be_bytes());
+    file.pop();
+    fs::write(&input, file)?;
+    let failed = run("native-check")?;
+    assert_eq!(failed.status.code(), Some(1));
+    assert_eq!(failed.stdout, [] as [u8; 0]);
+    Ok(())
+}
+
+fn check_rotated_playback(dir: &Path, result: &str) -> io::Result<(std::path::PathBuf, usize)> {
+    let mut playback = Vec::new();
+    let mut files = std::collections::BTreeSet::new();
+    let mut damage = None;
+    for (i, line) in result.lines().take(4).enumerate() {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        files.insert(fields[1]);
+        let path = dir.join(fields[1]);
+        let source = fs::read(&path)?;
+        let parse = |s: &str| s.parse::<usize>().map_err(io::Error::other);
+        let init = parse(fields[2])?;
+        let pos = parse(fields[3])?;
+        let end = pos + parse(fields[4])?;
+        fs::write(
+            dir.join("extract.bin"),
+            [&source[..init], &source[pos..end]].concat(),
+        )?;
+        #[cfg(feature = "codec-shadow")]
+        {
+            let actual = success(shadow_export(dir, i * 2 + 1)?);
+            assert!(actual == fs::read(dir.join("extract.bin"))?);
+        }
+        let frames = raw_frames(&["-i", "extract.bin"], dir)?;
+        #[cfg(feature = "native-fragment")]
+        check_native(dir, i * 2 + 1, &frames)?;
+        playback.extend(frames);
+        if i == 1 {
+            damage = Some((path, end - 1));
+        }
+    }
+    assert_eq!(files.len(), 2);
+    assert_eq!(playback.len(), 80 * 160 * 90 * 3 / 2);
+    assert!(raw_frames(&["-i", "reference.ts"], dir)? == playback);
+    damage.ok_or_else(|| io::Error::other("no fragment to damage"))
+}
+
+#[cfg(feature = "native-fragment")]
+fn check_native_verifiers(dir: &Path) -> io::Result<()> {
+    #[cfg(feature = "codec-shadow")]
+    {
+        let check = Command::new(RECORDER)
+            .env("ARGUS_SHADOW_VERIFY", "1")
+            .arg("verify")
+            .arg(dir)
+            .args(["1000", "9000"])
+            .output()?;
+        let log = String::from_utf8_lossy(&check.stderr);
+        assert_eq!(log.matches("shadow_frames=20 ").count(), 4, "{log}");
+        assert_eq!(log.matches("decoder pid ").count(), 1, "{log}");
+        let report = success(check);
+        assert_eq!(
+            ranges(&String::from_utf8_lossy(&report)),
+            ["1000-3000", "3000-5000", "5000-7000", "7000-9000"]
+        );
+    }
+    let check = Command::new(RECORDER)
+        .arg("native-verify")
+        .arg(dir)
+        .args(["--ticks90k", "90000", "810000"])
+        .output()?;
+    let report = success(check);
+    assert_eq!(
+        ranges_for(&String::from_utf8_lossy(&report), "fragment90k"),
+        [
+            "90000-270000",
+            "270000-450000",
+            "450000-630000",
+            "630000-810000"
+        ]
+    );
+    let parallel = Command::new(RECORDER)
+        .arg("native-verify")
+        .arg(dir)
+        .args(["--parallel", "--ticks90k", "90000", "810000"])
+        .output()?;
+    let log = String::from_utf8_lossy(&parallel.stderr);
+    assert_eq!(log.matches("decoder pid ").count(), 2, "{log}");
+    assert_eq!(success(parallel), report);
     Ok(())
 }
 
@@ -67,34 +225,16 @@ fn independent_fragments_survive_rotation_gaps_and_an_isolated_checksum_failure(
             "unknown 9000..11000 ms"
         ]
     );
-    let mut playback = Vec::new();
-    let mut files = std::collections::BTreeSet::new();
-    let mut damage = None;
-    for (i, line) in result.lines().take(4).enumerate() {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        files.insert(fields[1]);
-        let path = dir.join(fields[1]);
-        let source = fs::read(&path)?;
-        let parse = |s: &str| s.parse::<usize>().map_err(io::Error::other);
-        let init = parse(fields[2])?;
-        let pos = parse(fields[3])?;
-        let end = pos + parse(fields[4])?;
-        fs::write(
-            dir.join("extract.bin"),
-            [&source[..init], &source[pos..end]].concat(),
-        )?;
-        playback.extend(raw_frames(&["-i", "extract.bin"], &dir)?);
-        if i == 1 {
-            damage = Some((path, end - 1));
-        }
-    }
-    assert_eq!(files.len(), 2);
-    assert_eq!(playback.len(), 80 * 160 * 90 * 3 / 2);
-    assert!(raw_frames(&["-i", "reference.ts"], &dir)? == playback);
-    let (path, byte) = damage.ok_or_else(|| io::Error::other("no fragment to damage"))?;
+    #[cfg(feature = "codec-shadow")]
+    reject_shadow(&dir, 9)?;
+    #[cfg(feature = "native-fragment")]
+    check_native_verifiers(&dir)?;
+    let (path, byte) = check_rotated_playback(&dir, &result)?;
     let mut data = fs::read(&path)?;
     data[byte] ^= 1;
     fs::write(path, data)?;
+    #[cfg(feature = "codec-shadow")]
+    reject_shadow(&dir, 3)?;
     assert_eq!(
         ranges(&coverage(&dir, "1000", "7000")?),
         ["1000-3000", "5000-7000", "unknown 3000..5000 ms"]
@@ -106,6 +246,23 @@ fn independent_fragments_survive_rotation_gaps_and_an_isolated_checksum_failure(
             .args(["1000", "7000"])
             .output()?;
         assert!(!scrub.status.success());
+        #[cfg(feature = "native-fragment")]
+        {
+            let native = Command::new(RECORDER)
+                .arg("native-verify")
+                .arg(&dir)
+                .args(["1000", "7000"])
+                .output()?;
+            assert!(!native.status.success());
+            assert_eq!(native.stdout, scrub.stdout);
+            let parallel = Command::new(RECORDER)
+                .arg("native-verify")
+                .arg(&dir)
+                .args(["--parallel", "1000", "7000"])
+                .output()?;
+            assert!(!parallel.status.success());
+            assert_eq!(parallel.stdout, scrub.stdout);
+        }
         Ok(ranges(&String::from_utf8_lossy(&scrub.stdout)))
     };
     assert_eq!(
@@ -840,6 +997,15 @@ fn different_pictures_at_the_same_time_survive_a_page_boundary()
         .collect::<Vec<_>>();
     expected.insert(64, "126000-128000".into());
     assert_eq!(ranges(&rows), expected);
+    #[cfg(feature = "native-fragment")]
+    {
+        let parallel = Command::new(RECORDER)
+            .arg("native-verify")
+            .arg(&dir)
+            .args(["--parallel", "0", "134000"])
+            .output()?;
+        assert_eq!(String::from_utf8(success(parallel))?, rows);
+    }
     let scrub = Command::new(RECORDER)
         .arg("verify")
         .arg(&dir)

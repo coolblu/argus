@@ -1,0 +1,173 @@
+#!/usr/bin/python3 -I
+import argparse
+from contextlib import ExitStack, closing
+import fcntl
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import uuid
+
+
+POLICY = "storage.json"
+
+
+def private_folder(stack, path):
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError("Use an absolute folder path without links or parent traversal.")
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("Use a private folder owned by the recorder account with mode 0700.")
+    return fd
+
+
+def current(root):
+    try:
+        fd = os.open(POLICY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 65536):
+            raise ValueError("Check the existing storage file and its permissions.")
+        return stream.read(65537)
+
+
+def save(folder, name, data):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(name, flags, 0o600, dir_fd=folder), "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.fsync(folder)
+
+
+def connected_labels(root, data):
+    try:
+        fcntl.flock(root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise ValueError("Stop Argus before editing the list of folders beside connected drives.") from error
+    catalog = data / "library.sqlite"
+    if not os.path.lexists(catalog):
+        return []
+    info = catalog.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise ValueError("Check the recording catalog before changing drive setup.")
+    for suffix in ("-wal", "-journal"):
+        p = data / ("library.sqlite" + suffix)
+        if os.path.lexists(p) and p.lstat().st_size:
+            raise ValueError("Check the unfinished catalog journal before changing drive setup.")
+    with closing(sqlite3.connect(catalog.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recording_drives'").fetchone():
+            return []
+        return [row[0] for row in db.execute("SELECT label FROM recording_drives WHERE label IS NOT NULL")]
+
+
+def configure(stack, args):
+    root = private_folder(stack, args.data)
+    if not stat.S_ISREG(os.stat("service.json", dir_fd=root, follow_symlinks=False).st_mode):
+        raise ValueError("Choose the existing Argus Home data folder.")
+    pending = ".storage.json.pending"
+    try:
+        os.stat(pending, dir_fd=root, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("An earlier setup is pending. Review .storage.json.pending and any new marker first.")
+    previous = current(root)
+    policy = json.loads(previous) if previous is not None else {"locations": []}
+    if (not isinstance(policy, dict) or set(policy) - {"locations", "drive_setup"}
+            or not isinstance(policy.get("locations"), list) or policy.get("drive_setup") not in (None, "owner", "household")):
+        raise ValueError("Review the existing storage configuration first.")
+    enabling = args.drive_setup and args.drive_setup != policy.get("drive_setup")
+    if args.drive_setup:
+        policy["drive_setup"] = args.drive_setup
+    items = policy["locations"]
+    saved = connected_labels(root, args.data) if enabling or (policy.get("drive_setup") and args.add) else []
+    labels = {label.casefold() for label in saved}
+    if len(items) + len(saved) > 32 or any(item["label"].casefold() in labels for item in items):
+        raise ValueError("Review the names and number of existing recording locations before continuing.")
+    if not args.add:
+        if args.hold and previous is not None:
+            raise ValueError("Use --hold only for first setup. To pause an existing location, use Storage in Argus.")
+        if args.label or args.allow_same_filesystem or not (args.hold or args.drive_setup):
+            raise ValueError("Use --add for a folder, --hold for first setup or --drive-setup to enable the helper.")
+        if not enabling and args.drive_setup:
+            print("Drive setup is already enabled. No changes made.")
+            return
+    else:
+        if not args.label or args.label.strip() != args.label or len(args.label) > 48 or not args.label.isprintable():
+            raise ValueError("Choose a display name of 1 to 48 characters.")
+        directory = private_folder(stack, args.add)
+        reserved = ("media", "connections", "diagnostics")
+        if args.data.is_relative_to(args.add) or any(args.add.is_relative_to(args.data / name) for name in reserved):
+            raise ValueError("Choose a separate recording folder.")
+        if not args.allow_same_filesystem and os.fstat(directory).st_dev == os.fstat(root).st_dev:
+            raise ValueError("This is the catalog filesystem. Check the mount before proceeding.")
+        if args.label.casefold() in labels:
+            raise ValueError("Choose a name that is not already used by a connected drive.")
+        if len(items) + len(saved) >= 32:
+            raise ValueError("The location list is full.")
+        for item in items:
+            other = Path(item["path"])
+            if (item["label"].casefold() == args.label.casefold() or args.add.is_relative_to(other)
+                    or other.is_relative_to(args.add)):
+                raise ValueError("Use a new name and a non-overlapping folder.")
+        with os.scandir(directory) as contents:
+            if next(contents, None) is not None:
+                raise ValueError("Choose a dedicated empty folder. Existing files will not be adopted.")
+        identifier = uuid.uuid4().hex
+        items.append(dict(id=identifier, path=str(args.add), label=args.label,
+                          require_separate_device=not args.allow_same_filesystem))
+    data = (json.dumps(policy, ensure_ascii=False, indent=2) + "\n").encode()
+    if len(data) > 65536:
+        raise ValueError("The storage configuration is too large.")
+    if not args.apply:
+        print("Checks passed. No changes made. After verifying the physical drive, repeat with --apply.")
+        return
+    save(root, pending, data)
+    if current(root) != previous:
+        raise ValueError("The configuration changed during setup. Review the pending file.")
+    try:
+        if args.add:
+            save(directory, ".argus-volume", (identifier + "\n").encode())
+        os.replace(pending, POLICY, src_dir_fd=root, dst_dir_fd=root)
+    except OSError as err:
+        raise ValueError("Setup interrupted. Preserve .storage.json.pending and any new marker for review.") from err
+    os.fsync(root)
+    print("Storage configuration saved. Restart Argus to load it, then choose a location in Storage.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Offer a private folder for recordings, or start with saves paused.")
+    parser.add_argument("--data", required=True, type=Path, help="Absolute path to the private Argus Home data folder")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--hold", action="store_true", help="First setup with no recording locations")
+    action.add_argument("--add", type=Path, help="Absolute path to an empty, private recording folder")
+    parser.add_argument("--label", help="Name shown to everyone in Argus")
+    parser.add_argument("--allow-same-filesystem", action="store_true",
+                        help="Permit the recording folder to share the catalog filesystem")
+    parser.add_argument("--drive-setup", nargs="?", const="owner", choices=("owner", "household"),
+                        help="Allow the recorder owner (default) or the household to connect prepared drives")
+    parser.add_argument("--apply", action="store_true", help="Write the checked configuration and any new marker")
+    args = parser.parse_args()
+    os.umask(0o077)
+    if os.getuid() == 0:
+        parser.error("Run as the non-root recorder account.")
+    with ExitStack() as stack:
+        try:
+            configure(stack, args)
+        except (OSError, KeyError, TypeError, UnicodeError, json.JSONDecodeError, AttributeError, sqlite3.Error) as err:
+            parser.error("Could not prepare storage. Check the folders and existing files before retrying (" +
+                         type(err).__name__ + ").")
+        except ValueError as err:
+            parser.error(str(err))
+
+
+if __name__ == "__main__":
+    main()

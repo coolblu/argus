@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+export CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
+cargo test --locked -p argus-recorder --no-default-features --features native-fragment
+cargo test --locked -p argus-recorder --no-default-features --features native-archive
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/home-check"
+sh scripts/build-home
+python3 -I -B crates/argus-home/tests/acceptance.py "$CARGO_TARGET_DIR/release/argus-home"

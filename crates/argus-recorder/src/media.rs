@@ -196,9 +196,7 @@ pub(super) struct FrameClock {
     end: u64,
 }
 
-pub(super) fn supported_step(duration: u64) -> bool {
-    matches!(duration, 9000 | 6006 | 6000 | 3600 | 3003 | 3000)
-}
+pub(super) use crate::supported_step;
 
 impl FrameClock {
     pub(super) fn observe(&mut self, pts: u64, duration: u64) -> io::Result<()> {

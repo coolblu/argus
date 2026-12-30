@@ -2,6 +2,10 @@
 
 [Run benchmarks](methodology.md) · [Recording](recording.md) · [Detection](vision.md)
 
+Use [native checks](../docs/ci.md#local-checks) for Home. The measurements
+below compare the original archive recorder with FFmpeg. The
+[native codec experiments](codec-shadow.md) cover verification separately.
+
 ## FFmpeg vs Argus
 
 On the [Linux VM](#test-environment), Argus recorded and verified
@@ -143,13 +147,13 @@ Linux 6.18.64 x86-64 VM · AMD EPYC 9V74 · five vCPUs, four-core quota ·
 16 GiB memory limit · tmpfs · Rust 1.101.0 release · FFmpeg 7.1.5.
 
 These are synthetic, CPU-only measurements. No matching physical recorder
-results are available yet. For a comparison on another Linux host, install
-the [prerequisites](methodology.md#setup) and run the six-stream test.
+results are available yet. To repeat the six-stream test, use the
+[reference job prerequisites](methodology.md#setup) on a GitHub-hosted runner.
 
 ```sh
 cargo build --release --locked \
-  -p argus-recorder --features archive \
-  --target-dir target
+  --manifest-path benchmarks/reference/Cargo.toml --features archive \
+  --target-dir target/reference
 python3 -B benchmarks/compare_recording.py
 ```
 

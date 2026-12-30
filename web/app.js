@@ -201,7 +201,7 @@ function loadCamera() {
   let cursor = 0;
   const canvas = $("#track canvas");
   const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#82ccbb";
+  ctx.fillStyle = "#9698a2";
   ctx.fillRect(0, 0, canvas.width, 1);
   // A single raster spans the whole window. Per-clip CSS borders would
   // consume the track once the number of clips exceeds the pixel width.

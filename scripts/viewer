@@ -9,9 +9,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import subprocess as sp
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmarks"))
+from reference import require_hosted
+
+require_hosted()
 WEB = Path(__file__).resolve().parents[1] / "web"
 
 

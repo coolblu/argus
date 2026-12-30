@@ -1,6 +1,13 @@
 # Camera compatibility
 
-Argus records video supplied by a [local producer](inputs.md). Check the
+[Argus Home](home.md) offers guided eufy, Vivint, Ring and Nest setup
+for existing local RTSP feeds, finished exports and an optional
+[Home Assistant connection](home-connections.md). Home can list selected
+devices and request receive-only WebRTC views. A provider offer or a
+registered device alone cannot establish video compatibility. Check the
+vendor notes below for access, power, subscription and firmware constraints.
+
+The archive recorder saves video supplied by a [local producer](inputs.md). Check the
 video format first, then check how the camera grants access. A device
 that sends motion alerts may expose neither a live stream nor a recording.
 
@@ -9,8 +16,8 @@ that sends motion alerts may expose neither a live stream nor a recording.
 | [IP camera](#standards-based-ip-cameras) | Accept MPEG-TS, complete H.264 or HEVC pictures, or ordered H.264 RTP from a local producer. | Codec, timestamps, keyframes and stream access. |
 | [Vivint](#vivint) | The experimental RTSP reader can select a direct endpoint from a supported camera record. | Direct access, panel permissions and concurrent recording. |
 | [eufy](#eufy) | The experimental reader can open a short session on a supported, already published endpoint. | Camera or station ownership, power use and clip availability. |
-| [Ring](#ring) | Research only. | Account eligibility, webhook delivery, WebRTC sessions and clip rights. |
-| [Google Nest](#google-nest) | Research only. | Device Access, stream traits, Pub/Sub events and session expiry. |
+| [Ring](#ring) | Home accepts clips and bridged feeds. The optional connector filters out history entities. | Account eligibility, webhook delivery, WebRTC sessions and clip rights. |
+| [Google Nest](#google-nest) | Home accepts clips and bridged feeds. The optional connector supports requesting the Nest WebRTC data channel. | Device Access, stream traits, Pub/Sub events and session expiry. |
 | [Exported MP4](clip-import.md) | Inspect and import a completed clip on its own timeline. | Original file, supported codec and picture timing. |
 
 The [direct reader](direct.md) and [adapter tests](../benchmarks/recording.md#vendor-adapters)

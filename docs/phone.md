@@ -1,5 +1,9 @@
 # Review recordings on a phone or desktop
 
+> This guide covers the original archive workflow. Its FFmpeg and
+> legacy recorder examples belong to [hosted reference CI](ci.md#reference-comparisons).
+> For the native Linux recorder, use [Argus Home](home.md).
+
 The viewer opens a read-only snapshot of a selected H.264 recording window.
 **Verified** means the recorder checked the exported footage when it built
 the snapshot. It tells you nothing about the camera's current state.

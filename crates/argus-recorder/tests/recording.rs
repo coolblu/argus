@@ -1,4 +1,5 @@
 //! End-to-end capture tests using the public CLI and real media tools.
+#![cfg(feature = "ffmpeg")]
 
 use std::fs;
 use std::io::{self, Write};

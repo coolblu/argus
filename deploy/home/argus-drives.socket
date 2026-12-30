@@ -1,0 +1,13 @@
+[Unit]
+Description=Argus local drive setup
+
+[Socket]
+ListenStream=/run/argus-drives.sock
+Accept=yes
+SocketUser=argus
+SocketMode=0600
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

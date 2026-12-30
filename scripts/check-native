@@ -1,0 +1,114 @@
+#!/usr/bin/python3 -I
+import argparse
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+MEDIA = re.compile(r"ff(?:mpeg|probe|play)|(?:^|[^a-z0-9])(?:lib)?(?:avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|postproc)(?:$|[^a-z])", re.I)
+
+
+def output(*cmd):
+    return subprocess.check_output(cmd, cwd=ROOT, env=dict(os.environ, LC_ALL="C"), text=True)
+
+
+def check_sources():
+    packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
+    forbidden = sorted(p["name"] for p in packages if MEDIA.search(p["name"]))
+    if forbidden:
+        raise SystemExit(f"Media dependency in native lockfile: {forbidden}")
+    tree = output("cargo", "tree", "--locked", "--offline", "-p", "argus-recorder",
+                  "--edges", "normal", "--prefix", "none", "--depth", "1")
+    missing = {"rusty_h264-decoder", "rusty_h265", "argus-timeline", "rusqlite"} - {
+        line.split()[0] for line in tree.splitlines()
+    }
+    if missing:
+        raise SystemExit(f"Default native archive build is missing {sorted(missing)}")
+    for directory in ("crates/argus-home/src", "crates/argus-ingest/src", "deploy/home"):
+        for path in (ROOT / directory).rglob("*"):
+            if path.suffix in {".rs", ".py", ".service"} and MEDIA.search(path.read_text()):
+                raise SystemExit(f"Review direct media dependency in {path.relative_to(ROOT)}")
+    for path in (ROOT / "deploy/home").rglob("manifest.json"):
+        spec = json.loads(path.read_bytes())
+        if (spec.get("requirements") or spec.get("after_dependencies")
+                or set(spec.get("dependencies", [])) - {"camera"}):
+            raise SystemExit(f"Review additional connector dependencies in {path.name}")
+    print(f"Native default and connector dependencies checked ({len(packages)} locked packages)")
+
+
+def check_pair(folder):
+    allowed = {"libgcc_s.so.1", "libm.so.6", "libc.so.6", "ld-linux-x86-64.so.2",
+               "ld-linux-aarch64.so.1"}
+    for name in ("argus-home", "argus-recorder"):
+        binary = folder.resolve() / name
+        if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+            raise SystemExit(f"Expected a regular executable for {name}")
+        dynamic = output("readelf", "-dW", binary)
+        needed = set(re.findall(r"\(NEEDED\).+?\[(.*?)\]", dynamic))
+        if not needed or needed - allowed or re.search(r"\((?:RPATH|RUNPATH|AUDIT|FILTER|AUXILIARY)\)", dynamic):
+            raise SystemExit(f"Unexpected runtime linkage for {name}: {sorted(needed)}")
+        print(name, *sorted(needed))
+    recorder = folder.resolve() / "argus-recorder"
+    if not output(recorder, "--version").strip().endswith(" (native)") or "native-verify" not in output(recorder, "--help"):
+        raise SystemExit("Expected the native archive verifier beside Argus Home")
+
+
+def check_deb(path):
+    path = path.resolve(strict=True)
+    fields = output("dpkg-deb", "--field", path)
+    if (output("dpkg-deb", "--field", path, "Package").strip() != "argus-home"
+            or output("dpkg-deb", "--field", path, "Architecture").strip() != "amd64"):
+        raise SystemExit("Unexpected package name or architecture")
+    if re.search(r"^(?:Pre-Depends|Recommends|Suggests|Enhances|Conflicts|Breaks|Replaces|Provides):", fields, re.M | re.I):
+        raise SystemExit("Unexpected package relationships")
+    deps = output("dpkg-deb", "--field", path, "Depends")
+    names = {re.sub(r"\s*\(>= [^()]+\)$", "", p.strip()) for p in deps.split(",")}
+    if names != {"util-linux", "libc6", "libgcc-s1"}:
+        raise SystemExit(f"Unexpected Debian dependencies: {sorted(names)}")
+    for part, dirs, files, mode in [
+        ("--ctrl-tarfile", {"."}, {"control"}, 0o644),
+        ("--fsys-tarfile", {".", "usr", "usr/lib", "usr/lib/argus-home"},
+         {"usr/lib/argus-home/argus-home", "usr/lib/argus-home/argus-recorder"}, 0o755),
+    ]:
+        packed = subprocess.check_output(["dpkg-deb", part, path])
+        with tarfile.open(fileobj=io.BytesIO(packed)) as archive:
+            for item in archive:
+                name = item.name.removeprefix("./")
+                wanted = dirs if item.isdir() else files
+                if (not (item.isdir() or item.isfile()) or name not in wanted
+                        or item.uid != 0 or item.gid != 0 or item.mode != (0o755 if item.isdir() else mode)):
+                    raise SystemExit(f"Unexpected package entry: {name}")
+                wanted.remove(name)
+            if dirs or files:
+                raise SystemExit(f"Missing package entries: {sorted(dirs | files)}")
+    print("Only the native pair and package control file present")
+
+
+def check_host():
+    tools = [name for name in ("ffmpeg", "ffprobe", "ffplay") if shutil.which(name)]
+    packages = output("dpkg-query", "-W", "-f=" + r"${source:Package} ${db:Status-Status}\n")
+    if tools or "ffmpeg installed" in packages.splitlines():
+        raise SystemExit("The native CI image must be free of FFmpeg tools and libraries")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--clean-host", action="store_true", help="also verify the Debian CI image")
+    artifact = parser.add_mutually_exclusive_group()
+    artifact.add_argument("--pair", type=Path, help="check the compiled Home and recorder pair")
+    artifact.add_argument("--deb", type=Path, help="check package payload, hooks and dependencies")
+    options = parser.parse_args()
+    if options.clean_host:
+        check_host()
+    if options.pair:
+        check_pair(options.pair)
+    elif options.deb:
+        check_deb(options.deb)
+    else:
+        check_sources()

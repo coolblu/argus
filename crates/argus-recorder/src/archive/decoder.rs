@@ -1,21 +1,35 @@
 //! One fault-isolated decoder per active source. Never carry reference
 //! pictures across fragment boundaries, even for the same camera.
-mod timing;
-mod video;
-use super::{Fragment, Replay, analysis};
+#[cfg(feature = "codec-shadow")]
+pub(super) mod shadow;
+#[cfg(feature = "archive")]
+use super::analysis;
+use super::{Fragment, Replay};
+use crate::fragment::REPLY;
+#[cfg(feature = "archive")]
+use crate::fragment::{Codec, Run, invalid};
+#[cfg(feature = "archive")]
 use crate::{
     media::FrameClock,
     samples::{Motion, Preview, Target, readable_i420},
 };
+#[cfg(feature = "archive")]
 use ffmpeg_next::{self as av, codec, decoder, frame};
+#[cfg(feature = "archive")]
+use ffmpeg_next::{Packet, Rational};
 use rustix::net::{
     self, AddressFamily, SocketFlags, SocketType,
     sockopt::{self, Timeout},
 };
 use std::fs::File;
-use std::io::{self, Read, Seek, Write};
+#[cfg(feature = "archive")]
+use std::io::Read;
+use std::io::{self, Seek, Write};
 use std::ops::Range;
-use std::os::fd::{AsFd, AsRawFd};
+#[cfg(feature = "archive")]
+use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
+#[cfg(feature = "archive")]
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::{Child, Stdio};
@@ -23,13 +37,11 @@ use std::time::Duration;
 
 pub(super) const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 
-// Private decoder reply: two 90 kHz bounds, the preview delivery count
-// and a picture classification with a process-local comparison value.
-const REPLY: usize = 22;
 // Reserved picture tag on the empty span. H.264 can return INVALIDDATA
 // for a failed get_buffer(), even on byte-identical, playable input.
 const INCONCLUSIVE: u8 = 0xff;
 
+#[cfg(feature = "archive")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pictures {
     Unknown,
@@ -40,11 +52,13 @@ pub(crate) enum Pictures {
 
 pub(crate) struct Decoded {
     pub(crate) span: Range<u64>,
+    #[cfg(feature = "archive")]
     pub(crate) pictures: Pictures,
 }
 
 // These checksums are hints only. Never expose them in logs, grant coverage
 // or discard an image based on a match. Decoder padding is uninitialized.
+#[cfg(feature = "archive")]
 #[derive(Default)]
 struct Scene {
     first: Option<u32>,
@@ -53,6 +67,7 @@ struct Scene {
     sequence: crc32fast::Hasher,
 }
 
+#[cfg(feature = "archive")]
 impl Scene {
     fn observe(&mut self, picture: &frame::Video) {
         let mut pixels = crc32fast::Hasher::new();
@@ -91,22 +106,76 @@ impl Scene {
     }
 }
 
+#[cfg(feature = "archive")]
+impl Run<'_> {
+    // When the opener outweighs all following H.264 pictures, frame
+    // threads can cost more than they save. Long or high-resolution
+    // groups still benefit from parallel reconstruction even at low rates.
+    fn start(&mut self) -> io::Result<(Option<Packet>, usize)> {
+        let pixels = u64::from(self.video.pixels) * u64::from(self.remaining());
+        let opener = self.packet()?;
+        let serial = self.video.id == Codec::H264
+            && (1..=20 * 1920 * 1080).contains(&pixels)
+            && opener
+                .as_ref()
+                .is_some_and(|p| p.size() as u64 >= self.remaining_bytes());
+        Ok((opener, if serial { 1 } else { 2 }))
+    }
+
+    fn packet(&mut self) -> io::Result<Option<Packet>> {
+        let Some(sample) = self.sample()? else {
+            return Ok(None);
+        };
+        // Frame threads may still read a previous packet after receive_frame
+        // reports EAGAIN. Each sample needs its own ref-counted backing.
+        let mut packet = Packet::new(sample.size);
+        let data = packet
+            .data_mut()
+            .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
+        sample.read_into(data)?;
+        packet.set_pts(Some(sample.pts));
+        packet.set_dts(Some(sample.pts));
+        packet.set_duration(sample.duration.into());
+        Ok(Some(packet))
+    }
+    fn check(&self, duration: u64, rate: Option<Rational>) -> io::Result<()> {
+        // Packet durations come from the container. Check the codec's own
+        // clock after decoding, including in-band changes to the sequence.
+        let rate = rate.ok_or_else(|| invalid("missing encoded frame rate"))?;
+        if u64::from(self.step()) != duration
+            || rate.numerator() <= 0
+            || rate.denominator() <= 0
+            || i64::from(rate.numerator()) * i64::from(self.step())
+                != 90_000 * i64::from(rate.denominator())
+        {
+            return Err(invalid("declared timing differs from decoded timing"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "archive")]
 fn decode(
     path: &Path,
     frame: &mut frame::Video,
+    thread_override: Option<usize>,
     mut observe: impl FnMut(&mut frame::Video, u64, bool) -> io::Result<()>,
 ) -> Result<Range<u64>, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
-    let mut run = timing::Run::read(&file)?;
+    let mut run = Run::read(&file)?;
     let (mut packet, threads) = run.start()?;
-    let codec = decoder::find(run.video.id).ok_or("missing video decoder")?;
+    let codec = decoder::find(match run.video.id {
+        Codec::H264 => codec::Id::H264,
+        Codec::Hevc => codec::Id::HEVC,
+    })
+    .ok_or("missing video decoder")?;
     let mut ctx = codec::context::Context::new_with_codec(codec).decoder();
     ctx.set_extradata(Some(&run.video.config));
     ctx.set_packet_time_base(av::Rational(1, 90000));
     ctx.check(decoder::Check::CRC | decoder::Check::EXPLODE);
     ctx.set_threading(codec::threading::Config {
         kind: codec::threading::Type::Frame,
-        count: threads,
+        count: thread_override.unwrap_or(threads),
     });
     let mut video = ctx.video()?;
     let mut timing = FrameClock::default();
@@ -150,12 +219,14 @@ fn decode(
 
 // Review and live handoff select the same pictures. Keep the dimensions
 // fixed even when an intervening frame isn't selected.
+#[cfg(feature = "archive")]
 #[derive(Default)]
 struct Selection {
     motion: Motion,
     dimensions: Option<(u32, u32)>,
 }
 
+#[cfg(feature = "archive")]
 impl Selection {
     fn select(&mut self, picture: &frame::Video, pts: u64, first: bool) -> io::Result<bool> {
         let (w, h) = (picture.width(), picture.height());
@@ -170,6 +241,7 @@ impl Selection {
     }
 }
 
+#[cfg(feature = "archive")]
 fn write_picture(out: &mut impl Write, time: u64, picture: &frame::Video) -> io::Result<()> {
     out.write_all(&time.to_le_bytes())?;
     for i in 0..3 {
@@ -189,12 +261,14 @@ fn write_picture(out: &mut impl Write, time: u64, picture: &frame::Video) -> io:
 
 // A requested review writes directly to its output pipe. It needs no
 // analysis socket, file-size allowance or shared memory file for pixels.
+#[cfg(feature = "archive")]
 #[derive(Default)]
 struct Review {
     choice: Selection,
     frames: Vec<(u64, frame::Video)>,
 }
 
+#[cfg(feature = "archive")]
 impl Review {
     fn observe(&mut self, picture: &mut frame::Video, pts: u64, first: bool) -> io::Result<()> {
         if self.choice.select(picture, pts, first)? {
@@ -224,6 +298,7 @@ impl Review {
     }
 }
 
+#[cfg(feature = "archive")]
 pub(super) fn review(input: &File, expected: &Range<u64>, ticks: bool) -> io::Result<()> {
     av::init().map_err(io::Error::other)?;
     let mut selected = Review::default();
@@ -231,6 +306,7 @@ pub(super) fn review(input: &File, expected: &Range<u64>, ticks: bool) -> io::Re
     let actual = decode(
         Path::new(&path),
         &mut frame::Video::empty(),
+        None,
         |frame, pts, first| selected.observe(frame, pts, first),
     )
     .map_err(|e| super::invalid(&e.to_string()))?;
@@ -243,6 +319,7 @@ pub(super) fn review(input: &File, expected: &Range<u64>, ticks: bool) -> io::Re
 // Retaining AVFrame references can force the codec to allocate extra
 // pictures just to finish verification. Stage candidates as they arrive.
 // The file stays private until the entire fragment passes.
+#[cfg(feature = "archive")]
 #[derive(Default)]
 struct Batch {
     choice: Selection,
@@ -250,6 +327,7 @@ struct Batch {
     count: u32,
 }
 
+#[cfg(feature = "archive")]
 impl Batch {
     fn observe(&mut self, picture: &frame::Video, pts: u64, first: bool) -> io::Result<()> {
         use rustix::fs::{MemfdFlags, memfd_create};
@@ -311,14 +389,17 @@ impl Batch {
 }
 
 #[derive(Clone, Copy)]
+#[repr(u8)]
 pub(super) enum Request {
-    Verify = 1,
+    Verify = crate::fragment::VERIFY,
+    #[cfg(feature = "archive")]
     Inspect,
+    #[cfg(feature = "archive")]
     Select,
 }
 
 pub(super) enum Verdict {
-    Verified(Decoded, Option<File>),
+    Verified(Decoded, #[cfg(feature = "archive")] Option<File>),
     Rejected,
     Inconclusive,
 }
@@ -326,6 +407,7 @@ pub(super) enum Verdict {
 // A negative verdict permanently excludes the group. A worker that could
 // not read its input must instead exit without a verdict, so the supervisor
 // retries the checked bytes and preserves pending work if the fault persists.
+#[cfg(feature = "archive")]
 fn unavailable(error: &(dyn std::error::Error + 'static)) -> bool {
     use av::error::{EACCES, EAGAIN, EINTR, EIO, EMFILE, ENFILE, ENOENT, ENOMEM, ENOSPC, EPERM};
     if let Some(e) = error.downcast_ref::<io::Error>() {
@@ -351,6 +433,7 @@ fn unavailable(error: &(dyn std::error::Error + 'static)) -> bool {
     )
 }
 
+#[cfg(feature = "archive")]
 pub(crate) fn worker(target: Option<&Path>, adaptive: bool) -> io::Result<()> {
     let mut preview = target.map(|path| Preview::new(path, adaptive));
     av::init().map_err(io::Error::other)?;
@@ -358,34 +441,43 @@ pub(crate) fn worker(target: Option<&Path>, adaptive: bool) -> io::Result<()> {
     // exactly one outstanding request and its reply, never the video.
     let mut channel = File::from(io::stdout().as_fd().try_clone_to_owned()?);
     let mut frame = frame::Video::empty();
+    let mode = std::env::var_os("ARGUS_SHADOW_VERIFY");
+    let path = Path::new("/proc/self/fd/0");
     let mut token = [0];
     while channel.read(&mut token)? != 0 {
         let mut scene = (token != [Request::Verify as u8]).then(Scene::default);
         let mut selected = (token == [Request::Select as u8]).then(Batch::default);
         let mut reply = [0; REPLY];
-        let span = match decode(
-            Path::new("/proc/self/fd/0"),
-            &mut frame,
-            |picture, pts, first| {
-                if let Some(summary) = &mut scene {
-                    if readable_i420(picture) {
-                        summary.observe(picture);
-                    } else {
-                        scene = None;
-                    }
+        let observe = |picture: &mut frame::Video, pts, first| {
+            if let Some(summary) = &mut scene {
+                if readable_i420(picture) {
+                    summary.observe(picture);
+                } else {
+                    scene = None;
                 }
-                if let Some(sample) = &mut preview {
-                    sample.observe(picture, pts, first);
-                }
-                if let Some(batch) = &mut selected
-                    && (u64::from(picture.width()) * u64::from(picture.height()) > analysis::PIXELS
-                        || batch.observe(picture, pts, first).is_err())
-                {
-                    selected = None;
-                }
-                Ok(())
-            },
-        ) {
+            }
+            if let Some(sample) = &mut preview {
+                sample.observe(picture, pts, first);
+            }
+            if let Some(batch) = &mut selected
+                && (u64::from(picture.width()) * u64::from(picture.height()) > analysis::PIXELS
+                    || batch.observe(picture, pts, first).is_err())
+            {
+                selected = None;
+            }
+            Ok(())
+        };
+        let result = match mode.as_deref() {
+            None => decode(path, &mut frame, None, observe),
+            #[cfg(feature = "codec-shadow")]
+            Some(value) if value == "1" => shadow::checked(path, &mut frame, observe),
+            _ => {
+                return Err(io::Error::other(
+                    "ARGUS_SHADOW_VERIFY requires codec-shadow and value 1",
+                ));
+            }
+        };
+        let span = match result {
             Ok(span) => span,
             Err(e) if unavailable(e.as_ref()) => return Err(io::Error::other(e.to_string())),
             Err(e) => {
@@ -428,7 +520,11 @@ struct Process {
 }
 
 impl Process {
-    fn spawn(target: Option<&Target>, file: &File) -> io::Result<Self> {
+    fn spawn(
+        worker: &str,
+        target: Option<&(std::path::PathBuf, bool)>,
+        file: &File,
+    ) -> io::Result<Self> {
         let (socket, peer) = net::socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -445,12 +541,21 @@ impl Process {
         // the mmap threshold and retains those pages between decode bursts.
         #[cfg(target_env = "gnu")]
         if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
-            command.env("MALLOC_MMAP_THRESHOLD_", "32768");
+            let threshold = if worker == "native-worker90k" {
+                "4194304"
+            } else {
+                "32768"
+            };
+            command.env("MALLOC_MMAP_THRESHOLD_", threshold);
+        }
+        #[cfg(target_env = "gnu")]
+        if worker == "native-worker90k" && std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
+            command.env("MALLOC_TRIM_THRESHOLD_", "16777216");
         }
         let child = command
-            .arg("decode-worker90k")
-            .args(target.map(|t| &t.path))
-            .args(target.is_some_and(|t| t.adaptive).then_some("adaptive"))
+            .arg(worker)
+            .args(target.map(|t| &t.0))
+            .args(target.is_some_and(|t| t.1).then_some("adaptive"))
             .stdin(view)
             .stdout(Stdio::from(peer))
             .spawn()?;
@@ -468,7 +573,27 @@ impl Process {
     fn request(&mut self, request: Request) -> io::Result<Verdict> {
         self.channel.write_all(&[request as u8])?;
         let mut reply = [0; REPLY];
+        #[cfg(feature = "archive")]
         let batch = analysis::receive(&self.channel, &mut reply)?;
+        #[cfg(not(feature = "archive"))]
+        {
+            let message = rustix::io::retry_on_intr(|| {
+                net::recvmsg(
+                    &self.channel,
+                    &mut [io::IoSliceMut::new(&mut reply)],
+                    &mut net::RecvAncillaryBuffer::default(),
+                    net::RecvFlags::empty(),
+                )
+            })?;
+            if message.bytes != REPLY
+                || message
+                    .flags
+                    .intersects(net::ReturnFlags::TRUNC | net::ReturnFlags::CTRUNC)
+                || reply[16..].iter().any(|&x| x != 0)
+            {
+                return Err(super::invalid("invalid native verdict"));
+            }
+        }
         let time = |bytes: &[u8]| {
             let mut b = [0; 8];
             b.copy_from_slice(bytes);
@@ -494,16 +619,21 @@ impl Process {
                 self.skipped += 1;
             }
         }
-        let mut value = [0; 4];
-        value.copy_from_slice(&reply[18..]);
-        let sum = u32::from_le_bytes(value);
-        let pictures = match reply[17] {
-            1 => Pictures::Single(sum),
-            2 => Pictures::Unchanged(sum),
-            3 => Pictures::Changing(sum),
-            _ => Pictures::Unknown,
-        };
-        Ok(Verdict::Verified(Decoded { span, pictures }, batch))
+        #[cfg(not(feature = "archive"))]
+        return Ok(Verdict::Verified(Decoded { span }));
+        #[cfg(feature = "archive")]
+        {
+            let mut value = [0; 4];
+            value.copy_from_slice(&reply[18..]);
+            let sum = u32::from_le_bytes(value);
+            let pictures = match reply[17] {
+                1 => Pictures::Single(sum),
+                2 => Pictures::Unchanged(sum),
+                3 => Pictures::Changing(sum),
+                _ => Pictures::Unknown,
+            };
+            Ok(Verdict::Verified(Decoded { span, pictures }, batch))
+        }
     }
 }
 
@@ -529,22 +659,40 @@ pub(super) fn scratch() -> io::Result<File> {
 }
 
 pub(super) struct Decoder {
+    worker: &'static str,
     child: Option<Process>,
-    target: Option<Target>,
+    target: Option<(std::path::PathBuf, bool)>,
     file: File,
 }
 impl Decoder {
+    #[cfg(feature = "archive")]
     pub(super) fn new(target: Option<&Target>) -> io::Result<Self> {
         Ok(Self {
+            worker: "decode-worker90k",
             child: None,
-            target: target.cloned(),
+            target: target.map(|t| (t.path.clone(), t.adaptive)),
             file: scratch()?,
         })
     }
 
+    #[cfg(feature = "native-fragment")]
+    pub(super) fn native() -> io::Result<Self> {
+        Ok(Self {
+            worker: "native-worker90k",
+            child: None,
+            target: None,
+            file: scratch()?,
+        })
+    }
+
+    #[cfg(feature = "archive")]
     pub(super) fn prepare(&mut self) -> io::Result<()> {
         if self.child.is_none() {
-            self.child = Some(Process::spawn(self.target.as_ref(), &self.file)?);
+            self.child = Some(Process::spawn(
+                self.worker,
+                self.target.as_ref(),
+                &self.file,
+            )?);
         }
         Ok(())
     }
@@ -573,6 +721,7 @@ impl Decoder {
         Ok(replay)
     }
 
+    #[cfg(feature = "archive")]
     pub(super) fn verify_clip_part(&mut self, init: &[u8], body: &[u8]) -> io::Result<Range<u64>> {
         self.file.rewind()?;
         self.file.write_all(init)?;
@@ -593,7 +742,7 @@ impl Decoder {
     fn request(&mut self, request: Request) -> io::Result<Verdict> {
         let mut child = match self.child.take() {
             Some(child) => child,
-            None => Process::spawn(self.target.as_ref(), &self.file)?,
+            None => Process::spawn(self.worker, self.target.as_ref(), &self.file)?,
         };
         let result = match child.request(request) {
             Ok(verdict @ (Verdict::Verified(..) | Verdict::Rejected)) => verdict,
@@ -604,7 +753,7 @@ impl Decoder {
                     eprintln!("inconclusive decode, retrying fragment");
                 }
                 drop(child);
-                child = Process::spawn(self.target.as_ref(), &self.file)?;
+                child = Process::spawn(self.worker, self.target.as_ref(), &self.file)?;
                 let second = child.request(request)?;
                 if matches!(second, Verdict::Inconclusive) {
                     first?;
@@ -617,6 +766,7 @@ impl Decoder {
     }
 }
 
+#[cfg(feature = "archive")]
 #[cfg(test)]
 #[test]
 fn review_and_handoff_keep_the_two_selected_exact_pictures_without_padding() -> io::Result<()> {

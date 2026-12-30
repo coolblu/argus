@@ -1,27 +1,64 @@
 //! One fixed-cadence track run in the recorder's fragmented MP4 layout.
-use super::super::{MAX_BYTES, invalid};
-use super::video::{Video, after_dates, child, only};
-use ffmpeg_next::{Packet, Rational};
+#[cfg(feature = "native-fragment")]
+pub(crate) mod native;
+mod video;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::io::{self, BufReader, Read};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
+pub(crate) use video::Codec;
+use video::{Video, after_dates, child, only};
 
-pub(super) struct Run<'a> {
-    pub(super) video: Video,
+// Bound allocations even for a damaged size field or a missing keyframe.
+pub(crate) const MAX_BYTES: u64 = 64 << 20;
+// Private decoder reply: two 90 kHz bounds, the preview delivery count
+// and a picture classification with a process-local comparison value.
+pub(crate) const REPLY: usize = 22;
+pub(crate) const VERIFY: u8 = 1;
+pub(crate) fn invalid(msg: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, msg.to_owned())
+}
+
+pub(crate) struct Sample<'a> {
+    file: &'a File,
+    video: &'a Video,
+    offset: u64,
+    pub(crate) size: usize,
+    pub(crate) pts: i64,
+    pub(crate) duration: u32,
+}
+impl Sample<'_> {
+    pub(crate) fn read_into(&self, data: &mut [u8]) -> io::Result<()> {
+        if data.len() != self.size {
+            return Err(invalid("sample buffer size mismatch"));
+        }
+        self.file.read_exact_at(data, self.offset)?;
+        self.video.check(data)
+    }
+}
+
+pub(crate) struct Run<'a> {
+    pub(crate) video: Video,
     start: u64,
     duration: u32,
     pts: u64,
     table: BufReader<&'a File>,
     flags: u32,
     default_size: u32,
+    delay: i64,
     offset: u64,
     end: u64,
     unsent: u32,
+    indexed: bool,
 }
 
 impl<'a> Run<'a> {
-    pub(super) fn read(file: &'a File) -> io::Result<Self> {
+    pub(crate) fn read(file: &'a File) -> io::Result<Self> {
+        Self::read_timed(file, false)
+    }
+
+    fn read_timed(file: &'a File, offsets: bool) -> io::Result<Self> {
         let end = file.metadata()?.len();
         let mut left = u32::try_from(end)
             .ok()
@@ -33,7 +70,7 @@ impl<'a> Run<'a> {
         let movie = take(&mut input, &mut left, *b"moov")?;
         let mut bytes = vec![0; movie as usize];
         input.read_exact(&mut bytes)?;
-        let (mut defaults, origin, video) = movie_defaults(&bytes)?;
+        let (mut defaults, (origin, delay), video) = movie_defaults(&bytes)?;
 
         let mut moof = take(&mut input, &mut left, *b"moof")?;
         // default-base-is-moof, including the moof and mdat box headers.
@@ -62,7 +99,10 @@ impl<'a> Run<'a> {
         if track != 0 {
             return Err(invalid("expected one track run"));
         }
-        let (count, flags) = samples(&mut input, size, offset)?;
+        let (count, flags) = samples(&mut input, size, offset, offsets)?;
+        if delay != 0 && flags & 0x0100_0800 != 0x800 {
+            return Err(invalid("media edit needs unsigned composition offsets"));
+        }
         // Keep the cursor at the first sample entry. Positional reads let us
         // feed packets without allocating a second table of offsets or sizes.
         let mut header = [0; 8];
@@ -79,27 +119,30 @@ impl<'a> Run<'a> {
             table: input,
             flags,
             default_size: defaults.size,
+            delay,
             offset: end - u64::from(bytes),
             end,
             unsent: count,
+            indexed: false,
         })
     }
 
-    // When the opener outweighs all following H.264 pictures, frame
-    // threads can cost more than they save. Long or high-resolution
-    // groups still benefit from parallel reconstruction even at low rates.
-    pub(super) fn start(&mut self) -> io::Result<(Option<Packet>, usize)> {
-        let pixels = u64::from(self.video.pixels) * u64::from(self.unsent);
-        let opener = self.packet()?;
-        let serial = self.video.id == ffmpeg_next::codec::Id::H264
-            && (1..=20 * 1920 * 1080).contains(&pixels)
-            && opener
-                .as_ref()
-                .is_some_and(|p| p.size() as u64 >= self.end - self.offset);
-        Ok((opener, if serial { 1 } else { 2 }))
+    #[cfg(feature = "archive")]
+    pub(crate) fn remaining(&self) -> u32 {
+        self.unsent
     }
 
-    pub(super) fn packet(&mut self) -> io::Result<Option<Packet>> {
+    #[cfg(feature = "archive")]
+    pub(crate) fn remaining_bytes(&self) -> u64 {
+        self.end - self.offset
+    }
+
+    #[cfg(feature = "archive")]
+    pub(crate) fn step(&self) -> u32 {
+        self.duration
+    }
+
+    pub(crate) fn sample(&mut self) -> io::Result<Option<Sample<'_>>> {
         if self.unsent == 0 {
             if self.offset != self.end {
                 return Err(invalid("unclaimed video bytes"));
@@ -124,43 +167,50 @@ impl<'a> Run<'a> {
         if size == 0 || u64::from(size) > self.end - self.offset {
             return Err(invalid("invalid video sample size"));
         }
-        if !crate::media::supported_step(self.duration.into()) {
+        if self.indexed {
+            if self.duration != 1 || self.start != 0 || self.delay != 0 {
+                return Err(invalid("expected a zero-based picture index"));
+            }
+        } else if !crate::supported_step(self.duration.into()) {
             return Err(invalid("expected contiguous fixed-rate video"));
         }
         let pts = i64::try_from(self.pts).map_err(|_| invalid("sample timestamp overflow"))?;
-        // Frame threads may still read a previous packet after receive_frame
-        // reports EAGAIN. Each sample needs its own ref-counted backing.
-        let mut packet = Packet::new(size as usize);
-        let data = packet
-            .data_mut()
-            .ok_or(io::Error::from(io::ErrorKind::OutOfMemory))?;
-        self.table.get_ref().read_exact_at(data, self.offset)?;
-        self.video.check(data)?;
-        packet.set_pts(Some(pts));
-        packet.set_dts(Some(pts));
-        packet.set_duration(self.duration.into());
+        let pts = if self.flags & 0x800 == 0 {
+            pts
+        } else {
+            let raw = word(&mut self.table)?;
+            let delta = if self.flags >> 24 == 1 {
+                i64::from(i32::from_be_bytes(raw.to_be_bytes()))
+            } else {
+                i64::from(raw) - self.delay
+            };
+            let step = i64::from(self.duration);
+            if delta % step != 0
+                || delta.abs() > 16 * step
+                || self.delay % step != 0
+                || self.delay > 16 * step
+            {
+                return Err(invalid("invalid composition offset"));
+            }
+            pts.checked_add(delta)
+                .filter(|&p| u64::try_from(p).is_ok_and(|t| t >= self.start))
+                .ok_or_else(|| invalid("invalid presentation time"))?
+        };
+        let sample = Sample {
+            file: self.table.get_ref(),
+            video: &self.video,
+            offset: self.offset,
+            size: size as usize,
+            pts,
+            duration: self.duration,
+        };
         self.offset += u64::from(size);
         self.pts += u64::from(self.duration);
         self.unsent -= 1;
-        Ok(Some(packet))
+        Ok(Some(sample))
     }
 
-    pub(super) fn check(&self, duration: u64, rate: Option<Rational>) -> io::Result<()> {
-        // Packet durations come from the container. Check the codec's own
-        // clock after decoding, including in-band changes to the sequence.
-        let rate = rate.ok_or_else(|| invalid("missing encoded frame rate"))?;
-        if u64::from(self.duration) != duration
-            || rate.numerator() <= 0
-            || rate.denominator() <= 0
-            || i64::from(rate.numerator()) * i64::from(self.duration)
-                != 90_000 * i64::from(rate.denominator())
-        {
-            return Err(invalid("declared timing differs from decoded timing"));
-        }
-        Ok(())
-    }
-
-    pub(super) fn finish(self, span: &Range<u64>) -> io::Result<()> {
+    pub(crate) fn finish(&self, span: &Range<u64>) -> io::Result<()> {
         if *span != (self.start..self.pts) {
             return Err(invalid("decoded span differs from sample table"));
         }
@@ -180,7 +230,7 @@ fn wide(input: &mut impl Read) -> io::Result<u64> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-pub(super) fn header(input: &mut impl Read, left: &mut u32) -> io::Result<([u8; 4], u32)> {
+fn header(input: &mut impl Read, left: &mut u32) -> io::Result<([u8; 4], u32)> {
     let size = word(input)?;
     if !(8..=*left).contains(&size) {
         return Err(invalid("invalid nested box length"));
@@ -207,7 +257,7 @@ struct Defaults {
 
 // The recorder writes a normal-speed edit from media zero, optionally
 // preceded by one empty edit carrying the source or Unix origin.
-fn track_origin(track: &[u8]) -> io::Result<u64> {
+fn track_origin(track: &[u8]) -> io::Result<(u64, i64)> {
     let mut list = only(child(track, *b"edts")?, *b"elst")?;
     let edits = list.len();
     let input = &mut list;
@@ -222,6 +272,7 @@ fn track_origin(track: &[u8]) -> io::Result<u64> {
         return Err(invalid("invalid edit list length"));
     }
     let mut shift = 0;
+    let mut delay = 0;
     for remaining in (0..count).rev() {
         let (duration, time) = if width == 12 {
             (u64::from(word(input)?), u64::from(word(input)?))
@@ -233,18 +284,20 @@ fn track_origin(track: &[u8]) -> io::Result<u64> {
         }
         match remaining {
             1 if time == empty => shift = duration,
-            0 if duration == 0 && time == 0 => {}
+            0 if duration == 0 => {
+                delay = i64::from(i32::try_from(time).map_err(|_| invalid("bad edit time"))?);
+            }
             _ => return Err(invalid("invalid media edit")),
         }
     }
-    Ok(shift)
+    Ok((shift, delay))
 }
 
-fn movie_defaults(movie: &[u8]) -> io::Result<(Defaults, u64, Video)> {
+fn movie_defaults(movie: &[u8]) -> io::Result<(Defaults, (u64, i64), Video)> {
     let scale = after_dates(child(movie, *b"mvhd")?)?;
     let track_box = child(movie, *b"trak")?;
     let origin = track_origin(track_box)?;
-    if scale == 0 || (origin != 0 && scale != 90_000) {
+    if scale == 0 || (origin.0 != 0 && scale != 90_000) {
         return Err(invalid("expected exact edit timescale"));
     }
     let track = after_dates(child(track_box, *b"tkhd")?)?;
@@ -287,15 +340,16 @@ impl Defaults {
     }
 }
 
-fn samples(input: &mut impl Read, size: u32, offset: u32) -> io::Result<(u32, u32)> {
+fn samples(input: &mut impl Read, size: u32, offset: u32, offsets: bool) -> io::Result<(u32, u32)> {
     let flags = word(input)?;
     let count = word(input)?;
-    let stride = 4 * (flags & 0x700).count_ones();
+    let stride = 4 * (flags & 0xf00).count_ones();
     let first_flags = flags & 0x04 != 0;
     let header_bytes = if first_flags { 16_u64 } else { 12 };
     // The muxer writes a data offset, optional first-sample flags, then
     // zero or more of duration, size and flags per sample. No composition offsets.
-    if flags & !0x704 != 1
+    let valid = if offsets { 0x0100_0f04 } else { 0x704 };
+    if flags & !valid != 1
         || (first_flags && flags & 0x400 != 0)
         || count == 0
         || u64::from(size) != header_bytes + u64::from(count) * u64::from(stride)

@@ -1,0 +1,250 @@
+--- a/src/frame_mt.rs
++++ b/src/frame_mt.rs
+@@ -38,9 +38,9 @@
+     // experiment is only reachable under `--features knobs`, and left runtime it
+     // keeps its whole path linked into every shipping decoder.
+     #[cfg(not(feature = "knobs"))]
+     {
+-        false
++        true
+     }
+     #[cfg(feature = "knobs")]
+     {
+         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -56,32 +56,15 @@
+     // `publish_filtered_rows_to_slot`, the strip copy, which is pure weight in a
+     // build that can never turn it on.
+     #[cfg(not(feature = "knobs"))]
+     {
+-        false
++        true
+     }
+     #[cfg(feature = "knobs")]
+     {
+         static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+         *V.get_or_init(|| std::env::var_os("RS_H264_ROW_PUB").is_some_and(|v| v == "1"))
+     }
+-}
+-
+-/// Min published luma rows on an in-flight dep before early-starting when strip
+-/// publish is on. Without strip publish, any in-flight dep is enough (MC parks).
+-const EARLY_LEAD_ROWS: usize = 32;
+-
+-fn dep_allows_early(inflight: &HashMap<usize, Ref>, d: usize) -> bool {
+-    let Some(r) = inflight.get(&d) else {
+-        return false;
+-    };
+-    if r.frozen.get().is_some() {
+-        return true;
+-    }
+-    if !row_publish_on() {
+-        return true;
+-    }
+-    r.ready_rows.load(std::sync::atomic::Ordering::Acquire) >= EARLY_LEAD_ROWS
+ }
+
+ /// Parameter sets in force at one point of the stream.
+ #[derive(Clone, Default)]
+@@ -455,20 +438,20 @@
+         let mut next_commit = 0usize;
+         let mut inflight_n = 0usize;
+         let mut pending: HashMap<usize, JobOut> = HashMap::new();
+         let mut frames_out = 0usize;
+-        let mut gop: Vec<(i32, YuvFrame)> = Vec::new();
++        let mut last_display = None;
+
+         while next_commit < n {
+-            while next_submit < n && inflight_n < threads * 2 {
++            while next_submit < n && inflight_n < threads {
+                 // Bind the picture ONCE: it was indexed six times in this block,
+                 // each a separate check against the same Vec.
+                 let Some(pic) = pics.get(next_submit) else {
+                     break;
+                 };
+                 let deps_ok = pic.dep_refs.iter().all(|&d| {
+                     ref_done.get(d).copied().unwrap_or(false)
+-                        || (row_progress && dep_allows_early(&inflight, d))
++                        || (row_progress && inflight.contains_key(&d))
+                 });
+                 if !deps_ok {
+                     break;
+                 }
+@@ -476,26 +459,28 @@
+                 let (frame_num, pic_poc) = advance_poc(&mut submit_poc, pic)?;
+
+                 let progress = if row_progress && pic.is_ref {
+                     let mut slot =
+-                        RefFrame::new_progress_slot(pic.cw, pic.ch, pic.b_possible, pic.mb_w);
++                        RefFrame::new_progress_slot(pic.cw, pic.ch, false, pic.mb_w);
+                     RefFrame::init_progress_identity(&mut slot, frame_num, pic_poc);
+                     inflight.insert(next_submit, slot.clone());
+                     Some(slot)
+                 } else {
+                     None
+                 };
+
+-                let refs = snapshot_refs(
++                let mut refs = snapshot_refs(
+                     &dpb,
+                     &pics,
+                     &inflight,
+                     &pic.dep_refs,
+                     &ref_done,
+                     row_progress,
+                 );
++                refs.truncate(pic.dep_refs.len());
++                let previous = refs.first().map_or(prev_ref_fn, |r| r.frame_num);
+                 if job_tx
+-                    .send((next_submit, refs, prev_ref_fn, poc_for_worker, progress))
++                    .send((next_submit, refs, previous, poc_for_worker, progress))
+                     .is_err()
+                 {
+                     return Err(DecodeError::Truncated);
+                 }
+@@ -515,15 +500,12 @@
+                 if is_idr {
+                     dpb.clear();
+                 }
+                 // Operation 5 starts a new output order just as an IDR does.
+-                if is_idr || job.worker.last_reset {
+-                    gop.sort_by_key(|p| p.0);
+-                    for (_, fr) in gop.drain(..) {
+-                        sink(fr);
+-                        frames_out += 1;
+-                    }
+-                }
++                if !is_idr && !job.worker.last_reset && last_display.is_some_and(|p| p >= job.poc) {
++                    return Err(DecodeError::Truncated);
++                }
++                last_display = Some(job.poc);
+                 if let Some(r) = job.new_ref.take() {
+                     r.mark_fully_ready();
+                     if row_progress {
+                         // The worker started from a guess (in-flight references).
+@@ -542,18 +524,14 @@
+                 } else if pics.get(next_commit).is_some_and(|p| p.is_ref) {
+                     return Err(DecodeError::Truncated);
+                 }
+                 prev_ref_fn = job.worker.prev_ref_frame_num;
+-                gop.push((job.poc, job.frame));
++                sink(job.frame);
++                frames_out += 1;
+                 next_commit += 1;
+             }
+         }
+
+-        gop.sort_by_key(|p| p.0);
+-        for (_, fr) in gop.drain(..) {
+-            sink(fr);
+-            frames_out += 1;
+-        }
+         drop(job_tx);
+         Ok(frames_out)
+     })
+ }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1898,9 +1898,12 @@
+             filter_offset_a,
+             filter_offset_b,
+             deblock_idc2,
+         );
+-        let first = first_mb_in_slice.min(pic.total_mb);
++        if first_mb_in_slice != pic.next_mb || first_mb_in_slice >= pic.total_mb {
++            return Err(DecodeError::Truncated);
++        }
++        let first = first_mb_in_slice;
+         pic.fd.open_slice(first, is_p);
+         pic.route_bits += r.data().len() as u64;
+         let next = if cabac {
+             // cabac_alignment_one_bit → the slice data is byte-aligned from here.
+--- a/src/mb16/into_picture.rs
++++ b/src/mb16/into_picture.rs
+@@ -37,36 +37,43 @@
+
+ /// Runs `f` on the padded planes of a reference: at once for a finished picture, after
+ /// waiting for its rows (and under its locks) for one another thread is still decoding.
+ #[inline(always)]
+-fn with_planes(rf: &RefFrame, f: impl FnOnce(&RefPlanes)) {
++fn with_planes(rf: &RefFrame, bottom: usize, f: impl FnOnce(&RefPlanes)) {
++    use crate::sync::LockPf;
+     let of = |y, u, v| RefPlanes { y, u, v, pad: LPAD, w: rf.cw, h: rf.ch };
+-    if rf.live.is_none() {
+-        match rf.frozen.get() {
+-            Some(p) => f(&of(&p.py, &p.pu, &p.pv)),
+-            None => f(&of(&rf.py, &rf.pu, &rf.pv)),
+-        }
++    if rf.live.is_some() {
++        rf.wait_ready_rows(bottom.max(1));
++    }
++    if let Some(p) = rf.frozen.get() {
++        f(&of(&p.py, &p.pu, &p.pv));
++    } else if let Some(live) = &rf.live {
++        let y = live.py.read_pf();
++        let u = live.pu.read_pf();
++        let v = live.pv.read_pf();
++        f(&of(&y, &u, &v));
+     } else {
+-        let (y, u, v) = (rf.luma_guard(rf.ch), rf.chroma_guard(0, rf.ch), rf.chroma_guard(1, rf.ch));
+-        f(&of(&y, &u, &v));
++        f(&of(&rf.py, &rf.pu, &rf.pv));
+     }
+ }
+
+ /// Predicts the `w * h` luma block at picture position `(x, y)`, and its chroma, from
+ /// `rf` into `pic`; with `avg`, averaged onto the prediction already there.
+ #[inline(never)]
+ fn block(rf: &RefFrame, pic: &mut PlanesMut, x: usize, y: usize, w: usize, h: usize, mv: (i32, i32), avg: bool) {
+     let (at_y, at_c) = ((Ix(y) * pic.ls + x).0, (Ix(y / 2) * pic.cs + x / 2).0);
+-    with_planes(rf, |r| mc_into(r, pic, x, y, at_y, at_c, w, h, mv, avg));
++    let bottom = (y+h+4).saturating_add_signed((mv.1 >> 2) as isize);
++    with_planes(rf, bottom, |r| mc_into(r, pic, x, y, at_y, at_c, w, h, mv, avg));
+ }
+
+ /// [`block`] from `rf` into a staging block, then blended onto `pic` with the implicit
+ /// weights `(w0, w1)` of a bi-predicted block: `pic` holds the list 0 prediction.
+ #[inline(never)]
+ fn block_weighted(rf: &RefFrame, pic: &mut PlanesMut, x: usize, y: usize, w: usize, h: usize, mv: (i32, i32), (w0, w1): (i32, i32)) {
+     let (mut sy, mut su, mut sv) = ([0u8; 256], [0u8; 64], [0u8; 64]);
+     let mut stage = PlanesMut { y: &mut sy, u: &mut su, v: &mut sv, ls: 16, cs: 8 };
+-    with_planes(rf, |r| mc_into(r, &mut stage, x, y, 0, 0, w, h, mv, false));
++    let bottom = (y + h + 4).saturating_add_signed((mv.1 >> 2) as isize);
++    with_planes(rf, bottom, |r| mc_into(r, &mut stage, x, y, 0, 0, w, h, mv, false));
+     let (at_y, at_c) = ((Ix(y) * pic.ls + x).0, (Ix(y / 2) * pic.cs + x / 2).0);
+     bi_weight_onto(&mut pic.y[at_y..], pic.ls, &sy, 16, w, h, w0, w1);
+     bi_weight_onto(&mut pic.u[at_c..], pic.cs, &su, 8, w / 2, h / 2, w0, w1);
+     bi_weight_onto(&mut pic.v[at_c..], pic.cs, &sv, 8, w / 2, h / 2, w0, w1);
+--- a/src/mb16.rs
++++ b/src/mb16.rs
+@@ -1134,9 +1134,9 @@
+             &self.rec_v,
+             self.cw,
+             self.ccw,
+             self.ch,
+-            self.flt_rows,
++            self.flt_rows.saturating_sub(1),
+         );
+     }
+
+     /// Records a slice starting at `first_mb`, after its lists and loop-filter
+@@ -8286,8 +8286,9 @@
+     fn recon_p_skip_band(&mut self, mbx0: usize, mby: usize, n: usize) {
+         let w = (Ix(n) * 16).0;
+         let Some(rf0) = self.refs.first() else { return };
+         let lst = rf0.lstride();
++        rf0.wait_ready_rows((mby+1)*16);
+         {
+             let _g = rusty_h264_common::prof::scope(rusty_h264_common::prof::Stage::SkipRecon);
+             let ly = rf0.luma_guard(rf0.ch);
+             for dy in 0..16 {
+@@ -9925,9 +9926,9 @@
+             &self.rec_v,
+             self.cw,
+             self.ccw,
+             self.mb_h * 16,
+-            self.flt_rows,
++            self.flt_rows.saturating_sub(1),
+         );
+     }
+
+     fn chroma_qp_for(&self, qp: u8) -> u8 {

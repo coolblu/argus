@@ -9,6 +9,10 @@ import subprocess as sp
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from reference import require_hosted
+
+require_hosted()
 WIDTH, HEIGHT, COUNT = 640, 352, 120
 FF = ["ffmpeg", "-v", "error", "-xerror"]
 

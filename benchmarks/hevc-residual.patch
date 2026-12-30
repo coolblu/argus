@@ -1,0 +1,51 @@
+--- a/src/ctu/residual.rs
++++ b/src/ctu/residual.rs
+@@ -845,11 +845,9 @@
+                         // n == 0 with inferSbDcSigCoeffFlag: inferred 1
+                         true
+                     };
+-                    if s {
+-                        sig_pos[nsig & 15] = np as u8;
+-                        // At most one per position of the 4x4 sub-block: <= 16.
+-                        nsig = nsig.wrapping_add(1);
+-                    }
++                    sig_pos[nsig & 15] = np as u8;
++                    // At most one per position of the 4x4 sub-block: <= 16.
++                    nsig = nsig.wrapping_add(usize::from(s));
+                     nn_ -= 1;
+                 }
+             }
+@@ -862,10 +860,6 @@
+             // A 16-bit set instead of a 16-byte array, cleared and written per
+             // sub-block.
+             let mut g1 = 0u16;
+-            // 16 is outside a sub-block's 0..=15 scan positions, so it serves
+-            // as "none" and the per-coefficient test below is one compare
+-            // rather than an `Option` discriminant plus a payload compare.
+-            let mut first_g2: usize = 16;
+             let num_c1 = nsig.min(8);
+             // The context SET is fixed for the whole run; only `c1` moves.
+             let g1_ctx = gt1_base + ctx_set * 4;
+@@ -876,15 +870,13 @@
+                 // `np` is a position inside a 4x4 sub-block (below 16), so
+                 // the `u16` shift is exact (H-05).
+                 g1 |= (b as u16).wrapping_shl(u32::from(np));
+-                if b {
+-                    c1 = 0;
+-                    if first_g2 == 16 {
+-                        first_g2 = np as usize;
+-                    }
+-                } else if (1..3).contains(&c1) {
+-                    c1 = c1.wrapping_add(1);
+-                }
+-            }
++                let next = c1.wrapping_add(usize::from(c1 == 1 || c1 == 2));
++                c1 = if b { 0 } else { next };
++            }
++            // 16 is outside a sub-block's 0..=15 scan positions, so it serves
++            // as "none" and the per-coefficient test below is one compare
++            // rather than an `Option` discriminant plus a payload compare.
++            let first_g2 = if g1 == 0 { 16 } else { g1.ilog2() as usize };
+             let mut g2 = false;
+             if first_g2 != 16 {
+                 g2 = cab.decode(gt2_base + ctx_set) == 1;

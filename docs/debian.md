@@ -1,294 +1,101 @@
-# Install the Debian package
+# Native Argus Home on Debian
 
-For a source build on Linux, start with the [quickstart](getting-started.md)
-and [camera worker guide](service.md). This page covers the optional
-`.deb` package and its systemd units.
-
-Use this runbook in a disposable **Debian 13 amd64** VM with synthetic
-video first. It describes an operator-managed installation. Installing the
-package does not change SSH, firewall, GPU, UPS or boot policy, mount disks,
-enable units, enroll cameras or register a build runner.
-
-The [VM evidence](../benchmarks/recording.md#load-and-failures) covers an isolated systemd
-guest. The physical host, disk firmware, network, UPS and GPU each need
-separate qualification. Keep existing alarms and recording systems running
-independently.
-
-[Host](#prepare-the-host) · [Package](#install-a-reviewed-build) ·
-[Access](#protect-management-access) · [Power](#monitor-power-and-hardware) ·
-[Storage](#prepare-a-recording-volume) · [First start](#run-the-installed-unit-once) · [Host check](#check-the-host)
+The optional Debian 13 amd64 package is `argus-home`. It contains only
+`/usr/lib/argus-home/argus-home` and the matching native
+`/usr/lib/argus-home/argus-recorder`. Its dependencies are `util-linux`,
+`libc6` and `libgcc-s1`. There are no package hooks, systemd units, user
+creation, network changes, camera registrations or FFmpeg dependencies.
 
 ## First local run
 
-[Build and test the recorder](getting-started.md) as a regular user before
-installing the service. Check both connections, the one-second gap and all
-80 pictures. Run the [full CI job](ci.md) before preparing a release.
+Start with [native tests](getting-started.md) on a trusted build host.
+Keep the previous archive recorder and its data separate. Its
+[operator guide](operations.md) applies only to existing installations.
+Home does not convert the original archives or replace those services.
+The [earlier VM tests](../benchmarks/recording.md#load-and-failures) cover
+that recorder. Test Home with synthetic video before connecting hardware.
 
 ## Prepare the host
 
-- Confirm the release, architecture, disk layout, free space and time
-  synchronization locally. Inspect `cat /etc/os-release`, `dpkg --print-architecture`,
-  `lsblk -f`, `df -hT`, `df -i`, `systemctl --failed` and
-  `timedatectl show -p NTPSynchronized --value`. Keep hardware identifiers
-  and command output private. Use one time service. Monitor drift independently
-  of the source media clock.
-- Use wired Ethernet, stable DHCP reservations and a local console. Apply
-  security updates, retain a known-good kernel, test reboot and control
-  maintenance windows. Automatic package updates must not restart recorders
-  without draining and checking them. Keep the OS, drivers and FFmpeg
-  versions with the deployment record.
-- Use local ext4 storage with normal write barriers. Protect disks at rest
-  and plan authorized unattended recovery before enabling encryption.
-  Monitor temperature, free inodes, NVMe wear, media errors, read-only
-  remounts and SMART self-test history. Configure Debian's `smartmontools`
-  and `smartd` for the actual disks and test delivery of alerts to an
-  administrator. Qualify any replacement disk offline first.
-- Treat boot after AC restoration, stop time at peak load, battery runtime,
-  cooling and memory stability as physical tests. A UPS cannot compensate
-  for a storage device that reports successful flushes prematurely.
+Confirm Debian 13 amd64, enough storage and a trusted account with a
+private data directory. Review [private installation](home.md#private-installation)
+and the [build procedure](ci.md#build-and-verify-the-debian-package)
+before changing a host. Check the currently running executable paths.
+A package install does not update a separately managed home directory.
 
 ## Install a reviewed build
 
-Follow [the clean build and verification procedure](ci.md). Keep the
-previous package, configuration and a verified backup on separate media.
-Check the SHA-256 from an independent trusted log, then inspect the control
-metadata and contents. Set `deb` to the path of **one** approved local
-package including `./`, and `expected` to that digest.
+Before any installation, use the matching source and a disposable
+directory to inspect a trusted build as an ordinary user. Set `package`
+to the absolute path of the reviewed file. Compare its digest against
+the independent build record before running either executable.
 
 ```sh
-(
-    set -eu
-    printf '%s  %s\n' "${expected:?missing digest}" "${deb:?missing package}" | sha256sum --check -
-    dpkg-deb --info "$deb"
-    dpkg-deb --contents "$deb"
-)
+sha256sum "$package"
+dpkg-deb --field "$package" Package Version Architecture Depends X-Argus-Revision
+python3 -I -B scripts/check-native --deb "$package"
+trial=$(mktemp -d)
+dpkg-deb --extract "$package" "$trial"
+pair="$trial/usr/lib/argus-home"
+python3 -I -B scripts/check-native --pair "$pair"
+python3 -I -B crates/argus-home/tests/acceptance.py "$pair/argus-home"
 ```
 
-Stop on any mismatch. Check the revision, dependencies and paths before
-installing. Use a directory writable only by the trusted operator.
-
-For a first test on the recorder, transfer just the approved package
-and use its own smoke check before installing it. With the listed runtime
-dependencies already present, this works offline without a compiler,
-Git checkout, root access or systemd changes. The new directory under
-`$HOME` holds both the extracted package and the test output.
-
-```sh
-(
-    set -eu
-    stage=$(mktemp -d "$HOME/argus-test.XXXXXXXX")
-    printf 'Test directory %s\n' "$stage"
-    dpkg-deb --extract "${deb:?missing package}" "$stage"
-    "$stage/usr/bin/argus-smoke" "$stage/usr/bin/argus-recorder" "$stage/recordings"
-)
-```
-
-Require the same results as the [first local run](#first-local-run).
-An extracted package leaves the package database and service configuration
-untouched. For an installation, recheck the digest immediately beforehand.
-
-```sh
-(
-    set -eu
-    printf '%s  %s\n' "${expected:?missing digest}" "${deb:?missing package}" | sha256sum --check -
-    revision=$(dpkg-deb --field "$deb" X-Argus-Revision)
-    test -n "$revision"
-    sudo apt install "$deb"
-    test "$(dpkg-query -W -f='${X-Argus-Revision}' argus-recorder)" = "$revision"
-    sudo systemd-analyze verify argus-recorder@fixture.service
-)
-```
-
-The package installs the recorder, smoke check, service template and
-host utilities. The optional [RTSP worker](direct.md) and
-[phone export](phone.md) run separately from the checkout. The package
-uses systemd-sysusers and tmpfiles to establish the non-login `argus`
-account, private state under
-`/var/lib/argus`, root-managed configuration and recording roots.
-A conflicting account, group or shared local numeric identity blocks
-installation. Resolve collisions administratively. Do not adopt a login
-account or add operators to the service group.
+Review the package manager's planned changes before authorizing an
+installation. Use the verified pair from one release. Point an approved
+Home service at the actual executable and private data directory, or
+use the separately managed [user-directory layout](home.md#private-installation).
+Keep the previous pair and its configuration together for rollback.
+Do not start two writers against a library.
 
 ## Protect management access
 
-1. At the console, install `openssh-server` and `nftables`. Establish a
-   separate non-root administrator with a working public key and sudo.
-   Enroll [Tailscale](https://tailscale.com/kb/1031/install-linux) locally.
-   Restrict tailnet grants to administrators and TCP 22 on this machine.
-   Use ordinary OpenSSH over the kernel `tailscale0` interface. Keep
-   Tailscale SSH, public forwarding, Funnel and router port forwards off.
-   Test a second admin session over the tailnet before restricting access.
-2. Inspect `/usr/share/argus/sshd.conf`. If suitable, install it as
-   `/etc/ssh/sshd_config.d/00-argus.conf`, owned by root, mode 0644.
-   Back up existing policy first. Check `sudo sshd -t` and `sudo sshd -T`,
-   then `sshd -T -C` with the intended user, client address and host to
-   evaluate conditional rules. Check actual listeners with `sudo ss -lntp`,
-   including any systemd socket activation. Require public keys, no root
-   login, passwords, interactive authentication or forwarding, and only
-   port 22. Reload `ssh.service` and test a new login.
-3. Inspect `/usr/share/argus/management.nft`. It owns only the
-   `inet argus_management` table. It drops TCP 22 outside loopback and
-   `tailscale0`. It neither grants access through other filters nor secures
-   other ports. From the console check `sudo nft -c -f /usr/share/argus/management.nft`.
-   Apply the reviewed file with `sudo nft -f` and its path. Verify an
-   allowed login and a denied connection. Persist the policy in the
-   site's firewall configuration and retest after reboot. Keep a copy of
-   the prior policy. Do not flush Tailscale's rules or apply this from the
-   only remote session.
-4. No camera endpoint or health socket needs a public listener. Keep
-   relay processes out of the recorder's systemd network namespace.
-   Keep credentials and deployment logs out of build environments.
+Preserve independent management access. Use a private HTTPS Serve route
+to the Unix socket. Avoid changes to network policy when the app's own
+identity check is the cause of an HTTP denial. Review the audience in
+[the installation guide](home.md#private-installation).
 
 ## Monitor power and hardware
 
-For a USB UPS, install `nut-server` and `nut-client`. Choose a driver from
-the [Network UPS Tools compatibility list](https://networkupstools.org/stable-hcl.html)
-and test it with the actual unit. A name or VA rating alone cannot confirm
-that the driver reports accurate status, runtime and low-battery flags.
-A [field report](https://github.com/networkupstools/nut/issues/2008)
-shows how useful line and battery readings can coexist with a self-test
-warning. Check the test result separately where the driver supports it.
-
-For a single attached UPS, use NUT's standalone mode, the local name
-`argus` in `ups.conf` and a loopback-only `upsd.conf` listener. Grant a
-dedicated local monitoring identity only `upsmon primary`, use a locally
-generated secret in root-controlled NUT configuration, and configure
-`upsmon.conf` with a matching `MONITOR` entry, `MINSUPPLIES 1`, system
-shutdown command and Debian's matching power-down flag. Keep secrets
-out of command lines. Verify the enumerated driver, `nut-server` and
-`nut-monitor`, then read `upsc argus@localhost ups.status`. Establish that
-battery runtime covers the **measured** worst-case shutdown time with
-margin. Never trigger a simulated shutdown on a live recorder. Test USB
-loss, battery replacement and recovery during a dedicated maintenance
-window with independent protection.
+Keep existing power and monitoring arrangements in place. Review Linux
+pressure, disk usage, memory and process data in [diagnostics](observability.md).
 
 ### CPU and GPU support
 
-The Debian recorder uses the system FFmpeg libraries for CPU decoding.
-The [compact build](../benchmarks/methodology.md#compact-build) and
-[experimental Rust decoder](../benchmarks/recording.md#rust-h264-decoder)
-are separate. Some damaged streams can still decode without errors,
-so retain upstream loss information and verify known
-intervals. In the [damaged group tests](../benchmarks/recording.md#damaged-video)
-the stock decoder accepted two shortened CABAC groups with altered pixels.
-Recording and replay work without a GPU.
-
-For the optional hardware decode check, verify that the
-[NVIDIA driver supports the device](https://github.com/NVIDIA/open-gpu-kernel-modules)
-and install the [matching packages](https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/debian.html).
-Retest after kernel and driver updates. Check that CPU recording still works
-when the driver is unavailable.
+Native validation uses CPU decoding. The package requires no GPU, device
+passthrough, hardware encoder or driver changes. See the
+[decoder comparison](../benchmarks/recording.md#rust-h264-decoder) and
+[damaged video tests](../benchmarks/recording.md#damaged-video) for
+limitations of the tested configurations.
 
 ## Prepare a recording volume
 
-Confirm where recordings will go with `sudo findmnt -T /srv/argus/recordings`.
-The test can use a directory on the OS filesystem. For a separate volume,
-mount it **before** creating the marker and camera directories. Use the
-persistent filesystem UUID in `/etc/fstab`. Require the mount and check it
-on boot. The marker guards against writing to the underlying path.
-
-On a **new installation**, the following example assigns the same ID to the
-volume and recorder. It reserves 512 MiB of free space and sets the usage
-limit 256 MiB above current usage. Both limits apply to the **whole
-filesystem**, including other applications. They are for the short test
-below. Review [space limits](service.md#space-limits) before recording
-continuously.
-
-Stop if a fixture directory, marker or configuration already exists. Preserve
-existing state and diagnose partial setup before continuing.
-
-```sh
-sudo sh -eu <<'SH'
-set -C
-umask 077
-volume=/srv/argus/recordings
-config=/etc/argus/recorder.conf
-for path in "$config" "$volume/.argus-volume" "$volume/fixture" /run/argus/fixture
-do
-    if test -e "$path" || test -L "$path"; then
-        echo "Existing path $path" >&2
-        exit 1
-    fi
-done
-used=$(df -Pm "$volume" | awk 'NR == 2 {print $3}')
-test -n "$used"
-id=$(cat /proc/sys/kernel/random/uuid)
-printf '%s\n' "$id" > "$volume/.argus-volume"
-printf '%s\n' "volume_id=$id" reserve_mib=512 \
-    "max_used_mib=$((used + 256))" > "$config"
-chown root:argus "$volume/.argus-volume" "$config"
-chmod 0640 "$volume/.argus-volume" "$config"
-install -d -o argus -g argus -m 0700 "$volume/fixture"
-SH
-```
+Keep the catalog on a local filesystem with SQLite locking. Follow
+[recording storage](storage.md) to enable the optional drive helper or
+register an existing folder. Choose a destination in the app and verify
+an actual save. The helper and its optional new disk formatting capability
+are separate from the package. Keep backups
+of the library, media and configuration. Package installation does not
+prepare a disk or change mounts.
 
 ## Run the installed unit once
 
-```sh
-sudo -u argus argus-recorder check-config /etc/argus/recorder.conf &&
-sudo -u argus argus-recorder storage /etc/argus/recorder.conf /srv/argus/recordings &&
-sudo systemctl start argus-recorder@fixture.service &&
-sudo -u argus argus-recorder health /run/argus/fixture
-```
-
-The unit can start before the status socket exists. If the first probe
-cannot connect, retry once the socket appears. Check the unit and journal
-if it stays unreachable. A disconnected fixture should report
-`ready=0 state=waiting` and exit 3.
-
-On that fresh fixture **only**, send eight seconds of generated video,
-then drain the service. This uses FFmpeg's Unix socket listener. Never
-run it against an existing producer or reuse this synthetic time origin
-in a nonempty archive.
-
-```sh
-sudo -u argus ffmpeg -nostdin -v error -xerror \
-  -f lavfi -i testsrc2=size=320x192:rate=10:duration=8 \
-  -c:v libx264 -threads 1 -preset veryfast -bf 0 -g 20 -sc_threshold 0 \
-  -mpegts_copyts 1 -omit_video_pes_length 0 -f mpegts \
-  -listen 1 -timeout 30000 unix:/run/argus/fixture/source.sock
-sudo systemctl stop argus-recorder@fixture.service
-sudo -u argus argus-recorder history /srv/argus/recordings/fixture 0 8000
-sudo -u argus argus-recorder verify /srv/argus/recordings/fixture 0 8000
-```
-
-Check every exit status. `history` should print `indexed 0..8000 ms`.
-Expect four two-second `fragment` rows from `verify` and **no** `unknown` rows. A valid gap query
-can still exit successfully. Check `sudo journalctl -u argus-recorder@fixture.service`
-if these differ. Leave this fixture stopped and disabled. The package
-and test data can remain in place during evaluation.
-
-To undo a **fixture-only** installation, confirm no other instances or
-manual workers are in use. Stop the fixture, then run `sudo apt remove
-argus-recorder`. This leaves the configuration, service identity, index
-and recordings in place. Reinstalling uses the existing state. For an
-upgrade, follow the [rollback procedure](operations.md#operate-stop-and-roll-back)
-with a compatible package and archive snapshot.
+Confirm no recording or viewing job is active before an approved service
+restart. Verify the exact unit, executable path and service user. Check
+the HTTPS address from an authorized client and confirm normal service
+state. Avoid live tests that change devices or monitoring arrangements.
 
 ## Check the host
 
-Set `disk` to the path of the **whole disk** that backs the recording
-volume. Repeat `--disk` for additional devices. Add `--gpu` to test NVIDIA
-hardware decoding.
-
-```sh
-sudo /usr/sbin/argus-host-check --disk "${disk:?set disk to the whole device path}"
-```
-
-The read-only check covers the default SSH policy, Tailscale node state,
-clock synchronization, SMART, NUT and storage. It reports labels and
-omits account names, peers and raw SMART output. In GPU mode it compares
-five H.264 and five HEVC pictures from the hardware decoder with a
-software decode of the same synthetic inputs.
-
-Review any missing tools or unavailable hardware. Test firewall
-reachability, conditional SSH rules, backups, UPS runtime, cameras and
-inference throughput separately.
+Use [agent reports](observability.md#triage-from-an-agent) for Argus Home.
+The archived host commissioning scripts and worker units do not ship
+in this package. Keep independent alarms and monitoring in place.
 
 ## Supply an ongoing source
 
-After the fixture succeeds, give each new camera its own directory. Follow
-the [producer setup](inputs.md) to choose the input format and clock, then
-[check readiness](operations.md#interpret-health) on the active connection.
+Use [camera setup](home.md#start-with-one-camera) and verify a short
+recording before relying on longer capture. A successful preview alone
+does not establish continuous coverage. Review the original source's
+power and subscription limits.
 
-[All guides](README.md) · [Direct streaming](direct.md) · [Recorder operations](operations.md)
+[All guides](README.md)

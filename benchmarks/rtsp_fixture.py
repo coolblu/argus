@@ -6,10 +6,9 @@ import socket
 import struct
 import subprocess as sp
 
-from media import FF
-
 
 def generate(path, *, size="160x96", fps=10, duration=4.2, crf=23):
+    from media import FF
     # Short slices fit one RTP datagram. The default includes two extra
     # pictures so the UDP client can flush at the 40-picture boundary.
     sp.run(FF + [
@@ -30,6 +29,7 @@ def generate(path, *, size="160x96", fps=10, duration=4.2, crf=23):
 
 def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, loss=None, fps=10,
          offer_audio=False):
+    from media import FF
     host = "127.0.0.1"
     with (socket.socket() as endpoint, socket.socket(type=socket.SOCK_DGRAM) as udp,
           ThreadPoolExecutor(max_workers=1) as pool):
@@ -56,7 +56,7 @@ def pull(frames, sink, *, transport="tcp", start_ms=0, expired=False, shift=0, l
 
 
 def serve(endpoint, url, frames, *, transport="tcp", udp=None, client=None, expired=False,
-          shift=0, loss=None, fps=10, offer_audio=True, epoch=None, codec="H264", wait_teardown=False):
+          shift=0, loss=None, fps=10, offer_audio=True, epoch=None, codec="H264", wait_teardown=False, ticks=None):
     host = "127.0.0.1"
     # Cross both the RTP sequence and media clock wrap in a few pictures.
     seq, clock = 65525, 0xffff0000
@@ -111,7 +111,8 @@ def serve(endpoint, url, frames, *, transport="tcp", udp=None, client=None, expi
                           f"RTP-Info: url={url}/trackID=0;seq={seq};rtptime={clock}\r\n")
             peer.sendall((reply + "\r\n" + body).encode())
         for i, nals in enumerate(frames):
-            timestamp = (clock + i * 90000 // fps + (shift if i >= 5 else 0)) & 0xffffffff
+            elapsed = i * 90000 // fps if ticks is None else ticks[i]
+            timestamp = (clock + elapsed + (shift if i >= 5 else 0)) & 0xffffffff
             if epoch is not None and i == 5:
                 # Sender report arrives halfway through the first GOP.
                 report = struct.pack("!BBHIIIIII", 128, 200, 6, 49374,

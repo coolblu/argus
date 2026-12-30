@@ -1,0 +1,833 @@
+use crate::{
+    fault::{Fault, Result},
+    library,
+    media::{Format, Frame, MAX_FRAME, Movie},
+    observe,
+    site::Service,
+};
+use axum::body::Bytes;
+use futures::StreamExt;
+use percent_encoding::percent_decode_str;
+use retina::{
+    client::{
+        Credentials, Demuxed, PlayOptions, Session, SessionGroup, SessionOptions, SetupOptions,
+    },
+    codec::{CodecItem, FrameFormat, ParametersRef, VideoFrame},
+};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{sleep, timeout};
+use url::Url;
+
+const LINK: Fault = Fault("link");
+const STREAM: Fault = Fault("stream");
+const INTERRUPTED: Fault = Fault("interrupted");
+const ACTIVE: usize = 4;
+
+pub(super) fn name(value: &str) -> Result<&str> {
+    let v = value.trim();
+    if v.is_empty()
+        || v.chars().count() > 48
+        || v.chars()
+            .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+    {
+        return Err(Fault("name"));
+    }
+    Ok(v)
+}
+
+pub(super) fn private(ip: IpAddr, lab: bool) -> bool {
+    if lab {
+        return ip.is_loopback();
+    }
+    let local_range = match ip {
+        IpAddr::V4(ip) => ip.is_private(),
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    };
+    local_range && separate_device(ip)
+}
+
+fn separate_device(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip, 0))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable)
+}
+
+fn endpoint(raw: &str, lab: bool) -> Result<(Url, Option<Credentials>)> {
+    if raw.len() > 2048
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        || raw.contains('\\')
+        || !raw.starts_with("rtsp://")
+    {
+        return Err(LINK);
+    }
+    let mut url = Url::parse(raw).map_err(|_| LINK)?;
+    let host = url.host_str().ok_or(LINK)?.trim_matches(['[', ']']);
+    let ip = host.parse::<IpAddr>().map_err(|_| LINK)?;
+    if !private(ip, lab) || url.fragment().is_some() || url.port() == Some(0) {
+        return Err(LINK);
+    }
+    let decode = |s: &str| -> Result<String> {
+        let text = percent_decode_str(s).decode_utf8().map_err(|_| LINK)?;
+        if text.chars().any(char::is_control) {
+            return Err(LINK);
+        }
+        Ok(text.into_owned())
+    };
+    let credentials = if url.username().is_empty() && url.password().is_none() {
+        None
+    } else {
+        let username = decode(url.username())?;
+        let password = decode(url.password().ok_or(LINK)?)?;
+        if username.is_empty() || password.is_empty() {
+            return Err(LINK);
+        }
+        url.set_password(None).map_err(|()| LINK)?;
+        url.set_username("").map_err(|()| LINK)?;
+        Some(Credentials { username, password })
+    };
+    Ok((url, credentials))
+}
+
+pub(super) fn validate(brand: &str, method: &str, source: &str, lab: bool) -> Result<()> {
+    if !matches!(brand, "eufy" | "vivint" | "nest" | "ring" | "other") {
+        return Err(Fault("brand"));
+    }
+    match method {
+        "files" if source.is_empty() => Ok(()),
+        "direct" if matches!(brand, "eufy" | "vivint" | "other") => {
+            endpoint(source, lab).map(|_| ())
+        }
+        "bridge" => {
+            let (address, _) = endpoint(source, lab)?;
+            if brand == "ring"
+                && address
+                    .path()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase()
+                    .ends_with("_event")
+            {
+                return Err(Fault("ring"));
+            }
+            Ok(())
+        }
+        _ => Err(LINK),
+    }
+}
+
+pub(super) fn mode(brand: &str, method: &str, setting: &str) -> Result<()> {
+    match (brand, method, setting) {
+        (_, _, "") | ("eufy", "direct", "events" | "continuous") => Ok(()),
+        _ => Err(Fault("limit")),
+    }
+}
+
+fn duration(brand: &str, setting: &str, seconds: u64) -> Result<Option<Duration>> {
+    match seconds {
+        0 if matches!(brand, "vivint" | "other")
+            || (brand == "eufy" && setting == "continuous") =>
+        {
+            Ok(None)
+        }
+        15 | 30 | 60 | 120 => Ok(Some(Duration::from_secs(seconds))),
+        _ => Err(Fault("limit")),
+    }
+}
+
+fn stream_error(e: &retina::Error) -> Fault {
+    match e.status_code() {
+        Some(401 | 403) => Fault("denied"),
+        Some(404) => Fault("not_found"),
+        _ => STREAM,
+    }
+}
+
+async fn connect(
+    url: Url,
+    credentials: Option<Credentials>,
+    group: Arc<SessionGroup>,
+) -> Result<Demuxed> {
+    let options = SessionOptions::default()
+        .session_group(group)
+        .creds(credentials);
+    let mut session = Session::describe(url, options)
+        .await
+        .map_err(|e| stream_error(&e))?;
+    let mut video = session
+        .streams()
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.media() == "video");
+    let (id, track) = video.next().ok_or(Fault("tracks"))?;
+    if video.next().is_some() {
+        return Err(Fault("tracks"));
+    }
+    if !matches!(track.encoding_name(), "h264" | "h265") || track.clock_rate_hz() != 90000 {
+        return Err(Fault("codec"));
+    }
+    session
+        .setup(id, SetupOptions::default().frame_format(FrameFormat::MP4))
+        .await
+        .map_err(|e| stream_error(&e))?;
+    session
+        .play(PlayOptions::default())
+        .await
+        .map_err(|e| stream_error(&e))?
+        .demuxed()
+        .map_err(|e| stream_error(&e))
+}
+
+struct Pending {
+    movie: Movie,
+    waiting: observe::Watch,
+}
+
+#[derive(Default)]
+struct Group {
+    format: Option<Format>,
+    frames: Vec<Frame>,
+    bytes: usize,
+    hint: Option<i64>,
+}
+
+impl Group {
+    fn finish(&mut self, tx: &mpsc::Sender<Pending>, boundary: Option<i64>) -> Result<()> {
+        if self.frames.is_empty() {
+            return Ok(());
+        }
+        let mut times = self.frames.iter().map(|f| f.time).collect::<Vec<_>>();
+        times.sort_unstable();
+        if let Some(end) = boundary {
+            times.push(end);
+        }
+        let mut lengths = times
+            .windows(2)
+            .map(|w| {
+                w[1].checked_sub(w[0])
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&d| d > 0)
+                    .ok_or(Fault("timing"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut sorted = lengths.clone();
+        let mid = sorted.len() / 2;
+        let typical = if sorted.is_empty() {
+            self.hint
+                .and_then(|d| u32::try_from(d).ok())
+                .filter(|&d| d > 0)
+                .ok_or(Fault("timing"))?
+        } else {
+            *sorted.select_nth_unstable(mid).1
+        };
+        if lengths
+            .iter()
+            .any(|&d| d > 90_000 || d > typical.saturating_mul(4))
+        {
+            return Err(Fault("loss"));
+        }
+        if boundary.is_none() {
+            lengths.push(typical);
+        }
+        let movie = Movie::new(
+            self.format.take().ok_or(STREAM)?,
+            std::mem::take(&mut self.frames),
+            90_000,
+            lengths,
+        )?;
+        self.bytes = 0;
+        tx.try_send(Pending {
+            movie,
+            waiting: observe::start("queue_wait"),
+        })
+        .map_err(|_| Fault("slow"))
+    }
+
+    fn enough(&self, boundary: i64) -> bool {
+        self.frames.len() >= 2
+            && boundary.saturating_sub(self.frames[0].time) >= 135_000
+            && self.frames.last().is_some_and(|f| f.time < boundary)
+            && self.frames.windows(2).all(|v| v[0].time < v[1].time)
+    }
+
+    fn accept(&mut self, media: &Demuxed, f: VideoFrame, tx: &mpsc::Sender<Pending>) -> Result<()> {
+        if f.loss() != 0 {
+            return Err(Fault("loss"));
+        }
+        let key = f.is_random_access_point();
+        if key {
+            self.finish(tx, Some(f.timestamp().timestamp()))?;
+            let Some(ParametersRef::Video(p)) = media.streams()[f.stream_id()].parameters() else {
+                return Err(Fault("codec"));
+            };
+            self.format = Some(Format::sample_entry(
+                &p.mp4_sample_entry().build().map_err(|_| Fault("codec"))?,
+            )?);
+            self.hint = p
+                .frame_rate()
+                .and_then(|(a, b)| (i64::from(a) * 90000).checked_div(i64::from(b)));
+        } else if self.frames.is_empty() {
+            return Ok(());
+        } else if f.has_new_parameters() {
+            return Err(Fault("changed_profile"));
+        }
+        let time = f.timestamp().timestamp();
+        let data = Bytes::from(f.into_data());
+        self.bytes += data.len();
+        if data.len() > MAX_FRAME || self.bytes > 60 * 1024 * 1024 || self.frames.len() >= 1800 {
+            return Err(Fault("size"));
+        }
+        self.frames.push(Frame { time, key, data });
+        Ok(())
+    }
+}
+
+async fn receive(
+    raw: &str,
+    lab: bool,
+    limit: Option<Duration>,
+    mut stop: watch::Receiver<bool>,
+    tx: mpsc::Sender<Pending>,
+    preview: bool,
+) -> Result<()> {
+    let (url, creds) = endpoint(raw, lab)?;
+    let group = Arc::new(SessionGroup::default());
+    let capture = async {
+        let opening = observe::start("connect");
+        let mut media = tokio::select! {
+            _=stop.wait_for(|v|*v)=>return Ok(()),
+            result=timeout(Duration::from_secs(14),connect(url,creds,group.clone()))=>opening.result(result.unwrap_or(Err(Fault("timeout"))))?,
+        };
+        let mut first = Some(observe::start("first_keyframe"));
+        let mut pending = Group::default();
+        let timer = sleep(limit.unwrap_or(Duration::from_hours(24)));
+        tokio::pin!(timer);
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+        loop {
+            tokio::select! {
+                biased;
+                _=stop.changed()=>break,
+                ()=&mut timer, if limit.is_some()=>break,
+                item=tokio::time::timeout_at(deadline,media.next())=>{
+                    match item {
+                        Ok(Some(Ok(CodecItem::VideoFrame(frame))))=>{
+                            if preview && !pending.frames.is_empty() && (frame.is_random_access_point() || pending.enough(frame.timestamp().timestamp())){
+                                if frame.loss()!=0{return Err(Fault("loss"))}
+                                return pending.finish(&tx,Some(frame.timestamp().timestamp()))
+                            }
+                            if frame.is_random_access_point() && let Some(watch)=first.take(){watch.end(None,0);}
+                            pending.accept(&media,frame,&tx)?;
+                            if !pending.frames.is_empty(){deadline=tokio::time::Instant::now()+Duration::from_secs(12);}
+                        }
+                        Ok(Some(Ok(_)))=>{}
+                        failure=>{
+                            let error=match failure {
+                                Err(_)=>Fault("timeout"),
+                                Ok(Some(Err(e)))=>stream_error(&e),
+                                _=>STREAM,
+                            };
+                            if let Some(watch)=first.take(){watch.end(Some(error.0),0);}
+                            if (!preview || pending.frames.len()>=2) && matches!(error.0,"stream"|"timeout"){
+                                pending.finish(&tx,None)?;
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+        pending.finish(&tx, None)
+    };
+    let result = capture.await;
+    drop(tx);
+    if !matches!(
+        timeout(Duration::from_secs(3), group.await_teardown()).await,
+        Ok(Ok(()))
+    ) && result.is_ok()
+    {
+        return Err(Fault("teardown"));
+    }
+    result
+}
+
+pub(super) async fn sample(raw: &str, lab: bool) -> Result<(Movie, bool)> {
+    let (_guard, stop) = watch::channel(false);
+    let (tx, mut rx) = mpsc::channel(1);
+    let ended = match receive(raw, lab, Some(Duration::from_secs(18)), stop, tx, true).await {
+        Ok(()) => false,
+        Err(Fault("stream" | "timeout")) if !rx.is_empty() => true,
+        Err(error) => return Err(error),
+    };
+    let group = rx.try_recv().map_err(|_| Fault("no_video"))?;
+    group.waiting.end(None, 0);
+    Ok((group.movie, ended))
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct State {
+    session: i64,
+    phase: &'static str,
+    began: u64,
+    seconds: u64,
+    saved: usize,
+    watch: bool,
+    groups: i64,
+    interruptions: usize,
+    duration: u64,
+    last: Option<i64>,
+    error: Option<&'static str>,
+    retry_after: u64,
+    #[serde(skip)]
+    last_group_ms: Option<u64>,
+    #[serde(skip)]
+    frames: u64,
+    #[serde(skip)]
+    received_bytes: u64,
+    #[serde(skip)]
+    queue_peak: usize,
+    #[serde(skip)]
+    verify_us: u64,
+}
+
+struct Job {
+    state: State,
+    cancel: Option<watch::Sender<bool>>,
+    recent: Option<Segment>,
+    viewers: HashSet<u64>,
+}
+
+#[derive(Clone)]
+pub(super) struct Segment {
+    pub(super) id: i64,
+    pub(super) codec: String,
+    pub(super) bytes: Bytes,
+    pub(super) poster: Bytes,
+}
+
+#[derive(Default)]
+pub(super) struct Jobs(Mutex<HashMap<i64, Job>>);
+
+impl Jobs {
+    fn guard(&self) -> Result<MutexGuard<'_, HashMap<i64, Job>>> {
+        self.0.lock().map_err(|_| INTERRUPTED)
+    }
+
+    pub(super) fn idle<T>(&self, id: i64, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mut jobs = self.guard()?;
+        if jobs.get(&id).is_some_and(|j| j.cancel.is_some()) {
+            return Err(Fault("recording"));
+        }
+        let result = operation()?;
+        jobs.remove(&id);
+        Ok(result)
+    }
+
+    pub(super) fn permit_preview(&self, db: &library::Library, raw: &str) -> Result<()> {
+        let jobs = self.guard()?;
+        if jobs.values().filter(|job| job.cancel.is_some()).count() >= ACTIVE {
+            return Err(Fault("busy"));
+        }
+        for (&id, job) in jobs.iter() {
+            if (job.cancel.is_some() || job.state.retry_after > library::now())
+                && db.source(id)?.2 == raw
+            {
+                return Err(if job.cancel.is_some() {
+                    Fault("recording")
+                } else {
+                    Fault("cooldown")
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn discard(&self, id: i64, operation: impl FnOnce() -> Result<()>) -> Result<()> {
+        let jobs = self.guard()?;
+        if jobs.get(&id).is_some_and(|j| j.cancel.is_some()) {
+            return Err(Fault("recording"));
+        }
+        operation()
+    }
+
+    pub(super) fn change_storage(&self, op: impl FnOnce() -> Result<()>) -> Result<()> {
+        let jobs = self.guard()?;
+        if jobs
+            .values()
+            .any(|job| job.cancel.is_some() && !job.state.watch)
+        {
+            return Err(Fault("recording"));
+        }
+        op()
+    }
+
+    pub(super) fn diagnostics(&self) -> Option<Vec<serde_json::Value>> {
+        let jobs = self.0.try_lock().ok()?;
+        let mut result = jobs
+            .iter()
+            .filter(|(_, job)| job.cancel.is_some())
+            .map(|(&id, job)| {
+                let s = &job.state;
+                serde_json::json!({
+                    "camera": id, "state": s.phase, "session": s.session,
+                    "started_ms": s.began, "last_group_ms": s.last_group_ms,
+                    "frames": s.frames, "video_bytes": s.received_bytes,
+                    "queue_peak": s.queue_peak, "groups": s.groups,
+                    "interruptions": s.interruptions, "error": s.error,
+                    "verification_us": s.verify_us, "watch": s.watch,
+                    "viewers": job.viewers.len()
+                })
+            })
+            .collect::<Vec<_>>();
+        result.sort_by_key(|r| r["camera"].as_i64());
+        Some(result)
+    }
+
+    pub(super) fn states(&self) -> Result<HashMap<i64, State>> {
+        Ok(self
+            .guard()?
+            .iter()
+            .map(|(&id, job)| (id, job.state.clone()))
+            .collect())
+    }
+
+    pub(super) fn recent(&self, id: i64) -> Result<Option<Segment>> {
+        Ok(self.guard()?.get(&id).and_then(|job| job.recent.clone()))
+    }
+}
+impl Service {
+    pub(super) fn start(
+        self: &Arc<Self>,
+        id: i64,
+        seconds: u64,
+        watch: bool,
+        viewer: Option<u64>,
+    ) -> Result<State> {
+        if viewer.is_some() && (!watch || seconds != 30 || viewer == Some(0)) {
+            return Err(Fault("input"));
+        }
+        let mut jobs = self.jobs.guard()?;
+        if let Some(existing) = jobs.get_mut(&id).filter(|j| j.cancel.is_some()) {
+            if let Some(handle) = viewer
+                && existing.state.phase != "stopping"
+            {
+                if existing.state.watch {
+                    if existing.viewers.is_empty() {
+                        return Err(Fault("recording"));
+                    }
+                    if existing.viewers.len() >= 32 && !existing.viewers.contains(&handle) {
+                        return Err(Fault("busy"));
+                    }
+                    existing.viewers.insert(handle);
+                }
+                return Ok(existing.state.clone());
+            }
+            return Err(Fault("recording"));
+        }
+        if jobs.values().filter(|j| j.cancel.is_some()).count() >= ACTIVE {
+            return Err(Fault("busy"));
+        }
+        let (brand, method, raw, setting) = self.library.source(id)?;
+        if method == "files" {
+            return Err(LINK);
+        }
+        validate(&brand, &method, &raw, self.access.laboratory())?;
+        mode(&brand, &method, &setting)?;
+        let limit = duration(&brand, &setting, seconds)?;
+        let began = library::now();
+        if jobs.get(&id).is_some_and(|j| j.state.retry_after > began) {
+            return Err(Fault("cooldown"));
+        }
+        if watch && limit.is_none() {
+            return Err(Fault("limit"));
+        }
+        if !watch {
+            self.library.room(1024 * 1024)?;
+        }
+        let session = self.library.session(id, limit.is_none())?;
+        let state = State {
+            session,
+            phase: "connecting",
+            began,
+            seconds,
+            saved: 0,
+            watch,
+            groups: 0,
+            interruptions: 0,
+            duration: 0,
+            last: None,
+            error: None,
+            retry_after: 0,
+            last_group_ms: None,
+            frames: 0,
+            received_bytes: 0,
+            queue_peak: 0,
+            verify_us: 0,
+        };
+        let (cancel, stop) = watch::channel(false);
+        jobs.insert(
+            id,
+            Job {
+                state: state.clone(),
+                cancel: Some(cancel),
+                recent: None,
+                viewers: viewer.into_iter().collect(),
+            },
+        );
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let result = service.capture(id, &raw, limit, stop).await;
+            if let Ok(mut jobs) = service.jobs.guard()
+                && let Some(job) = jobs.get_mut(&id)
+            {
+                let stopped = job.cancel.take().is_some_and(|s| *s.borrow());
+                job.state.phase = "finished";
+                job.recent = None;
+                if result.is_err() || (job.state.groups == 0 && !stopped) {
+                    job.state.phase = "error";
+                    let reason = result.err().unwrap_or(Fault("no_video")).0;
+                    observe::incident("capture", reason, Some(id));
+                    job.state.error = Some(reason);
+                    if let Err(e) = service.library.pause(id) {
+                        job.state.error = Some(e.0);
+                    }
+                } else {
+                    job.state.error = None;
+                }
+                if job.state.groups > 0
+                    && (brand == "ring" || (brand == "eufy" && setting != "continuous"))
+                {
+                    job.state.retry_after = library::now() + 120_000;
+                }
+            }
+            service.finished.notify_one();
+        });
+        Ok(state)
+    }
+
+    async fn capture(
+        self: &Arc<Self>,
+        id: i64,
+        raw: &str,
+        limit: Option<Duration>,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mut backoff = 2;
+        loop {
+            if *stop.borrow() {
+                return Ok(());
+            }
+            let result = self.attempt(id, raw, limit, stop.clone()).await;
+            let Err(e) = result else { return Ok(()) };
+            if *stop.borrow() && matches!(e.0, "stream" | "timeout") {
+                return Ok(());
+            }
+            if limit.is_some() || !matches!(e.0, "stream" | "timeout" | "loss") {
+                return Err(e);
+            }
+            observe::incident("retry", e.0, Some(id));
+            if let Some(j) = self.jobs.guard()?.get_mut(&id) {
+                j.state.phase = "retrying";
+                j.state.interruptions += 1;
+                j.state.error = Some(e.0);
+                j.recent = None;
+            }
+            tokio::select! {
+                _=stop.changed()=>return Ok(()),
+                ()=sleep(Duration::from_secs(backoff))=>backoff=(backoff*2).min(60),
+            }
+        }
+    }
+
+    async fn finish_clip(&self, id: i64, parts: &mut Vec<library::Clip>) -> Result<()> {
+        if parts.len() < 2 {
+            parts.clear();
+            return Ok(());
+        }
+        let pieces = std::mem::take(parts);
+        let amount = pieces.len();
+        let db = self.library.clone();
+        let clip = observe::start("consolidate")
+            .result(tokio::task::spawn_blocking(move || db.consolidate(&pieces)).await?)?;
+        let mut jobs = self.jobs.guard()?;
+        let job = jobs.get_mut(&id).ok_or(INTERRUPTED)?;
+        job.state.saved -= amount - 1;
+        job.state.last = Some(clip.id);
+        Ok(())
+    }
+
+    async fn attempt(
+        self: &Arc<Self>,
+        id: i64,
+        raw: &str,
+        limit: Option<Duration>,
+        stop: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(3);
+        let read = receive(raw, self.access.laboratory(), limit, stop, tx, false);
+        let store = async {
+            let policy = self
+                .jobs
+                .guard()?
+                .get(&id)
+                .ok_or(INTERRUPTED)?
+                .state
+                .clone();
+            let mut parts = Vec::new();
+            let mut profile = None;
+            let (mut size, mut ticks) = (0, 0);
+            while let Some(Pending { movie, waiting }) = rx.recv().await {
+                waiting.end(None, 0);
+                let queued = rx.len() + 1;
+                let len = movie.frames.iter().map(|f| f.data.len()).sum::<usize>();
+                if size + len > 64 * 1024 * 1024
+                    || ticks + movie.duration() > 120 * 90000
+                    || parts.len() >= 300
+                    || profile
+                        .as_ref()
+                        .is_some_and(|format| *format != movie.format)
+                {
+                    self.finish_clip(id, &mut parts).await?;
+                    profile = None;
+                    size = 0;
+                    ticks = 0;
+                }
+                profile.get_or_insert_with(|| movie.format.clone());
+                size += len;
+                ticks += movie.duration();
+                let began = std::time::Instant::now();
+                let preview = self.examine(&movie).await?;
+                let verify_us = began.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+                let packet = Bytes::from(observe::start("live_pack").result(movie.stream())?);
+                let codec = movie.format.mime();
+                let stored = if policy.watch {
+                    None
+                } else {
+                    Some(
+                        self.publish(
+                            library::Target::Capture(id, policy.session),
+                            preview.archive(&movie)?,
+                        )
+                        .await?,
+                    )
+                };
+                let mut jobs = self.jobs.guard()?;
+                let job = jobs.get_mut(&id).ok_or(INTERRUPTED)?;
+                if job.state.phase != "stopping" {
+                    job.state.phase = if policy.watch { "viewing" } else { "recording" };
+                }
+                job.state.groups += 1;
+                job.state.last_group_ms = Some(library::now());
+                job.state.frames += movie.frames.len() as u64;
+                job.state.received_bytes += len as u64;
+                job.state.verify_us = job.state.verify_us.saturating_add(verify_us);
+                job.state.queue_peak = job.state.queue_peak.max(queued);
+                job.state.duration += movie.duration();
+                if let Some(clip) = stored {
+                    job.state.last = Some(clip.id);
+                    job.state.saved += 1;
+                    parts.push(clip);
+                }
+                job.state.error = None;
+                job.recent = Some(Segment {
+                    id: job.state.groups,
+                    codec,
+                    bytes: packet,
+                    poster: preview.poster,
+                });
+            }
+            self.finish_clip(id, &mut parts).await
+        };
+        let (result, ()) = tokio::try_join!(async { Ok(read.await) }, store)?;
+        result
+    }
+
+    pub(super) fn stop(&self, id: i64, expected: i64, viewer: Option<u64>) -> Result<()> {
+        let mut jobs = self.jobs.guard()?;
+        let job = jobs
+            .get_mut(&id)
+            .filter(|job| job.state.session == expected)
+            .ok_or(Fault("changed"))?;
+        if let Some(handle) = viewer {
+            if !job.state.watch || !job.viewers.remove(&handle) {
+                return Err(Fault("changed"));
+            }
+            if !job.viewers.is_empty() {
+                return Ok(());
+            }
+        } else if !job.viewers.is_empty() {
+            return Err(Fault("changed"));
+        }
+        if !job.state.watch {
+            self.library.pause(id)?;
+        }
+        if let Some(job) = jobs.get_mut(&id)
+            && let Some(s) = &job.cancel
+        {
+            job.state.phase = "stopping";
+            s.send_replace(true);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn drain(&self) -> Result<()> {
+        loop {
+            let wait = self.finished.notified();
+            if self.jobs.guard()?.values().all(|job| job.cancel.is_none()) {
+                return Ok(());
+            }
+            wait.await;
+        }
+    }
+
+    pub(super) fn stop_all(&self) {
+        if let Ok(mut jobs) = self.jobs.guard() {
+            for job in jobs.values_mut() {
+                if let Some(s) = &job.cancel {
+                    s.send_replace(true);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stream_access_requires_a_private_published_source() {
+        assert!(!separate_device(std::net::Ipv4Addr::LOCALHOST.into()));
+        let local = "rtsp://192.168.50.10:8554/door";
+        for brand in ["eufy", "vivint", "nest", "ring"] {
+            assert!(validate(brand, "bridge", local, false).is_ok());
+            assert!(validate(brand, "files", "", false).is_ok());
+        }
+        for brand in ["ring", "nest"] {
+            assert_eq!(validate(brand, "direct", local, false), Err(LINK));
+        }
+        for url in [
+            "rtsp://127.0.0.1/test",
+            "rtsp://169.254.1.2/",
+            "rtsp://192.168.0.1.example.invalid/",
+            "rtsp://100.100.1.1/source",
+            "http://10.0.0.2/",
+            "rtsp://[::1]/",
+        ] {
+            assert_eq!(validate("eufy", "direct", url, false), Err(LINK));
+        }
+        assert!(duration("eufy", "", 0).is_err());
+        assert!(duration("ring", "", 0).is_err());
+        assert!(duration("nest", "", 120).is_ok());
+        assert!(duration("vivint", "", 0).is_ok());
+        assert!(duration("eufy", "", 121).is_err());
+        assert!(duration("eufy", "events", 0).is_err());
+        assert!(duration("eufy", "continuous", 0).is_ok());
+        assert!(mode("eufy", "direct", "continuous").is_ok());
+        assert!(mode("eufy", "bridge", "continuous").is_err());
+        assert!(mode("ring", "bridge", "continuous").is_err());
+        assert!(duration("ring", "continuous", 0).is_err());
+    }
+}

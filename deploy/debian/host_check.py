@@ -52,6 +52,9 @@ def ups_ok(status):
 
 
 def decode_test(codec):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from reference import require_hosted
+    require_hosted()
     # Force CUDA frames through hwdownload so a software-only path cannot pass.
     ffmpeg = ["ffmpeg", "-v", "error", "-xerror", "-nostdin"]
     opts = ["-x265-params", "pools=none:frame-threads=1"] if codec == "libx265" else []
