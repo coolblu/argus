@@ -1,4 +1,4 @@
-#![doc = "Limit the FFmpeg reference build to the hosted comparison job."]
+#![doc = "Limit the `FFmpeg` reference build to the hosted comparison job."]
 
 use std::env;
 
