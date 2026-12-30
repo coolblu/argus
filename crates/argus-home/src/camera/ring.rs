@@ -539,6 +539,40 @@ mod tests {
         inventory(devices)
     }
 
+    #[tokio::test]
+    async fn damaged_access_stays_untouched_until_an_administrator_moves_it_aside() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(random_id()?);
+        let data = dir.join("data");
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir(&data)?;
+        let path = data.join("ring-access.v1.json");
+        let quarantine = dir.join("quarantine");
+        fs::write(&path, b"{")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let link = Connection::new(&data, false);
+        assert_eq!(link.overview(Viewer::Owner)["phase"], "unavailable");
+        let revision = link.status.borrow().revision.clone();
+        assert_eq!(
+            link.manage(Viewer::Owner, Command::Disconnect { revision })
+                .await,
+            Err(STORAGE)
+        );
+        drop(link);
+        assert_eq!(fs::read(&path)?, b"{");
+        fs::rename(&path, &quarantine)?;
+        let link = Connection::new(&data, false);
+        assert_eq!(link.overview(Viewer::Owner)["phase"], "off");
+        let revision = link.status.borrow().revision.clone();
+        assert!(link.owner(Viewer::Owner, &revision).is_ok());
+        assert_eq!(fs::read(&quarantine)?, b"{");
+        fs::remove_file(quarantine)?;
+        fs::remove_dir(data)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn offers_only_supported_cameras_and_no_vendor_identifiers() -> Result<()> {
         let items = sample_devices()?;

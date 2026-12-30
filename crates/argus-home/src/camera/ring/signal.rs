@@ -20,6 +20,63 @@ use zeroize::Zeroizing;
 
 const HOST: &str = "api.prod.signalling.ring.devices.a2z.com";
 
+const STUN_HOST: &str = "stun.kinesisvideo.us-east-1.amazonaws.com";
+const COOKIE: u32 = 0x2112_a442;
+
+fn binding_reply(packet: &[u8], request: &[u8; 20]) -> Option<SocketAddr> {
+    let header = packet.get(..20)?;
+    let mut attrs = &packet[20..];
+    if header[..2] != [1, 1]
+        || header[4..] != request[4..]
+        || attrs.len() != usize::from(u16::from_be_bytes([header[2], header[3]]))
+    {
+        return None;
+    }
+    let mut mapped = None;
+    while !attrs.is_empty() {
+        let attr = attrs.get(..4)?;
+        let len = usize::from(u16::from_be_bytes([attr[2], attr[3]]));
+        let value = attrs.get(4..4 + len)?;
+        if attr[..2] == [0, 0x20] {
+            if mapped.is_some() || value.len() != 8 || value[1] != 1 {
+                return None;
+            }
+            let port = u16::from_be_bytes([value[2], value[3]]) ^ 0x2112;
+            let ip = u32::from_be_bytes(value[4..].try_into().ok()?) ^ COOKIE;
+            mapped = Some(SocketAddr::from((ip.to_be_bytes(), port)));
+        }
+        attrs = attrs.get(4 + len.next_multiple_of(4)..)?;
+    }
+    mapped.filter(|addr| super::peer::endpoint(*addr))
+}
+
+async fn binding(socket: &UdpSocket, server: SocketAddr) -> Option<SocketAddr> {
+    let mut request = [0u8; 20];
+    request[1] = 1;
+    request[4..8].copy_from_slice(&COOKIE.to_be_bytes());
+    getrandom::getrandom(&mut request[8..]).ok()?;
+    socket.send_to(&request, server).await.ok()?;
+    let mut buf = [0u8; 1501];
+    for _ in 0..8 {
+        let (n, source) = socket.recv_from(&mut buf).await.ok()?;
+        if source == server
+            && n < buf.len()
+            && let Some(addr) = binding_reply(&buf[..n], &request)
+        {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+async fn mapped_address(socket: &UdpSocket) -> Option<SocketAddr> {
+    let server = tokio::net::lookup_host((STUN_HOST, 443))
+        .await
+        .ok()?
+        .find(|addr| super::peer::endpoint(*addr))?;
+    binding(socket, server).await
+}
+
 struct Dialog {
     id: String,
     camera: u64,
@@ -105,7 +162,6 @@ impl Call {
         let udp = UdpSocket::bind(SocketAddr::from((ip, 0)))
             .await
             .map_err(|_| UNAVAILABLE)?;
-        let (peer, sdp) = Peer::offer(udp.local_addr().map_err(|_| UNAVAILABLE)?, Instant::now())?;
         let mut address = url::Url::parse(&format!("wss://{HOST}/ws")).map_err(|_| UNAVAILABLE)?;
         address
             .query_pairs_mut()
@@ -118,9 +174,16 @@ impl Call {
             .write_buffer_size(16384)
             .max_message_size(Some(256 * 1024))
             .max_frame_size(Some(256 * 1024));
-        let (socket, _) = client_async_with_config(address.as_str(), channel, Some(config))
-            .await
-            .map_err(|_| UNAVAILABLE)?;
+        let (handshake, discovered) = tokio::join!(
+            client_async_with_config(address.as_str(), channel, Some(config)),
+            timeout(Duration::from_millis(700), mapped_address(&udp))
+        );
+        let (socket, _) = handshake.map_err(|_| UNAVAILABLE)?;
+        let (peer, sdp) = Peer::offer(
+            udp.local_addr().map_err(|_| UNAVAILABLE)?,
+            discovered.ok().flatten(),
+            Instant::now(),
+        )?;
         let dialog = Dialog {
             id: random_id()?,
             camera,
@@ -230,6 +293,52 @@ pub(super) fn trickle(peer: &mut Peer, reply: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn only_matching_stun_responses_on_the_video_socket_can_supply_an_address() -> Result<()>
+    {
+        let local = UdpSocket::bind("127.0.0.1:0").await?;
+        let server = UdpSocket::bind("127.0.0.1:0").await?;
+        let other = UdpSocket::bind("127.0.0.1:0").await?;
+        let remote = server.local_addr()?;
+        let mock = async {
+            let mut buffer = [0; 32];
+            let (n, addr) = server.recv_from(&mut buffer).await?;
+            assert_eq!(n, 20);
+            assert_eq!(addr, local.local_addr()?);
+            assert_eq!(buffer[..8], [0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
+            let mut reply = buffer[..20].to_vec();
+            reply[0] = 1;
+            reply[3] = 20;
+            reply.extend_from_slice(&[
+                0x80, 0x22, 0, 1, b'a', 0, 0, 0, 0, 0x20, 0, 8, 0, 1, 0xe2, 0x42, 0x20, 0x13, 0xa5,
+                0x43,
+            ]);
+            let request = buffer[..20].try_into().map_err(|_| STREAM)?;
+            for k in 0..reply.len() {
+                assert_eq!(binding_reply(&reply[..k], &request), None);
+            }
+            let mut wrong = reply.clone();
+            wrong[35] ^= 1;
+            other.send_to(&wrong, addr).await?;
+            wrong[8] ^= 1;
+            server.send_to(&wrong, addr).await?;
+            wrong[8] ^= 1;
+            wrong[36] = 0x5e;
+            assert_eq!(binding_reply(&wrong, &request), None);
+            server.send_to(&wrong, addr).await?;
+            server.send_to(&reply, addr).await?;
+            Ok::<(), Fault>(())
+        };
+        let (mapping, sent) = timeout(Duration::from_secs(3), async {
+            tokio::join!(binding(&local, remote), mock)
+        })
+        .await
+        .map_err(|_| STREAM)?;
+        sent?;
+        assert_eq!(mapping, Some(SocketAddr::from(([1, 1, 1, 1], 50000))));
+        Ok(())
+    }
+
     #[test]
     fn activation_is_for_the_selected_video_only_and_sent_once() -> Result<()> {
         let mut dialog = Dialog {
@@ -239,7 +348,7 @@ mod tests {
             answered: true,
             active: false,
         };
-        let (mut peer, sdp) = Peer::offer(([192, 0, 2, 1], 51000).into(), Instant::now())?;
+        let (mut peer, sdp) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
         let offer = dialog.offer(&sdp);
         assert_eq!(
             offer["body"]["stream_options"],

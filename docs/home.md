@@ -76,7 +76,12 @@ to the cameras you choose.
 This experimental community connection uses Ring's cloud. Ring can change
 or decline it. The recorder contacts Ring only for explicit account or
 camera requests. It needs outgoing HTTPS, secure WebSocket signaling and
-UDP to public IPv4 media endpoints. It does not require a public callback,
+UDP to public IPv4 media endpoints. During a video request, the recorder
+also tries an [Amazon Kinesis STUN server](https://docs.aws.amazon.com/kinesisvideostreams-webrtc-dg/latest/devguide/troubleshooting.html)
+over UDP 443 to learn its public address. This sends a random request ID
+and no camera or account data. If unavailable, Argus still tries direct
+media negotiation. Networks that require a relay may fail.
+It does not require a public callback,
 a forwarded port, a local bridge or another process. It receives H.264
 video on demand. It has no talkback, doorbell event subscription, motion
 automation, cloud recording retrieval or continuous recording. Keep the
@@ -97,6 +102,13 @@ Reconnecting the same devices restores access to saved entries. Remove
 unwanted entries before reconnecting. To revoke access at Ring, review
 authorized devices in Ring Control Center. Never share sign-in details,
 verification codes or provider responses in bug reports.
+
+If saved Ring access is unreadable, Argus leaves the file alone and
+disables the connection. Revoke the recorder's access in Ring Control
+Center. When the recorder is idle, a Linux administrator can stop Home,
+move only its own regular, single-link access file into a private
+quarantine outside the data directory, then restart Home and reconnect.
+Leave unexpected ownership or links for an administrator to investigate.
 
 ### Already have a bridge?
 

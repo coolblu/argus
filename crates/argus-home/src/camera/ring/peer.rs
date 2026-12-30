@@ -60,8 +60,17 @@ fn connection(local: SocketAddr, now: Instant) -> Result<Rtc> {
 }
 
 impl Peer {
-    pub(super) fn offer(local: SocketAddr, now: Instant) -> Result<(Self, String)> {
+    pub(super) fn offer(
+        local: SocketAddr,
+        mapped: Option<SocketAddr>,
+        now: Instant,
+    ) -> Result<(Self, String)> {
         let mut rtc = connection(local, now)?;
+        if let Some(public) = mapped.filter(|v| *v != local && endpoint(*v)) {
+            let candidate =
+                Candidate::server_reflexive(public, local, "udp").map_err(|_| STREAM)?;
+            rtc.add_local_candidate(candidate).ok_or(STREAM)?;
+        }
         let mut change = rtc.sdp_api();
         change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
         let mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
@@ -191,7 +200,7 @@ mod tests {
 
     #[test]
     fn only_remote_public_media_candidates_are_accepted() -> Result<()> {
-        let (mut peer, offer) = Peer::offer(([192, 0, 2, 1], 5555).into(), Instant::now())?;
+        let (mut peer, offer) = Peer::offer(([192, 0, 2, 1], 5555).into(), None, Instant::now())?;
         assert_eq!(offer.matches("a=recvonly").count(), 2);
         assert!(offer.contains("H264/90000"));
         assert!(!offer.contains("VP8") && !offer.contains("a=sendrecv"));
@@ -213,22 +222,48 @@ mod tests {
     }
 
     #[test]
+    fn offer_includes_the_learned_public_address_and_keeps_the_local_socket() -> Result<()> {
+        let local = SocketAddr::from(([192, 168, 2, 7], 5000));
+        let mapped = SocketAddr::from(([1, 1, 1, 1], 50000));
+        let (_, offer) = Peer::offer(local, Some(mapped), Instant::now())?;
+        assert!(offer.contains("192.168.2.7 5000 typ host"));
+        assert!(offer.contains("1.1.1.1 50000 typ srflx"));
+        for invalid in [
+            local,
+            SocketAddr::from(([127, 0, 0, 1], 50000)),
+            SocketAddr::from(([192, 168, 5, 1], 60000)),
+        ] {
+            assert!(
+                !Peer::offer(local, Some(invalid), Instant::now())?
+                    .1
+                    .contains("typ srflx")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn synthetic_peer_delivers_h264_over_webrtc() -> Result<()> {
-        deliver(None)
+        deliver(None, None)
     }
 
     #[test]
     fn private_recorder_uses_outgoing_ice_through_address_and_port_translation() -> Result<()> {
-        deliver(Some(SocketAddr::from(([203, 0, 113, 7], 53521))))
+        deliver(Some(SocketAddr::from(([203, 0, 113, 7], 53521))), None)
     }
 
-    fn deliver(mapping: Option<SocketAddr>) -> Result<()> {
+    #[test]
+    fn announced_address_delivers_video_to_the_same_private_socket() -> Result<()> {
+        let mapped = Some(SocketAddr::from(([8, 8, 4, 4], 53521)));
+        deliver(mapped, mapped)
+    }
+    fn deliver(mapping: Option<SocketAddr>, announced: Option<SocketAddr>) -> Result<()> {
         let local = SocketAddr::from(([192, 168, 2, 7], 5000));
         let on_wire = mapping.unwrap_or(local);
         let mut outbound = false;
         let remote = SocketAddr::from(([1, 1, 1, 1], 51000));
         let mut now = Instant::now();
-        let (mut peer, offer) = Peer::offer(local, now)?;
+        let (mut peer, offer) = Peer::offer(local, announced, now)?;
         let mut sender = connection(remote, now)?;
         let answer = sender
             .sdp_api()
