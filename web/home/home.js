@@ -26,7 +26,7 @@ const GiB = 1024 ** 3
 const end = 9000000000000
 const h = value => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
   .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;")
-const icon = name => `<svg class="i" aria-hidden="true"><use href="#${name}"/></svg>`
+const icon = name => `<svg class="i" aria-hidden="true"><use href="#i-${name}"/></svg>`
 const device = brand => `<svg class="device" viewBox="0 0 260 174" aria-hidden="true"><use href="#${brand}" width="260" height="174"/></svg>`
 const localDate = n => new Date(n).toLocaleDateString(language, { month: "short", day: "numeric", year: "numeric" })
 const localTime = n => new Date(n).toLocaleTimeString(language, { hour: "numeric", minute: "2-digit", second: "2-digit" })
@@ -293,10 +293,24 @@ function header() {
   document.documentElement.lang = language
   document.title = `${t[page()]} · Argus`
   $(".skip").textContent = t.skip
-  $("nav").setAttribute("aria-label", t.menu)
-  $("nav").classList.toggle("extended", Boolean(admin && home))
-  $("nav").innerHTML = visiblePages().map(p => `<a href="#${p}" ${p === page() ? 'aria-current="page"' : ""}>${icon(p)}${t[p]}</a>`).join("")
-  $(".privacy span").textContent = admin && home ? t.adminMode : home?.lab ? t.lab : t.private
+  const nav = $("nav")
+  const items = visiblePages()
+  nav.setAttribute("aria-label", t.menu)
+  if (nav.lang !== language || nav.childElementCount !== items.length) {
+    nav.lang = language
+    nav.innerHTML = items.map(p => `<a href="#${p}">${icon(p)}<span>${t[p]}</span></a>`).join("")
+  }
+  for (const link of nav.children) {
+    if (link.hash === "#" + page()) link.setAttribute("aria-current", "page")
+    else link.removeAttribute("aria-current")
+  }
+  const privacy = $(".privacy")
+  privacy.querySelector("span").textContent = admin && home ? t.adminMode : home?.lab ? t.lab : t.shortPrivate
+  privacy.title = admin && home ? t.adminMode : home?.lab ? t.lab : t.private
+  privacy.setAttribute("aria-label", privacy.title + " · " + t.access)
+  const theme = $('[data-do="appearance"]')
+  theme.setAttribute("aria-label", t.appearance)
+  theme.title = t.appearance
   $("#lang span").textContent = language.toUpperCase()
   $("#lang").setAttribute("aria-label", t.language)
   $("#lang").title = t.language
@@ -305,9 +319,7 @@ function header() {
 function choices() {
   return `<div class="brands">${Object.entries(brands).map(([id, name]) => `
     <button class="brand" data-do="setup" data-id="${id}">
-      <span class="studio">${device(id)}</span>
-      <span class="brandName">${name}${icon("next")}</span>
-      <span class="caption">${id === "eufy" ? t.directClips : id === "vivint" ? t.appClips : t.bridgeClips}</span>
+      ${device(id)}<span>${name}</span>${icon("chevron")}
     </button>`).join("")}</div>
     <div class="utility">${btn("setup", t.otherLabel, "video", "link", "other")}
     ${btn("guide", t.how, "help", "link muted")}</div>`
@@ -332,10 +344,22 @@ function installLink() {
 }
 
 function gettingStarted() {
-  return `<section class="hero">
-    <svg class="house" viewBox="0 0 760 250" aria-hidden="true"><use href="#house" width="760" height="250"/></svg>
-    <div><h1>${t.first}</h1><p>${t.intro}</p>${btn("discover", t.discover, "searchIcon", "btn find-cameras")}</div>
-  </section><div class="heading compact"><h2>${t.brand}</h2>${offerInstall() ? installLink() : btn("phone", t.phone, "phone", "link handoff", "home")}</div>${choices()}`
+  return `<section class="onboarding">
+    <div class="welcome">
+      <div class="optics" aria-hidden="true">
+        <svg viewBox="0 0 400 320">
+          <use href="#objective" width="400" height="320"/>
+          <use class="barrel" href="#barrelFace" width="400" height="320"/>
+        </svg>
+      </div>
+      <div class="invitation"><h1>${t.first}</h1><p>${t.intro}</p>
+        ${primary("discover", t.discover, "scan")}
+      </div>
+    </div>
+    <h2 class="divider">${t.orBrand}</h2>
+    ${choices()}
+    ${offerInstall() ? installLink() : btn("phone", t.phone, "phone", "link handoff", "home")}
+  </section>`
 }
 
 function setupGuide(returnTo) {
@@ -365,41 +389,34 @@ function captureActions(c, job) {
 }
 
 function cameraCard(c) {
-  if (c.linked) {
-    const ready = c.live && c.state !== "unavailable"
-    return `<article class="camera" data-card="${c.id}">
-      <div class="camhead"><div><h2>${h(c.name)}</h2><small>${brandName(c.brand)} · ${ready ? t.linkedView : t.linkStatus}</small></div>
-        <div class="camera-tools"><button type="button" class="square" data-do="pin" data-id="${c.id}" aria-pressed="${pins.has(c.id)}" aria-label="${h((pins.has(c.id) ? t.unpin : t.pin) + " · " + c.name)}">${icon("pinIcon")}</button></div>
-      </div><div class="thumb empty">${device(c.brand)}</div>
-      <div class="cambody">
-        <strong>${c.state === "unavailable" ? t.viewUnavailable : t.sharedFrom}</strong>
-        <p class="caption">${ready ? t.onlyPreview : t.linkStatus}</p>
-        <div class="actions">${ready ? primary("linked",t.viewing,"play",c.id) : ""}${btn("deviceInfo",t.details,"info","btn",c.id)}</div>
-      </div></article>`
-  }
+  const ready = c.linked && c.live && c.state !== "unavailable"
   const job = home.jobs[c.id]
-  const phase = status(c, job)
+  const method = c.linked ? (ready ? t.linkedView : t.linkStatus) : (c.mode === "events" ? t.events : t[c.method])
   const cover = c.latest
     ? `<button class="thumb" data-do="play" data-id="${c.latest.id}" aria-label="${h(t.play + " · " + c.name)}">
         <img loading="lazy" src="/api/poster/${c.latest.id}" alt="">
         <span class="play">${icon("play")}</span><time>${elapsed(c.latest.duration)}</time>
       </button>`
     : `<div class="thumb empty">${device(c.brand)}</div>`
-  return `<article class="camera" data-card="${c.id}">
-    <div class="camhead"><div><h2>${h(c.name)}</h2><small>${brandName(c.brand)} · ${c.mode === "events" ? t.events : t[c.method]}</small></div>
-      <div class="camera-tools">
-        <button type="button" class="square" data-do="pin" data-id="${c.id}" aria-pressed="${pins.has(c.id)}" aria-label="${h((pins.has(c.id) ? t.unpin : t.pin) + " · " + c.name)}">${icon("pinIcon")}</button>
-        ${square("manage", t.manage + " · " + c.name, "more", c.id)}
+  const details = c.linked
+    ? `<p class="caption">${c.state === "unavailable" ? t.viewUnavailable : ready ? t.onlyPreview : t.sharedFrom}</p>
+        <div class="actions">${ready ? primary("linked", t.viewing, "play", c.id) : ""}${btn("deviceInfo", t.details, "info", "btn", c.id)}</div>`
+    : `<div class="row">${badge(status(c, job))}
+        <button class="link" data-do="review" data-id="${c.id}">${count(c.count)} ${icon("chevron")}</button>
       </div>
-    </div>
-    ${cover}
-    <div class="cambody">
-      <div class="row">${badge(phase)}<button class="link" data-do="review" data-id="${c.id}">${count(c.count)} ${icon("chevron")}</button></div>
-      <p class="caption">${c.latest ? t.saved + " " + stamp(c.latest.saved) : t.noClips}</p>
       ${job?.interruptions && !job.error ? `<div class="warning">${t.recovered}</div>` : ""}
       ${job?.error ? `<div class="warning">${error(Error(job.error))} ${btn("manage", t.manage, "", "link", c.id)}</div>` : ""}
-      <div class="actions">${captureActions(c, job)}</div>
+      <div class="actions">${captureActions(c, job)}</div>`
+  return `<article class="camera" data-card="${c.id}">
+    ${cover}
+    <div class="camhead"><div><h2>${h(c.name)}</h2>
+      <small>${c.latest ? t.saved + " " + stamp(c.latest.saved) : brandName(c.brand) + " · " + method}</small></div>
+      <div class="camera-tools">
+        <button type="button" class="square" data-do="pin" data-id="${c.id}" aria-pressed="${pins.has(c.id)}" aria-label="${h((pins.has(c.id) ? t.unpin : t.pin) + " · " + c.name)}">${icon("pinIcon")}</button>
+        ${c.linked ? "" : square("manage", t.manage + " · " + c.name, "more", c.id)}
+      </div>
     </div>
+    <div class="cambody">${details}</div>
   </article>`
 }
 
@@ -457,8 +474,8 @@ function togglePin(id) {
 
 function renderCameras() {
   if (!home.cameras.length && !extraCameras().length) return `<div id="spaceAlert">${storageAlert()}</div>` + gettingStarted()
-  return `<div class="heading"><h1>${t.cameras}</h1>${primary("add", t.add, "plus")}</div>
-    <label class="camera-query">${icon("searchIcon")}<input id="cameraQuery" type="search" maxlength="80" autocomplete="off" aria-label="${t.searchCameras}" placeholder="${t.searchCameras}" value="${h(query)}"></label>
+  return `<div class="heading camera-heading"><h1>${t.cameras}</h1>${primary("add", t.add, "plus")}
+    <label class="camera-query">${icon("searchIcon")}<input id="cameraQuery" type="search" maxlength="80" autocomplete="off" aria-label="${t.searchCameras}" placeholder="${t.searchCameras}" value="${h(query)}"></label></div>
     <div id="spaceAlert">${storageAlert()}</div><div class="cameras">${sortedCameras().map(cameraCard).join("")}</div>
     <p id="noMatch" hidden>${t.noMatch}</p>
     ${offerInstall() ? installLink() : btn("phone", t.phone, "phone", "link handoff", "home")}`
@@ -696,9 +713,9 @@ function storagePage() {
           ? `<p class="limitAdvice"><strong>${t.recommendedFor} ${h(home.destination.label ?? t.storageHere)}</strong><small class="limitPair">${limitSummary(limits)}</small></p>` : ""}
         ${activity ? "" : btn("quota", t.adjust, "storage")}
       </section>
-      <section class="surface"><h2>${t.byCamera}</h2>
-      ${home.cameras.length ? home.cameras.map(c => `<button data-do="review" data-id="${c.id}" class="line">
-        <span>${h(c.name)}</span><small>${count(c.count)}</small>${icon("chevron")}</button>`).join("") : `<p>${t.noClips}</p>${primary("add", t.add, "plus")}`}</section>
+      ${home.cameras.length ? `<section class="surface"><h2>${t.byCamera}</h2>
+      ${home.cameras.map(c => `<button data-do="review" data-id="${c.id}" class="line">
+        <span>${h(c.name)}</span><small>${count(c.count)}</small>${icon("chevron")}</button>`).join("")}</section>` : ""}
     </div>`}${adminSwitch()}`
 }
 
@@ -1447,16 +1464,16 @@ function newImport(brand, app, back, existing) {
 function recordingPage() {
   if (!camera(cameraFilter)) cameraFilter = 0
   return `<div class="heading"><h1>${t.recordings}</h1>
-      ${home.cameras.length ? btn("pickImport", t.files, "upload") : primary("add", t.add, "plus")}
+      ${home.cameras.length ? btn("pickImport", t.files, "upload") : ""}
     </div>
-    <div class="filters">
+    <div class="filters" ${home.cameras.length || dateFilter ? "" : "hidden"}>
       <label>${t.cameras}<select id="filter"><option value="0">${t.all}</option>
         ${home.cameras.map(c => `<option value="${c.id}" ${c.id === cameraFilter ? "selected" : ""}>${h(c.name)}</option>`).join("")}
       </select></label>
       <label>${t.date}<input type="date" min="1970-01-02" max="2200-01-01" id="date" value="${dateFilter}"></label>
       ${btn("clear", t.clear, "", "link muted")}
     </div>
-    <div class="row"><p class="caption">${t.when}</p><button id="fresh" class="link" data-do="refreshList" hidden>${t.fresh}</button></div>
+    <div class="row"><button id="fresh" class="link" data-do="refreshList" hidden>${t.fresh}</button></div>
     <div id="results"></div><div id="paging" aria-live="polite"></div>`
 }
 
@@ -1470,9 +1487,13 @@ function clipCard(c) {
       <span class="play">${icon("play")}</span><time>${elapsed(c.duration)}</time>
     </span>
     <span class="meta"><strong>${h(camera(c.camera)?.name || t.other)}</strong>
-      <small>${localTime(c.saved)} · ${t[c.origin]}</small>
+      <small>${t.saved} ${localTime(c.saved)} · ${t[c.origin]}</small>
     </span>
   </button>`
+}
+
+function firstRecordingActions() {
+  return `<div class="empty-actions">${primary("add", t.add, "plus")}${btn("pickImport", t.savedVideo, "upload", "link")}</div>`
 }
 
 async function list(append = false) {
@@ -1512,15 +1533,21 @@ async function list(append = false) {
     results.insertAdjacentHTML("beforeend", next)
     clips.push(...data.clips)
     paging.innerHTML = data.more ? btn("more", t.more) : ""
+    const filtered = dateFilter || cameraFilter
+    $(".filters").hidden = !clips.length && !filtered
     if (!clips.length) {
-      const filtered = dateFilter || cameraFilter
       results.innerHTML = `<section class="blank">${icon("recordings")}
-        <h2>${filtered ? t.noResults : t.noClips}</h2><p>${t.noClipsInfo}</p>
-        ${filtered ? btn("clear", t.clear) : `<a class="btn" href="#cameras">${t.cameras}</a>`}
-        ${!filtered && !home.cameras.length ? btn("pickImport", t.savedVideo, "upload", "link") : ""}</section>`
+        <h2>${filtered ? t.noResults : t.noClips}</h2>
+        ${filtered ? btn("clear", t.clear) : home.cameras.length
+          ? `<p>${t.noClipsInfo}</p><a class="btn" href="#cameras">${t.cameras}</a>`
+          : firstRecordingActions()}</section>`
     }
   } catch (e) {
-    if (version === listRevision) paging.innerHTML = `${error(e)} ${btn("refreshList", t.retry)}`
+    if (version !== listRevision || !results.isConnected) return
+    paging.innerHTML = `${error(e)} ${btn("refreshList", t.retry)}`
+    if (!clips.length && !home.cameras.length) {
+      results.innerHTML = `<section class="blank">${icon("recordings")}${firstRecordingActions()}</section>`
+    }
   }
 }
 
@@ -1794,6 +1821,7 @@ function render(force) {
   }
   disposePage?.()
   disposePage = null
+  const changedPage = displayed !== where
   displayed = where
   const ready = Object.values(home.jobs).map(j => j.retry_after > home.now)
   const key = JSON.stringify([page(), language, admin, shared, linkIssue, home.linked, home.cameras, home.jobs, home.storage.limit, home.storage.reserve, home.storage.bytes, home.storage.pending, home.storage.state, home.destination, home.drive_setup, where === "storage" && home.storage_task, where === "storage" ? Math.floor(home.storage.free / 1048576) : storageAlert(), home.lab, ready])
@@ -1848,6 +1876,13 @@ function render(force) {
     $("#filter").onchange = e => { cameraFilter = +e.target.value; list() }
     $("#date").onchange = e => { dateFilter = e.target.value; list() }
     list()
+  }
+  if (changedPage && matchMedia("(prefers-reduced-motion: no-preference)").matches && !document.activeElement?.matches(":focus-visible")) {
+    const easing = "cubic-bezier(.23, 1, .32, 1)"
+    content.animate([{ opacity: .55, transform: "translateY(5px)" }, { opacity: 1, transform: "none" }],
+      { duration: 190, easing })
+    $(".optics .barrel")?.animate([{ transform: "rotate(-18deg) scale(.9)" }, { transform: "none" }],
+      { duration: 460, easing })
   }
 }
 
@@ -1926,6 +1961,7 @@ function pickImport() {
 
 const actions = {
   close,
+  appearance: () => appearance.open({ dialog, t, icon }),
   language: () => {
     language = language === "en" ? "vi" : "en"
     t = strings(language)
@@ -1940,7 +1976,7 @@ const actions = {
     `<p>${home?.all_serve_users ? t.accessServe : t.accessInfo}</p><div class="address">${h(location.origin)}</div><p>${t.transport}</p>${offerInstall() ? installLink() : ""}`)
     + (home ? adminSwitch() + `<p class="caption">${t.sharedChanges}</p>` : "")),
   guide: () => setupGuide(panel.open ? "add" : "home"),
-  add: () => { remember(); dialog(t.another, btn("discover", t.discover, "searchIcon", "btn find-cameras") + choices(), { brands: true }) },
+  add: () => { remember(); dialog(page() === "devices" ? t.addDevice : t.add, primary("discover", t.discover, "scan") + choices(), { brands: true }) },
   discover: () => toolsForDevice("discover",panel.open),
   setup: brand => toolsForDevice("connect",brand),
   linked: id => toolsForDevice("watch",shown(id)),

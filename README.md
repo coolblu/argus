@@ -16,13 +16,14 @@
 <p align="center">
   <picture>
     <source media="(max-width: 540px)" srcset=".github/readme/portrait.webp">
-    <img src=".github/readme/playback.webp" width="100%" alt="Argus playing synthetic courtyard footage. A striped interval marks one second of missing video.">
+    <img src=".github/readme/playback.webp" width="100%" alt="Argus Home showing the camera setup screen with network discovery and brand options.">
   </picture>
 </p>
 
 Argus records video on your own hardware and checks that it plays back.
-Use the timeline on your phone or desktop to find recordings, spot gaps
-and save clips.
+Use your phone or desktop to preview cameras, find recordings and save
+clips. Choose a [light, dark or custom appearance](docs/home.md#change-the-appearance)
+in each browser.
 
 ## Getting started
 
@@ -44,8 +45,7 @@ check the picture and decide what to record. See
   [diagnostics](docs/observability.md).
 - **Development** — The default recorder and Home package are native.
   The original archive recorder and FFmpeg comparisons live in
-  [GitHub-hosted reference CI](docs/ci.md). The timeline screenshot
-  above shows that original archive viewer.
+  [GitHub-hosted reference CI](docs/ci.md).
 
 Argus is in early development. Keep existing alarms and recorders in service.
 Vendor sign-in and automatic alerts remain outside Argus. Home works

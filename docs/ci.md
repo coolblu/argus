@@ -20,6 +20,15 @@ sh scripts/check-home
 python3 -I -B benchmarks/test_host.py -v
 ```
 
+For Home interface changes, also run `node --test benchmarks/home-ui.cjs`
+on a development machine with the Playwright JavaScript package and its
+Chromium browser. Set `CHROMIUM` to use another local Chromium executable.
+The browser loads the actual Home assets with synthetic API responses.
+Every request is intercepted. The test checks appearance, legibility,
+local preferences and empty-library actions without contacting a recorder.
+Playwright (Apache-2.0) and Node are optional test tools. Neither is
+needed to build or run Home.
+
 The standard check formats both source trees, checks the native lock and
 connector policy, runs Clippy and tests for all native workspace features,
 and builds documentation with warnings denied. The default recorder

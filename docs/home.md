@@ -144,12 +144,23 @@ does not end the recording.
   A cleanup journal counts outstanding deletions until the filesystem
   confirms removal. A restart retries only journaled files.
 
+## Change the appearance
+
+Choose the half-filled circle in the top bar. **System** follows your
+device’s light or dark mode. Choose **Light** or **Dark** to keep one
+mode, then pick an accent or enter a six-digit hex color. The canvas takes a
+subtle tint and Argus adjusts text contrast. **Reset** restores System and Graphite.
+
+Appearance stays in this browser. It does not change the recorder or
+another browser. If the browser blocks storage, changes last until you
+reload. The offline page and exported archive viewer follow the system.
+
 ## Use on iPhone
 
 On the phone, connect Tailscale with the account allowed by the recorder.
 Open the full private HTTPS URL in Safari. A shared device needs its
 [full DNS name](https://tailscale.com/docs/features/sharing). The
-desktop **Set up on your phone** button displays a QR code for that
+desktop **Set up on phone** button displays a QR code for that
 address. A camera-specific code can also resume a setup step. No camera
 address, password or authorization is included.
 
@@ -255,7 +266,8 @@ administrator or the disk can access the data. Take appropriate backups.
 5. Confirm the unit is active, that the Serve route targets only that
    socket and that Funnel is disabled. Open the full HTTPS name from
    the intended client with normal certificate checks. Confirm the
-   **Private via Tailscale** label after the SSH session has closed.
+   shield in the top bar after the SSH session has closed. Open it to
+   review who can reach this address.
    A timeout means no HTTP response arrived. Check device connectivity
    and access rules with the network owner. A denial calls for checking
    the exact hostname, the client's untagged identity and the selected audience.

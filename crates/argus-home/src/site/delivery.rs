@@ -26,6 +26,11 @@ pub(super) async fn page() -> impl IntoResponse {
 }
 
 asset!(style, "home/home.css", "text/css; charset=utf-8");
+asset!(
+    appearance,
+    "home/appearance.js",
+    "text/javascript; charset=utf-8"
+);
 asset!(script, "home/home.js", "text/javascript; charset=utf-8");
 asset!(health, "home/health.js", "text/javascript; charset=utf-8");
 asset!(

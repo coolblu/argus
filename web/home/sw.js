@@ -9,14 +9,17 @@ function offline() {
     : "Check your connection and turn on Tailscale on this device. Your Argus recorder at home needs to be online too."
   const page = `<!doctype html><html lang="${vi ? "vi" : "en"}"><head><meta charset="utf-8">
     <title>${title}</title><meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#103f39">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#f8f8f9" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#121315" media="(prefers-color-scheme: dark)">
     <style>
-      body{margin:0;background:#f5f8f7;color:#143732;font:1rem/1.55 system-ui,sans-serif}
+      body{margin:0;background:#f8f8f9;color:#191a1d;font:1rem/1.55 system-ui,sans-serif}
+      @media(prefers-color-scheme:dark){body{background:#121315;color:#f5f5f6}}
       main{width:min(85%,26rem);margin:17vh auto}
-      svg{width:3rem;height:3rem;color:#08735f}
+      svg{width:3rem;height:3rem}
       h1{font-size:1.8rem;letter-spacing:-.03em;line-height:1.2}
-      p{color:#475c57}
-      a{display:inline-block;padding:.8em 1.3em;background:#08735f;color:white;text-decoration:none;border-radius:.8rem;font-weight:600}
+      p{opacity:.8}
+      a{display:inline-block;padding:.8em 1.3em;background:CanvasText;color:Canvas;text-decoration:none;border-radius:.8rem;font-weight:600}
     </style></head><body><main>
     <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
       <circle cx="12" cy="12" r="2"/><path d="M8 8a6 6 0 0 0 0 8m8-8a6 6 0 0 1 0 8M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14"/>

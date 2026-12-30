@@ -430,11 +430,13 @@ def install(app):
             data = app.request(src)
             assert data[:8] == b"\x89PNG\r\n\x1a\n"
             assert data[16:24] == width.to_bytes(4, "big") * 2
-        for path in ["/", "/sw.js", "/manifest.webmanifest", "/api/home"]:
+        for path in ["/", "/sw.js", "/appearance.js", "/manifest.webmanifest", "/api/home"]:
             with contextlib.closing(HTTPConnection("127.0.0.1", app.port, timeout=10)) as client:
                 client.request("GET", path)
                 response = client.getresponse()
                 assert response.status == 200
+                if path == "/appearance.js":
+                    assert response.getheader("Content-Type").split(";")[0] == "text/javascript"
                 assert "no-store" in response.getheader("Cache-Control")
                 assert "worker-src 'self'" in response.getheader("Content-Security-Policy")
                 assert response.read()

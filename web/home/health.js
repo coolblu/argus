@@ -44,6 +44,7 @@ export function mount({root, t, language, h, icon, size, stamp, request, adminSw
   const recent = tr("Latest","Mới nhất")
   const unknown = tr("No reading","Chưa có dữ liệu")
   const headline = tr("Performance","Hiệu năng")
+  const reportLabel = tr("Agent report","Báo cáo cho trợ lý")
   const oneCore = tr("100% uses one CPU core","100% tương ứng một lõi CPU")
   const sampleTime = tr("Sample time","Thời điểm đo")
   const startTime = tr("Since restart","Từ khi khởi động")
@@ -53,7 +54,8 @@ export function mount({root, t, language, h, icon, size, stamp, request, adminSw
     `<button type="button" data-${attr}="${key}" aria-pressed="${String(selected) === key}">${label}</button>`).join("")
   root.innerHTML = `<section class="health">
     <div class="heading"><div><h1>${headline}</h1><small id="freshness" role="status">${t.loading}</small></div>
-      <button class="btn" id="report" disabled>${icon("download")}${tr("Agent report","Báo cáo cho trợ lý")}</button></div>
+      <button class="btn" id="report" disabled title="${reportLabel}" aria-label="${reportLabel}">
+        ${icon("download")}<span>${reportLabel}</span></button></div>
     <div class="switcher" id="sections" role="group" aria-label="${headline}">${pills(parts,"part",tab)}</div>
     <p class="warning" id="healthError" role="alert" hidden></p>
     <div id="range">

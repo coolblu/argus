@@ -115,7 +115,7 @@ export async function discover(ctx, inDialog) {
   const searching = tr("Listening for cameras…","Đang tìm camera…")
   const manual = tr("Choose a brand","Chọn hãng")
   const retry = tr("Find again","Tìm lại")
-  const other = tr("Some battery cameras, doorbells and cloud cameras only appear in their own app. Choose the brand to see other ways to connect.","Một số camera dùng pin, chuông cửa và camera đám mây chỉ hiển thị trong ứng dụng gốc. Chọn hãng để xem cách kết nối khác.")
+  const other = tr("Missing a camera? Choose its brand to see other ways to connect.","Thiếu camera? Chọn hãng để xem cách kết nối khác.")
   present(ctx,t.discover,`<div role="status" class="looking">${icon("signal")}${searching}</div>
     <p>${t.discoverExplain}</p>`,[],back)
   const stop = new AbortController()
@@ -135,7 +135,7 @@ export async function discover(ctx, inDialog) {
   const cameras = data?.cameras || []
   const explain = cameras.length ?
     tr("Choose a device to check its picture. Nothing has been opened or saved.","Chọn thiết bị để kiểm tra hình ảnh. Chưa mở hay lưu nội dung nào.") :
-    tr("No cameras announced themselves on the recorder’s network.","Chưa thấy camera nào tự thông báo trên mạng của đầu ghi.")
+    tr("No cameras found on this network.","Không tìm thấy camera trên mạng này.")
   const partial = tr("Only part of the search completed.","Chỉ hoàn tất một phần tìm kiếm.")
   function results() {
     const rows = cameras.map((item,index) => {
@@ -409,18 +409,18 @@ export function mount(ctx) {
     const sections = [true,false].map(isCamera => {
       const list = rows.map(([d,state,_,model],i) => video(d) === isCamera ?
         `<button class="equipment" type="button" data-row="${i}"><span class="equipment-icon">${icon(video(d) ? "video" : d.kind === "hub" ? "box" : "signal")}</span>
-          <span><strong>${h(d.name)}</strong><small>${brandName(d.brand)} · ${h(model || kindName(ctx,d.kind))}</small></span>
+          <span><strong>${h(d.name)}</strong><small>${d.brand === "other" ? h(model || kindName(ctx,d.kind)) : brandName(d.brand) + (model ? " · " + h(model) : "")}</small></span>
           <span class="equipment-state">${h(state)}</span>${icon("chevron")}</button>` : "").join("")
       return list ? `<section class="surface equipment-list"><h2>${isCamera ? t.cameras : tr("Hubs and sensors","Bộ trung tâm và cảm biến")}</h2>${list}</section>` : ""
     })
     root.innerHTML = `<div class="heading"><h1>${t.devices}</h1>
-      <button type="button" class="btn primary" data-do="add">${icon("plus")}${t.addDevice}</button></div>
+      ${rows.length ? `<button type="button" class="btn primary" data-do="add">${icon("plus")}${t.addDevice}</button>` : ""}</div>
       ${ctx.linkStatus() === "offline" ? `<p class="warning">${t.bridgeIssue}</p>` : ""}
       ${rows.length ? sections.join("") : `<section class="surface empty-devices">
-        ${icon("devices")}<h2>${tr("Connect your first device","Kết nối thiết bị đầu tiên")}</h2>
-        <p>${tr("Choose a brand to see what works with your camera, hub or sensor.","Chọn hãng để xem cách kết nối camera, bộ trung tâm hoặc cảm biến.")}</p>
-        <button type="button" class="btn" data-do="add">${t.brand}</button></section>`}
-      <div class="row dashboard-foot"><small>${ctx.linkStatus() === "ready" ? tr("Shared status is refreshed while this app is open.","Trạng thái chia sẻ cập nhật khi mở ứng dụng.") :
+        ${icon("devices")}<h2>${tr("No devices yet","Chưa có thiết bị")}</h2>
+        <p>${tr("Add a camera, hub or sensor.","Thêm camera, bộ trung tâm hoặc cảm biến.")}</p>
+        <button type="button" class="btn primary" data-do="add">${icon("plus")}${t.addDevice}</button></section>`}
+      <div class="row dashboard-foot" ${!rows.length && ctx.linkStatus() === "missing" ? "hidden" : ""}><small>${ctx.linkStatus() === "ready" ? tr("Shared status is refreshed while this app is open.","Trạng thái chia sẻ cập nhật khi mở ứng dụng.") :
         tr("Manual details stay on this recorder.","Chi tiết thủ công lưu trên đầu ghi này.")}</small>
         <button type="button" data-do="reload" class="link">${tr("Refresh","Tải lại")}</button></div>`
     root.querySelectorAll("[data-row]").forEach(b => { b.onclick = rows[b.dataset.row][2] })

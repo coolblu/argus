@@ -581,6 +581,7 @@ pub(super) fn routes(service: App) -> Router {
         .route("/app-192.png", get(delivery::small_icon))
         .route("/app-512.png", get(delivery::big_icon))
         .route("/home.css", get(delivery::style))
+        .route("/appearance.js", get(delivery::appearance))
         .route("/home.js", get(delivery::script))
         .route("/health.js", get(delivery::health))
         .route("/devices.js", get(delivery::equipment))
