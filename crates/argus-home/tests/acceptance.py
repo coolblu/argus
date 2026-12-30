@@ -154,7 +154,7 @@ def private_socket(app):
     path.unlink()
     for policy in [{}, {"allow_all_serve_users": True}]:
         config.write_text(json.dumps({"hostname": "argus.example.ts.net", "owner": 77, **policy}))
-        with sp.Popen([app.binary, app.root], stdout=sp.PIPE, stderr=sp.PIPE) as service:
+        with sp.Popen([app.binary, app.root], stdout=sp.PIPE, stderr=sp.PIPE, umask=0o022) as service:
             try:
                 deadline = time.monotonic() + 8
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -165,7 +165,7 @@ def private_socket(app):
                             break
                         except (FileNotFoundError, ConnectionRefusedError):
                             assert service.poll() is None and time.monotonic() < deadline
-                    assert path.is_socket() and path.stat().st_mode & 0o077 == 0
+                    assert path.is_socket() and path.stat().st_mode & 0o777 == 0o600
                     client.sendall(b"GET /api/home HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                     response = client.recv(1024)
                     assert response.startswith(b"HTTP/1.1 403") and b"cameras" not in response
