@@ -102,10 +102,23 @@ pub(super) fn endpoint(address: SocketAddr) -> bool {
         )
 }
 
-fn connection(local: SocketAddr, now: Instant, version: DtlsVersion) -> Result<Rtc> {
-    let mut rtc = RtcConfig::new()
+#[cfg(any(test, not(feature = "ring-openssl")))]
+fn portable(version: DtlsVersion) -> RtcConfig {
+    RtcConfig::new()
         .set_dtls_version(version)
         .set_crypto_provider(str0m::crypto::from_feature_flags().into())
+}
+
+#[cfg(feature = "ring-openssl")]
+fn system_tls() -> RtcConfig {
+    RtcConfig::new()
+        .set_dtls_version(DtlsVersion::Dtls12)
+        .set_crypto_provider(str0m_openssl::default_provider().into())
+}
+
+fn connection(local: SocketAddr, now: Instant, config: RtcConfig) -> Result<Rtc> {
+    let mut rtc = config
+        .set_fingerprint_verification(true)
         .clear_codecs()
         .enable_opus(true, false)
         .enable_h264(true)
@@ -121,7 +134,20 @@ impl Peer {
         mapped: Option<SocketAddr>,
         now: Instant,
     ) -> Result<(Self, String)> {
-        let mut rtc = connection(local, now, DtlsVersion::Auto)?;
+        #[cfg(feature = "ring-openssl")]
+        let config = system_tls();
+        #[cfg(not(feature = "ring-openssl"))]
+        let config = portable(DtlsVersion::Auto);
+        Self::offer_with(local, mapped, now, config)
+    }
+
+    fn offer_with(
+        local: SocketAddr,
+        mapped: Option<SocketAddr>,
+        now: Instant,
+        config: RtcConfig,
+    ) -> Result<(Self, String)> {
+        let mut rtc = connection(local, now, config)?;
         if let Some(public) = mapped.filter(|v| *v != local && endpoint(*v)) {
             let candidate =
                 Candidate::server_reflexive(public, local, "udp").map_err(|_| STREAM)?;
@@ -356,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn video_arrives_from_a_dtls_thirteen_sender() -> Result<()> {
+    fn portable_receiver_accepts_video_from_a_dtls_thirteen_sender() -> Result<()> {
         deliver(None, None, DtlsVersion::Dtls13)
     }
 
@@ -374,6 +400,86 @@ mod tests {
         let mapped = Some(SocketAddr::from(([8, 8, 4, 4], 53521)));
         deliver(mapped, mapped, DtlsVersion::Dtls12)
     }
+    #[cfg(feature = "ring-openssl")]
+    fn rsa_identity()
+    -> std::result::Result<str0m::crypto::dtls::DtlsCert, openssl::error::ErrorStack> {
+        use openssl::{
+            asn1::{Asn1Integer, Asn1Time},
+            bn::BigNum,
+            hash::MessageDigest,
+            pkey::PKey,
+            rsa::Rsa,
+            x509::{X509, X509NameBuilder},
+        };
+        let key = PKey::from_rsa(Rsa::generate(2048)?)?;
+        let mut name = X509NameBuilder::new()?;
+        name.append_entry_by_text("CN", "synthetic.invalid")?;
+        let name = name.build();
+        let mut cert = X509::builder()?;
+        cert.set_version(2)?;
+        let serial = BigNum::from_u32(1)?;
+        let serial = Asn1Integer::from_bn(&serial)?;
+        cert.set_serial_number(&serial)?;
+        cert.set_subject_name(&name)?;
+        cert.set_issuer_name(&name)?;
+        cert.set_pubkey(&key)?;
+        let start = Asn1Time::days_from_now(0)?;
+        let end = Asn1Time::days_from_now(1)?;
+        cert.set_not_before(&start)?;
+        cert.set_not_after(&end)?;
+        cert.sign(&key, MessageDigest::sha256())?;
+        Ok(str0m::crypto::dtls::DtlsCert {
+            certificate: cert.build().to_der()?,
+            private_key: key.private_key_to_der()?,
+        })
+    }
+
+    #[cfg(feature = "ring-openssl")]
+    fn rsa_video(mismatch: bool) -> Result<()> {
+        let now = Instant::now();
+        let local = SocketAddr::from(([192, 168, 2, 7], 5000));
+        let remote = SocketAddr::from(([1, 1, 1, 1], 51000));
+        let (mut peer, offer) = Peer::offer(local, None, now)?;
+        let config = system_tls().set_dtls_cert(rsa_identity().map_err(|_| STREAM)?);
+        let mut sender = connection(remote, now, config)?;
+        let answer = sender
+            .sdp_api()
+            .accept_offer(SdpOffer::from_sdp_string(&offer).map_err(|_| STREAM)?)
+            .map_err(|_| STREAM)?;
+        let mut reply = answer.to_sdp_string();
+        if mismatch {
+            let different = offer
+                .lines()
+                .find(|l| l.starts_with("a=fingerprint:"))
+                .ok_or(STREAM)?;
+            let actual = reply
+                .lines()
+                .find(|l| l.starts_with("a=fingerprint:"))
+                .ok_or(STREAM)?;
+            assert_ne!(different, actual);
+            reply = reply.replace(actual, different);
+        }
+        peer.answer(&reply)?;
+        assert_eq!(peer.remote, vec![remote]);
+        exchange(peer, sender, local, None, remote, now, DtlsVersion::Dtls12)
+    }
+
+    #[cfg(feature = "ring-openssl")]
+    #[test]
+    fn receives_video_from_a_peer_with_an_rsa_certificate() {
+        assert!(
+            rsa_video(false).is_ok(),
+            "RSA sender failed to deliver video"
+        );
+    }
+
+    #[cfg(feature = "ring-openssl")]
+    #[test]
+    fn a_mismatched_peer_fingerprint_never_supplies_video() {
+        assert!(matches!(rsa_video(true), Err(STREAM)));
+        assert!(crate::observe::saw_incident("ring_peer", "description"));
+    }
+
     fn negotiate(
         peer: &mut Peer,
         offer: &str,
@@ -382,7 +488,7 @@ mod tests {
         version: DtlsVersion,
         trickle: bool,
     ) -> Result<Rtc> {
-        let mut sender = connection(remote, now, version)?;
+        let mut sender = connection(remote, now, portable(version))?;
         let answer = sender
             .sdp_api()
             .accept_offer(SdpOffer::from_sdp_string(offer).map_err(|_| STREAM)?)
@@ -403,12 +509,29 @@ mod tests {
         version: DtlsVersion,
     ) -> Result<()> {
         let local = SocketAddr::from(([192, 168, 2, 7], 5000));
+        let remote = SocketAddr::from(([1, 1, 1, 1], 51000));
+        let now = Instant::now();
+        let (mut peer, offer) =
+            if cfg!(feature = "ring-openssl") && matches!(version, DtlsVersion::Dtls13) {
+                Peer::offer_with(local, announced, now, portable(DtlsVersion::Auto))?
+            } else {
+                Peer::offer(local, announced, now)?
+            };
+        let sender = negotiate(&mut peer, &offer, remote, now, version, mapping.is_some())?;
+        exchange(peer, sender, local, mapping, remote, now, version)
+    }
+
+    fn exchange(
+        mut peer: Peer,
+        mut sender: Rtc,
+        local: SocketAddr,
+        mapping: Option<SocketAddr>,
+        remote: SocketAddr,
+        mut now: Instant,
+        version: DtlsVersion,
+    ) -> Result<()> {
         let on_wire = mapping.unwrap_or(local);
         let mut outbound = false;
-        let remote = SocketAddr::from(([1, 1, 1, 1], 51000));
-        let mut now = Instant::now();
-        let (mut peer, offer) = Peer::offer(local, announced, now)?;
-        let mut sender = negotiate(&mut peer, &offer, remote, now, version, mapping.is_some())?;
         let mut count = 0_u64;
         let mut received = 0;
         let mut video = Video::default();

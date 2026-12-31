@@ -213,8 +213,13 @@ Check `ring_ticket`, `ring_signal_tls`, `ring_upgrade`, `ring_offer`,
 A `ring_signal` incident identifies the failed read or message check
 using a fixed code. If activation succeeded but no frame arrived,
 check `ring_peer` for a transport, packet or disconnection failure.
-The receiver negotiates DTLS 1.2 or 1.3. A `dtls` incident or one
-of its subcategories means the secure media connection failed.
+The default receiver negotiates DTLS 1.2 or 1.3 with ECDSA peers.
+The optional [OpenSSL build](ci.md#build-and-verify-the-debian-package)
+uses DTLS 1.2 and also accepts peers with RSA certificates. Both check
+the fingerprint from the session description before accepting video.
+There is no retry with a different backend on a verification failure.
+A `dtls` incident or one of its subcategories means the secure media
+connection failed.
 A missing client or server certificate refers to the WebRTC peer
 roles, regardless of which side requested Live View. Format or curve
 errors indicate that the receiver could not interpret a certificate.

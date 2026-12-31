@@ -17,7 +17,9 @@ with the workflow.
 ## Local checks
 
 Start with the [build prerequisites](getting-started.md#prerequisites).
-Fetch only the native workspace dependencies before isolating the build.
+The all-features tests also need `libssl-dev` and `pkg-config` on Debian
+for the optional Ring backend. Fetch the native workspace dependencies
+before isolating the build.
 
 ```sh
 cargo fetch --locked
@@ -202,6 +204,14 @@ Compare both `target/packages/argus-home_*.deb` files with `cmp`.
 The source epoch and abbreviated commit identify the version. The
 `X-Argus-Revision` control field records the full revision. Different
 toolchains or Debian updates can change binary output.
+
+For Ring peers with RSA certificates, set `export ARGUS_RING_OPENSSL=1`
+before building both copies, checking the extracted binaries and
+validating the package. Use `libssl-dev` and `pkg-config` in the build
+environment. This variant has a `+openssl` version suffix and links
+Home to the system OpenSSL 3 libraries. The recorder helper and media
+dependencies stay the same. Unset the variable for the portable build.
+The native CI job tests and packages both variants.
 
 Keep an independently authenticated digest, the approved package and its
 predecessor off the recorder. The adjacent checksum detects corruption
