@@ -123,6 +123,7 @@ fn connection(local: SocketAddr, now: Instant, config: RtcConfig) -> Result<Rtc>
     let mut rtc = config
         .set_fingerprint_verification(true)
         .clear_codecs()
+        .set_reordering_timeout_audio(Some(std::time::Duration::from_millis(90)))
         .enable_opus(true, false)
         .enable_h264(true)
         .build(now);
@@ -588,6 +589,98 @@ mod tests {
         Ok(sender)
     }
 
+    fn transmit(sender: &mut Rtc, now: Instant, from: SocketAddr, tx: &Transmit) -> Result<()> {
+        sender
+            .handle_input(Input::Receive(
+                now,
+                Receive {
+                    proto: Protocol::Udp,
+                    source: from,
+                    destination: tx.destination,
+                    contents: (&*tx.contents).try_into().map_err(|_| STREAM)?,
+                },
+            ))
+            .map_err(|_| STREAM)
+    }
+
+    #[test]
+    fn one_missing_opus_packet_does_not_delay_the_rest_beyond_the_video_buffer() -> Result<()> {
+        audio_gap(false, &[0, 2, 3])
+    }
+
+    #[test]
+    fn a_delayed_opus_packet_is_played_in_order() -> Result<()> {
+        audio_gap(true, &[0, 1, 2, 3])
+    }
+
+    fn audio_gap(reorder: bool, expected: &[u8]) -> Result<()> {
+        let local = SocketAddr::from(([192, 168, 2, 7], 5000));
+        let remote = SocketAddr::from(([1, 1, 1, 1], 51000));
+        let mut now = Instant::now();
+        let (mut peer, offer) = Peer::offer(local, None, now)?;
+        let mut sender = negotiate(&mut peer, &offer, remote, now, DtlsVersion::Dtls12, false)?;
+        let mut sent = 0_u8;
+        let mut received = Vec::new();
+        let mut held = None;
+        for step in 0..2000 {
+            loop {
+                match peer.poll()? {
+                    Next::Wait(_) => break,
+                    Next::Send(t) => transmit(&mut sender, now, local, &t)?,
+                    Next::Audio(p) => {
+                        assert!(now.duration_since(p.stamp.arrived) < Duration::from_millis(220));
+                        received.push(p.data[1]);
+                        if received.len() == expected.len() {
+                            assert_eq!(received, expected);
+                            assert_eq!(held.is_none(), reorder);
+                            return Ok(());
+                        }
+                    }
+                    Next::Video(_) => return Err(STREAM),
+                }
+            }
+            loop {
+                match sender.poll_output().map_err(|_| STREAM)? {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(t)
+                        if sent == 2
+                            && held.is_none()
+                            && t.contents[0] >> 6 == 2
+                            && !(192..=223).contains(&t.contents[1]) =>
+                    {
+                        held = Some(t.contents);
+                    }
+                    Output::Transmit(t) => peer.packet(now, remote, &t.contents)?,
+                    Output::Event(_) => {}
+                }
+            }
+            if reorder && sent == 3 && step % 12 == 8 {
+                let late = held.take().ok_or(STREAM)?;
+                peer.packet(now, remote, &late)?;
+            }
+            if step % 12 == 0 && sender.is_connected() {
+                assert!(sent < 6, "audio still blocked after 240 ms: {received:?}");
+                let writer = sender.writer(peer.audio).ok_or(STREAM)?;
+                let pt = writer.payload_params().next().ok_or(STREAM)?.pt();
+                writer
+                    .write(
+                        pt,
+                        now,
+                        MediaTime::from_millis(u64::from(sent) * 60),
+                        vec![0x18, sent],
+                    )
+                    .map_err(|_| STREAM)?;
+                sent += 1;
+            }
+            now += Duration::from_millis(5);
+            peer.tick(now)?;
+            sender
+                .handle_input(Input::Timeout(now))
+                .map_err(|_| STREAM)?;
+        }
+        Err(Fault("timeout"))
+    }
+
     #[test]
     fn only_a_duplex_audio_offer_can_deliver_return_audio() -> Result<()> {
         let local = SocketAddr::from(([192, 168, 2, 7], 5000));
@@ -602,17 +695,7 @@ mod tests {
             loop {
                 match peer.poll()? {
                     Next::Wait(_) => break,
-                    Next::Send(t) => sender
-                        .handle_input(Input::Receive(
-                            now,
-                            Receive {
-                                proto: Protocol::Udp,
-                                source: local,
-                                destination: remote,
-                                contents: (&*t.contents).try_into().map_err(|_| STREAM)?,
-                            },
-                        ))
-                        .map_err(|_| STREAM)?,
+                    Next::Send(t) => transmit(&mut sender, now, local, &t)?,
                     _ => return Err(STREAM),
                 }
             }
@@ -722,18 +805,7 @@ mod tests {
                         assert_eq!(t.destination, remote);
                         assert_eq!(t.source, local);
                         outbound = true;
-                        let data = &*t.contents;
-                        sender
-                            .handle_input(Input::Receive(
-                                now,
-                                Receive {
-                                    proto: Protocol::Udp,
-                                    source: on_wire,
-                                    destination: remote,
-                                    contents: data.try_into().map_err(|_| STREAM)?,
-                                },
-                            ))
-                            .map_err(|_| STREAM)?;
+                        transmit(&mut sender, now, on_wire, &t)?;
                     }
                     Next::Video(frame) => {
                         video.group.audio.video(frame.stamp);

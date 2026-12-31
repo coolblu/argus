@@ -151,7 +151,7 @@ async function follow({url,session,viewer,direct,signal,video,playing,tracks,sta
     const next = Number(r.headers.get("x-part"))
     const independent = r.headers.get("x-sync") !== "0"
     if (!Number.isSafeInteger(next) || next <= after) throw Error("sequence")
-    if (direct && after && next !== after + 1) reset()
+    if (direct && after && next !== after + 1 && !independent) throw Error("sequence")
     if (!src || previousMime !== mime) {
       if (!independent) throw Error("sequence")
       reset()

@@ -35,9 +35,14 @@ Chromium browser. Set `CHROMIUM` to use another local Chromium executable.
 The browser loads the actual Home assets with synthetic API responses.
 Every request is intercepted. The test checks appearance, legibility,
 local preferences, mobile filters, discovery, Ring setup and switching
-cameras in Live View without contacting a recorder. The Rust tests simulate
-the provider and a WebRTC
-sender locally. No real account or camera belongs in CI.
+cameras in Live View without contacting a recorder. On browsers with MP4
+recording and H.264/Opus playback, a canvas and silent audio track exercise
+a sound gap and a missing video segment. The player must stay connected,
+let the viewer mute and resume at the next key frame. The test reports a skip if the browser
+lacks the codecs. The Rust tests simulate the provider and a WebRTC
+sender locally. A delayed Opus packet must return in order. A lost one
+must let later packets reach the player before the video buffer expires.
+No real account or camera belongs in CI.
 Playwright (Apache-2.0) and Node are optional test tools. Neither is
 needed to build or run Home.
 

@@ -394,28 +394,43 @@ function captureActions(c, job) {
   return primary("watch", t.viewing, "play", c.id) + btn("record", t.record, "video", "btn", c.id)
 }
 
+function ringAction(c, job) {
+  if (job?.phase === "stopping" || (active(job) && job.watch)) return badge(status(c,job))
+  if (active(job)) return btn("stop", t.stop, "stop", "btn danger", c.id)
+  if (job?.retry_after > home.now) return badge("rest") + `<small>${localTime(job.retry_after)}</small>`
+  return btn("record", t.record, "record", "btn", c.id)
+}
+
 function cameraCard(c) {
   const ready = c.linked && c.live && c.state !== "unavailable"
   const job = home.jobs[c.id]
   const method = c.linked ? (ready ? t.linkedView : t.linkStatus) : (c.mode === "events" ? t.events : t[c.method])
-  const cover = c.latest
-    ? `<button class="thumb" data-do="play" data-id="${c.latest.id}" aria-label="${h(t.play + " · " + c.name)}">
-        <img loading="lazy" src="/api/poster/${c.latest.id}" alt="">
-        <span class="play">${icon("play")}</span><time>${elapsed(c.latest.duration)}</time>
+  const direct = !c.linked && c.method === "ringLive"
+  const join = direct && job?.phase !== "stopping" && !(job?.retry_after > home.now)
+  const poster = c.latest ? `<img loading="lazy" src="/api/poster/${c.latest.id}" alt="">` : device(c.brand)
+  const cover = join
+    ? `<button class="thumb enter${c.latest ? "" : " empty"}" data-do="watch" data-id="${c.id}" aria-describedby="camera-${c.id}">
+        ${poster}<span>${icon("play")}${t.viewing}</span>
       </button>`
-    : `<div class="thumb empty">${device(c.brand)}</div>`
+    : c.latest && !direct
+      ? `<button class="thumb" data-do="play" data-id="${c.latest.id}" aria-label="${h(t.play + " · " + c.name)}">
+          ${poster}<span class="play">${icon("play")}</span><time>${elapsed(c.latest.duration)}</time>
+        </button>`
+      : `<div class="thumb${c.latest ? "" : " empty"}">${poster}</div>`
+  const review = direct && btn("review", count(c.count), "recordings", "link", c.id)
   const details = c.linked
     ? `<p class="caption">${c.state === "unavailable" ? t.viewUnavailable : ready ? t.onlyPreview : t.sharedFrom}</p>
         <div class="actions">${ready ? primary("linked", t.viewing, "play", c.id) : ""}${btn("deviceInfo", t.details, "info", "btn", c.id)}</div>`
-    : `<div class="row">${badge(status(c, job))}
+    : `${direct ? "" : `<div class="row">${badge(status(c, job))}
         <button class="link" data-do="review" data-id="${c.id}">${count(c.count)} ${icon("chevron")}</button>
-      </div>
+      </div>`}
       ${job?.interruptions && !job.error ? `<div class="warning">${t.recovered}</div>` : ""}
       ${job?.error ? `<div class="warning">${error(Error(job.error))} ${btn("manage", t.manage, "", "link", c.id)}</div>` : ""}
-      <div class="actions">${captureActions(c, job)}</div>`
+      ${direct ? `<div class="row door-actions">${review}${ringAction(c,job)}</div>`
+        : `<div class="actions">${captureActions(c, job)}</div>`}`
   return `<article class="camera" data-card="${c.id}">
     ${cover}
-    <div class="camhead"><div><h2>${h(c.name)}</h2>
+    <div class="camhead"><div><h2${direct ? ` id="camera-${c.id}"` : ""}>${h(c.name)}</h2>
       <small>${c.latest ? t.saved + " " + stamp(c.latest.saved) : brandName(c.brand) + " · " + method}</small></div>
       <div class="camera-tools">
         <button type="button" class="square" data-do="pin" data-id="${c.id}" aria-pressed="${pins.has(c.id)}" aria-label="${h((pins.has(c.id) ? t.unpin : t.pin) + " · " + c.name)}">${icon("pinIcon")}</button>

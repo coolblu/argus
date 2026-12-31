@@ -20,6 +20,7 @@ pub(super) struct Video {
 pub(super) enum Step {
     Waiting,
     Frame,
+    Recovered,
     Preview,
 }
 
@@ -61,8 +62,23 @@ impl Video {
         tx: &mpsc::Sender<Pending>,
     ) -> Result<Step> {
         self.group.audio.video(frame.stamp);
-        let step = self.accept(&frame.data, frame.stamp.time, frame.contiguous, preview, tx)?;
-        if step == Step::Frame && self.group.frames.len() == 1 {
+        let time = frame.stamp.time;
+        let result = self.accept(&frame.data, time, frame.contiguous, preview, tx);
+        let step = if !preview && !frame.contiguous && result == Err(Fault("loss")) {
+            let mut fresh = Self::default();
+            if fresh.accept(&frame.data, time, true, false, tx) != Ok(Step::Frame) {
+                return result;
+            }
+            fresh.group.interrupted = true;
+            fresh.group.audio = std::mem::take(&mut self.group.audio);
+            self.group = fresh.group;
+            self.sps = fresh.sps;
+            self.pps = fresh.pps;
+            Step::Recovered
+        } else {
+            result?
+        };
+        if matches!(step, Step::Frame | Step::Recovered) && self.group.frames.len() == 1 {
             self.group.began = Some(frame.stamp.arrived);
         }
         Ok(step)
@@ -127,7 +143,14 @@ impl Video {
     ) -> Result<Step> {
         let started = !self.group.frames.is_empty();
         if !contiguous && started {
-            return Err(self.group.loss());
+            if !preview && self.group.frames.len() >= 2 {
+                self.group.finish(tx, None)?;
+            }
+            let mut audio = std::mem::take(&mut self.group.audio);
+            audio.discontinuity();
+            let lost = self.group.loss();
+            self.group.audio = audio;
+            return Err(lost);
         }
         let picture = self.picture(data)?;
         if picture.changed && started && picture.key != Some(true) {
@@ -233,6 +256,88 @@ mod tests {
         assert_eq!(tail.began, now + Duration::from_millis(200));
         assert_eq!(tail.movie.frames.len(), 3);
         assert!(tail.movie.sound.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_frame_preserves_the_complete_prefix_and_splits_the_next_recording() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut video = Video::default();
+        assert_eq!(video.accept(FIRST, 0, true, false, &tx)?, Step::Frame);
+        let now = Instant::now();
+        let stamp = |time| crate::camera::audio::Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        video.group.audio.video(stamp(0));
+        for i in 0..20_u8 {
+            video
+                .group
+                .audio
+                .packet(stamp(i64::from(i) * 960), &[0xf8, i])?;
+        }
+        assert_eq!(video.accept(NEXT, 4500, true, false, &tx)?, Step::Frame);
+        assert_eq!(video.accept(NEXT, 9000, true, false, &tx)?, Step::Frame);
+        assert_eq!(
+            video.accept(NEXT, 18_000, false, false, &tx),
+            Err(Fault("loss"))
+        );
+        let prior = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
+        prior.waiting.end(None, 0);
+        assert!(!prior.interrupted);
+        assert_eq!(prior.movie.lengths, [4500; 3]);
+        assert_eq!(video.accept(NEXT, 22_500, true, false, &tx)?, Step::Waiting);
+        assert_eq!(video.accept(FIRST, 27_000, true, false, &tx)?, Step::Frame);
+        assert_eq!(video.accept(NEXT, 31_500, true, false, &tx)?, Step::Frame);
+        video.finish(&tx)?;
+        let after = rx.try_recv().map_err(|_| Fault("missing"))?;
+        after.waiting.end(None, 0);
+        assert!(after.interrupted);
+        assert_eq!(after.movie.lengths, [4500; 2]);
+        let voice = after.movie.sound.ok_or(Fault("dropped_audio"))?;
+        assert_eq!(voice.ticks(), 4800);
+        assert_eq!(
+            voice.packets.iter().map(|p| p[1]).collect::<Vec<_>>(),
+            [15, 16, 17, 18, 19]
+        );
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_self_contained_key_after_loss_can_be_used_immediately() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let now = Instant::now();
+        let (tx, mut rx) = mpsc::channel(2);
+        for data in [FIRST, &FIRST[FIRST.len() - 9..], NEXT] {
+            let mut video = Video::default();
+            assert_eq!(video.accept(FIRST, 0, true, false, &tx)?, Step::Frame);
+            let packet = Packet {
+                stamp: Anchor {
+                    time: 9000,
+                    arrived: now,
+                    sender: None,
+                },
+                data: data.into(),
+                contiguous: false,
+            };
+            let result = video.process(&packet, false, &tx);
+            if data != FIRST {
+                assert_eq!(result, Err(Fault("loss")));
+                assert!(video.group.frames.is_empty());
+                continue;
+            }
+            assert_eq!(result, Ok(Step::Recovered));
+            assert_eq!(video.group.began, Some(now));
+            assert_eq!(video.accept(NEXT, 13_500, true, false, &tx)?, Step::Frame);
+            video.finish(&tx)?;
+            let fresh = rx.try_recv().map_err(|_| Fault("missing"))?;
+            fresh.waiting.end(None, 0);
+            assert!(fresh.interrupted);
+            assert_eq!(fresh.movie.lengths, [4500, 4500]);
+        }
+        assert!(rx.is_empty());
         Ok(())
     }
 

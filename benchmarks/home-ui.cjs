@@ -388,7 +388,11 @@ test("Ring opens a muted, session-bound viewer and closes only this phone's view
     window.microphoneRequests = 0
     navigator.mediaDevices.getUserMedia = async () => { window.microphoneRequests++; throw Error("Microphone") }
   })
-  const camera = {id:3,name:"Garden gate",brand:"ring",method:"ringLive",count:0}
+  const camera = {id:3,name:"Garden gate",brand:"ring",method:"ringLive",count:1,
+    latest:{id:49,saved:Date.now()-300000,duration:900000}}
+  await page.route(origin + "/api/poster/49",route => route.fulfill({
+    contentType:"image/svg+xml",body:'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="9"/>',
+  }))
   const jobs = {}
   const actions = []
   await page.route(origin + "/api/home", route => route.fulfill({json:{
@@ -413,10 +417,14 @@ test("Ring opens a muted, session-bound viewer and closes only this phone's view
     return route.abort()
   })
   await page.reload()
-  await page.getByRole("button", {name:"Live view",exact:true}).first().tap()
+  const cover = page.locator(".camera .thumb")
+  await cover.locator("img").waitFor()
+  assert.deepEqual(actions, [])
+  await cover.tap()
+  await page.waitForFunction(() => document.querySelector("dialog[open] video"))
+  assert.equal(actions[0]?.[0], "start", "tapping a saved Ring poster opens the live feed")
   const panel = page.getByRole("dialog")
   await panel.locator("video").waitFor()
-  assert.equal(actions[0][0],"start")
   const {viewer,watch,seconds} = actions[0][1]
   assert.equal(seconds,600,"A direct Ring session should allow the full Live View window")
   assert(watch && viewer)
@@ -433,6 +441,110 @@ test("Ring opens a muted, session-bound viewer and closes only this phone's view
   await stopped
   assert.deepEqual(actions.slice(1),[["stop",{session:18,viewer}]])
   assert.equal(await page.evaluate(() => window.microphoneRequests),0)
+  assert.deepEqual(errors,[])
+})
+
+test("Live View keeps one player during an audio gap and a missing video segment", async t => {
+  const errors = []
+  const page = await open(errors, () => {
+    window.streamLoads = 0
+    document.addEventListener("loadstart", e => {
+      if (e.target.id === "live") window.streamLoads++
+    }, true)
+  })
+  const codec = "avc1.42E01E,opus"
+  const sample = await page.evaluate(async codec => {
+    const mimeType = `video/mp4;codecs="${codec}"`
+    if (!window.MediaRecorder?.isTypeSupported(mimeType) || !window.MediaSource?.isTypeSupported(mimeType)) return null
+    const canvas = document.createElement("canvas")
+    canvas.width = canvas.height = 64
+    const pen = canvas.getContext("2d")
+    const stream = canvas.captureStream(15)
+    const audio = new AudioContext({sampleRate:48000})
+    const silent = audio.createMediaStreamDestination()
+    const quiet = audio.createConstantSource()
+    quiet.offset.value = 0
+    quiet.connect(silent)
+    quiet.start()
+    stream.addTrack(silent.stream.getAudioTracks()[0])
+    try {
+      await audio.resume()
+      const recorder = new MediaRecorder(stream, {mimeType})
+      const recorded = new Promise((resolve, reject) => {
+        const chunks = []
+        recorder.ondataavailable = event => chunks.push(event.data)
+        recorder.onstop = () => resolve(new Blob(chunks))
+        recorder.onerror = reject
+      })
+      recorder.start()
+      for (let i = 0; i < 14; i++) {
+        pen.fillStyle = i%2 ? "blue" : "gray"
+        pen.fillRect(0,0,64,64)
+        await new Promise(done => setTimeout(done,67))
+      }
+      recorder.stop()
+      return Array.from(new Uint8Array(await (await recorded).arrayBuffer()))
+    } finally {
+      for (const track of stream.getTracks()) track.stop()
+      await audio.close()
+    }
+  }, codec)
+  if (!sample) return t.skip("This Chromium needs MP4 recording and H.264/Opus playback")
+  const body = Buffer.from(sample)
+  assert(body.includes("avc1") && body.includes("Opus") && body.includes("moof"))
+  const camera = {id:2,name:"Doorbell",brand:"ring",method:"ringLive",count:0}
+  const jobs = {}
+  let allow = 1, viewer, reached = 0
+  await page.route(origin + "/api/home", route => route.fulfill({json:{
+    cameras:[camera],jobs,storage:{state:"ready",available:5e9,limit:1e10},destination:{choices:1},now:Date.now(),
+  }}))
+  await page.route(origin + "/api/cameras/2/**", async route => {
+    const req = route.request()
+    const action = new URL(req.url()).pathname.split("/").at(-1)
+    const data = req.postDataJSON()
+    if (action === "start" && data.watch) {
+      viewer = data.viewer
+      jobs[2] = {session:5,phase:"viewing",watch:true,seconds:600,saved:0,groups:1,live:true}
+      return route.fulfill({json:jobs[2]})
+    }
+    if (data.session !== 5 || data.viewer !== viewer) errors.push("Wrong viewer")
+    if (action === "stop") return route.fulfill({status:202})
+    if (action !== "view" || data.output) {
+      errors.push("Unexpected request or fallback")
+      return route.fulfill({status:409})
+    }
+    reached = data.after
+    if (reached >= allow) return route.fulfill({status:204})
+    const part = reached === 2 ? 4 : reached + 1
+    return route.fulfill({body,contentType:"video/mp4",headers:{
+      "x-part":String(part),"x-codec":codec,"x-sync":"1","x-audio":part===2 ? "0" : "1",
+    }})
+  })
+  const advance = async part => {
+    const next = page.waitForRequest(r => r.url().endsWith("/view") && r.postDataJSON().after === part)
+    allow = part
+    await next
+  }
+  await page.reload()
+  await page.getByRole("button",{name:"Live view",exact:true}).first().tap()
+  await page.locator("#liveStatus.active").waitFor()
+  const live = page.locator("#live")
+  const sound = page.locator("#listen")
+  await sound.tap()
+  assert(await live.evaluate(v => !v.muted))
+  await advance(2)
+  await sound.tap()
+  assert(await live.evaluate(v => v.muted))
+  const endOfGap = await live.evaluate(v => v.buffered.end(v.buffered.length - 1))
+  await advance(4)
+  assert.equal(await page.evaluate(() => window.streamLoads),1)
+  await page.waitForFunction(end => document.querySelector("#live").currentTime > end, endOfGap)
+  assert.equal(await page.evaluate(() => window.streamLoads),1)
+  assert.equal(reached,4)
+  assert(await live.evaluate(v => !v.error && v.videoWidth === 64))
+  const end = page.waitForRequest(origin + "/api/cameras/2/stop")
+  await page.locator("#leave").tap()
+  await end
   assert.deepEqual(errors,[])
 })
 

@@ -149,7 +149,9 @@ authentication enabled.
 
 ## Using Live View
 
-Choose **Live view** on a saved camera. Playback starts muted.
+Choose **Live view** on a saved camera. On a direct Ring camera, tap
+the picture to open Live View. The picture can be from an older recording.
+Tap the clip count to see saved footage. Playback starts muted.
 **Sound** controls listening on this device. It does not mute a recording.
 On a direct Ring connection, **Record** saves video with the camera's
 audio when available. Everyone with access to the library can play and
@@ -167,6 +169,8 @@ download it. Check permissions and inform people who may be recorded.
   Use the camera name to switch between available live cameras.
 - The live player holds a short buffer for late packets. A gap in incoming
   sound keeps the picture playing. You can still mute during that gap.
+  After missing video, the player resumes at a complete key frame. A
+  recording keeps verified footage on each side as separate clips.
   It tries short fragments first. If the browser cannot play
   them, it tries complete groups with more delay, then still pictures.
   Pictures marked **Last image** can be old. A live preview is not proof

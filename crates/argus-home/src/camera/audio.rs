@@ -92,6 +92,11 @@ impl Audio {
             .checked_add(at_rate(time.checked_sub(v.time)?))
     }
 
+    pub(super) fn discontinuity(&mut self) {
+        self.first = None;
+        self.written = 0;
+    }
+
     pub(super) fn covers(&self, time: i64) -> bool {
         self.position(time)
             .zip(self.queue.back())
@@ -126,8 +131,7 @@ impl Audio {
             cursor = cursor.saturating_add(i64::from(sample.ticks));
         }
         if audio.packets.is_empty() {
-            self.first = None;
-            self.written = 0;
+            self.discontinuity();
             return Ok(None);
         }
         let until = self.queue.front().map_or(end, |p| end.min(p.at));

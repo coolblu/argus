@@ -131,7 +131,7 @@ impl Stream {
         self.frames.clear();
         self.decode = (0, 0);
         self.format = None;
-        self.audio = Audio::default();
+        self.audio.discontinuity();
         self.feed.queue.send_modify(|q| {
             q.parts.clear();
             q.bytes = 0;
@@ -302,6 +302,27 @@ mod tests {
             assert!(part.independent && part.codec.ends_with(",opus"));
             assert!(part.bytes.windows(4).any(|s| s == b"Opus"));
         }
+        drop(queue);
+        for i in 0..10 {
+            stream.audio.packet(stamp((40 + i) * 960), &[0xf8, 7])?;
+        }
+        stream.reset();
+        stream.audio.video(stamp(72_000));
+        for time in [72_000, 90_000] {
+            stream.picture(
+                &Frame {
+                    time,
+                    key: true,
+                    data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 5]),
+                },
+                &format,
+            )?;
+        }
+        let queue = feed.queue.borrow();
+        assert_eq!(queue.parts.len(), 1);
+        let fresh = &queue.parts[0];
+        assert!(fresh.independent && fresh.sound);
+        assert_eq!(fresh.sequence, 5);
         Ok(())
     }
 

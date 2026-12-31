@@ -552,17 +552,19 @@ async fn stream(
             }
             peer::Next::Video(frame) => {
                 let step = video.process(&frame, preview, tx);
-                if !preview && step == Err(Fault("loss")) {
+                if !preview && matches!(step, Err(Fault("loss")) | Ok(Step::Recovered)) {
                     observe::incident("ring_peer", "loss", None);
                     if let Some(output) = &mut live {
                         output.reset();
                     }
-                    call.peer.request_picture();
-                    continue;
+                    if step.is_err() {
+                        call.peer.request_picture();
+                        continue;
+                    }
                 }
                 match step? {
                     Step::Waiting => {}
-                    Step::Frame => {
+                    Step::Frame | Step::Recovered => {
                         if let Some(output) = &mut live {
                             output.audio.video(frame.stamp);
                             let group = &video.group;
