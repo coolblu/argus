@@ -93,11 +93,24 @@ struct Dialog {
 }
 
 impl Dialog {
-    fn offer(&self, sdp: &str) -> Value {
+    fn offer(&self, sdp: &str, sound: bool) -> Value {
         json!({"method":"live_view","dialog_id":self.id,"body":{
             "doorbot_id":self.camera,
-            "type":"offer","sdp":sdp,"stream_options":{"audio_enabled":false,"video_enabled":true}
+            "type":"offer","sdp":sdp,"stream_options":{"audio_enabled":sound,"video_enabled":true}
         }})
+    }
+
+    fn options(&self, sound: bool) -> Value {
+        let mut options = self.command("stream_options");
+        options["body"]["audio_enabled"] = json!(sound);
+        options["body"]["video_enabled"] = json!(true);
+        options
+    }
+
+    fn speaker(&self, enabled: bool) -> Value {
+        let mut message = self.command("camera_options");
+        message["body"]["stealth_mode"] = json!(!enabled);
+        message
     }
 
     fn command(&self, method: &str) -> Value {
@@ -197,13 +210,22 @@ fn signal_request(ticket: &str) -> Result<hyper::Request<()>> {
 
 pub(super) struct Call {
     dialog: Dialog,
+    sound: bool,
+    speaking: bool,
+    due: Instant,
+    timestamp: u64,
     socket: WebSocketStream<Channel>,
     pub(super) udp: UdpSocket,
     pub(super) peer: Peer,
 }
 
 impl Call {
-    pub(super) async fn open(camera: u64, ticket: Zeroizing<String>) -> Result<Self> {
+    pub(super) async fn open(
+        camera: u64,
+        ticket: Zeroizing<String>,
+        sound: bool,
+        duplex: bool,
+    ) -> Result<Self> {
         let channel = observe::start("ring_signal_tls").result(tls(HOST).await)?;
         let IpAddr::V4(ip) = channel
             .get_ref()
@@ -236,10 +258,11 @@ impl Call {
             timeout(Duration::from_millis(700), mapped_address(&udp))
         );
         let (socket, _) = handshake?;
-        let (peer, sdp) = Peer::offer(
+        let (peer, sdp) = Peer::negotiate(
             udp.local_addr().map_err(|_| UNAVAILABLE)?,
             discovered.ok().flatten(),
             Instant::now(),
+            duplex,
         )?;
         let dialog = Dialog {
             id: random_id()?,
@@ -250,11 +273,15 @@ impl Call {
         };
         let mut call = Self {
             dialog,
+            sound,
+            speaking: false,
+            due: Instant::now(),
+            timestamp: 0,
             socket,
             udp,
             peer,
         };
-        observe::start("ring_offer").result(call.send(call.dialog.offer(&sdp)).await)?;
+        observe::start("ring_offer").result(call.send(call.dialog.offer(&sdp, sound)).await)?;
         Ok(call)
     }
 
@@ -273,6 +300,40 @@ impl Call {
             self.send(self.dialog.command("ping")).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn voice(
+        &mut self,
+        feed: &super::super::live::Feed,
+        wake: Instant,
+    ) -> Result<Instant> {
+        let now = Instant::now();
+        let active = {
+            let mut speaker = feed.speaker()?;
+            speaker.enable(self.dialog.active && self.peer.can_talk());
+            speaker.active(now)
+        };
+        if active != self.speaking {
+            self.send(self.dialog.speaker(active)).await?;
+            self.speaking = active;
+        }
+        if !active {
+            return Ok(wake.min(now + Duration::from_millis(40)));
+        }
+        let now = Instant::now();
+        if now >= self.due {
+            let packet = feed.speaker()?.packet(now);
+            if let Some(data) = packet {
+                self.peer.speak(now, self.timestamp, data)?;
+                self.timestamp += 20;
+            }
+            self.due = if now.saturating_duration_since(self.due) > Duration::from_millis(25) {
+                now + Duration::from_millis(20)
+            } else {
+                self.due + Duration::from_millis(20)
+            };
+        }
+        Ok(wake.min(self.due))
     }
 
     pub(super) async fn advance(
@@ -295,12 +356,12 @@ impl Call {
                 let value: Value = serde_json::from_slice(&message.into_data())
                     .map_err(|_| signal_error("json"))?;
                 if let Some(reply) = self.dialog.handle(&value, &mut self.peer)? {
-                    observe::start(if reply["method"] == "activate_session" {
-                        "ring_activate"
+                    if reply["method"] == "activate_session" {
+                        observe::start("ring_activate").result(self.send(reply).await)?;
+                        self.send(self.dialog.options(self.sound)).await?;
                     } else {
-                        "ring_pong"
-                    })
-                    .result(self.send(reply).await)?;
+                        observe::start("ring_pong").result(self.send(reply).await)?;
+                    }
                 }
             }
             Message::Close(_) => return Err(Fault("ring_ended")),
@@ -560,7 +621,24 @@ mod tests {
     }
 
     #[test]
-    fn activation_is_for_the_selected_video_only_and_sent_once() -> Result<()> {
+    fn live_view_requests_both_camera_tracks() -> Result<()> {
+        let dialog = Dialog {
+            id: random_id()?,
+            camera: 7,
+            session: None,
+            answered: false,
+            active: false,
+        };
+        let (_, sdp) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
+        assert_eq!(
+            dialog.offer(&sdp, true)["body"]["stream_options"],
+            json!({"audio_enabled":true,"video_enabled":true})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_preview_is_for_the_selected_video_only_and_activated_once() -> Result<()> {
         let mut dialog = Dialog {
             id: random_id()?,
             camera: 7,
@@ -569,7 +647,7 @@ mod tests {
             active: false,
         };
         let (mut peer, sdp) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
-        let offer = dialog.offer(&sdp);
+        let offer = dialog.offer(&sdp, false);
         assert_eq!(
             offer["body"]["stream_options"],
             json!({"audio_enabled":false,"video_enabled":true})
@@ -591,6 +669,20 @@ mod tests {
         assert_eq!(activate["method"], "activate_session");
         assert_eq!(activate["body"]["session_id"], id);
         assert_eq!(activate["body"]["doorbot_id"], 7);
+        assert_eq!(
+            dialog.options(true)["body"],
+            json!({
+                "audio_enabled": true, "video_enabled": true, "session_id": id, "doorbot_id": 7
+            })
+        );
+        assert_eq!(dialog.options(false)["body"]["audio_enabled"], false);
+        let speaker = dialog.speaker(true);
+        assert_eq!(speaker["method"], "camera_options");
+        assert_eq!(
+            speaker["body"],
+            json!({"doorbot_id":7,"session_id":id,"stealth_mode":false})
+        );
+        assert_eq!(dialog.speaker(false)["body"]["stealth_mode"], true);
         assert!(dialog.handle(&msg, &mut peer)?.is_none());
         assert_eq!(
             dialog.handle(&json!({"method":"close"}), &mut peer),

@@ -1,0 +1,297 @@
+use super::{Bytes, Duration, Fault, Format, Frame, Movie, Result, audio::Audio, watch};
+use std::collections::VecDeque;
+
+#[derive(Clone)]
+pub(crate) struct Part {
+    pub(crate) sequence: u64,
+    pub(crate) independent: bool,
+    pub(crate) codec: String,
+    pub(crate) bytes: Bytes,
+    pub(crate) sound: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    sequence: u64,
+    bytes: usize,
+    parts: VecDeque<Part>,
+    closed: bool,
+}
+
+impl Queue {
+    fn push(&mut self, mut part: Part) {
+        if self.closed {
+            return;
+        }
+        self.sequence += 1;
+        part.sequence = self.sequence;
+        self.bytes += part.bytes.len();
+        self.parts.push_back(part);
+        while self.bytes > 16 * 1024 * 1024 || self.parts.len() > 60 {
+            let Some(old) = self.parts.pop_front() else {
+                break;
+            };
+            self.bytes -= old.bytes.len();
+        }
+    }
+
+    fn next(&self, after: u64) -> Option<Part> {
+        if after > 0
+            && let Some(part) = self
+                .parts
+                .iter()
+                .find(|p| p.sequence == after.saturating_add(1))
+        {
+            return Some(part.clone());
+        }
+        self.parts
+            .iter()
+            .rev()
+            .find(|p| p.independent && p.sequence > after)
+            .cloned()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Feed {
+    queue: watch::Sender<Queue>,
+    speaker: std::sync::Arc<std::sync::Mutex<super::talk::Speaker>>,
+}
+
+impl Default for Feed {
+    fn default() -> Self {
+        Self {
+            queue: watch::channel(Queue::default()).0,
+            speaker: std::sync::Arc::default(),
+        }
+    }
+}
+
+impl Feed {
+    pub(super) fn speaker(&self) -> Result<std::sync::MutexGuard<'_, super::talk::Speaker>> {
+        self.speaker.lock().map_err(|_| Fault("interrupted"))
+    }
+
+    pub(super) fn close(&self) {
+        if let Ok(mut speaker) = self.speaker() {
+            speaker.enable(false);
+        }
+        self.queue.send_modify(|q| {
+            q.closed = true;
+            q.parts.clear();
+            q.bytes = 0;
+        });
+    }
+
+    pub(super) async fn read(&self, after: u64) -> Option<Part> {
+        let mut rx = self.queue.subscribe();
+        let wait = async {
+            loop {
+                {
+                    let queue = rx.borrow_and_update();
+                    if queue.closed {
+                        return None;
+                    }
+                    if let Some(part) = queue.next(after) {
+                        return Some(part);
+                    }
+                }
+                rx.changed().await.ok()?;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+pub(super) struct Stream {
+    feed: Feed,
+    pub(super) audio: Audio,
+    frames: Vec<Frame>,
+    format: Option<Format>,
+    codec: String,
+    with_sound: bool,
+    decode: (u32, u32),
+}
+
+impl Stream {
+    pub(super) fn new(feed: Feed) -> Self {
+        Self {
+            feed,
+            audio: Audio::default(),
+            frames: Vec::new(),
+            format: None,
+            codec: String::new(),
+            with_sound: false,
+            decode: (0, 0),
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.frames.clear();
+        self.format = None;
+        self.audio = Audio::default();
+        self.feed.queue.send_modify(|q| {
+            q.parts.clear();
+            q.bytes = 0;
+            q.sequence += 1;
+        });
+    }
+
+    pub(super) fn picture(&mut self, frame: &Frame, format: &Format) -> Result<()> {
+        if let Some(first) = self.frames.first()
+            && (frame.key || frame.time.saturating_sub(first.time) >= 16_200)
+        {
+            self.emit(frame.time)?;
+        }
+        if frame.key {
+            self.format = Some(format.clone());
+        }
+        if self.format.is_some() {
+            self.frames.push(frame.clone());
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, end: i64) -> Result<()> {
+        let frames = std::mem::take(&mut self.frames);
+        let start = frames[0].time;
+        let independent = frames[0].key;
+        let lengths = frames
+            .iter()
+            .map(|f| f.time)
+            .skip(1)
+            .chain([end])
+            .zip(&frames)
+            .map(|(t, f)| {
+                u32::try_from(t.saturating_sub(f.time))
+                    .ok()
+                    .filter(|d| (1..=90_000).contains(d))
+                    .ok_or(Fault("timing"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let length = lengths.iter().sum::<u32>();
+        let mut audio = self.audio.take(start, u64::from(length))?;
+        let sound = audio.is_some();
+        let mut ticks = audio.as_ref().map_or(0, crate::media::sound::Sound::ticks);
+        let bytes = if independent {
+            self.decode = (0, 0);
+            let format = self.format.clone().ok_or(Fault("format"))?;
+            let mut movie = Movie::new(format, frames, 90_000, lengths)?;
+            movie.sound = audio;
+            self.with_sound = sound;
+            self.codec = movie.codecs();
+            movie.stream()?
+        } else {
+            if !self.with_sound {
+                audio = None;
+            }
+            if self.with_sound && audio.is_none() {
+                audio = Some(super::audio::quiet(length)?);
+            }
+            ticks = audio.as_ref().map_or(0, crate::media::sound::Sound::ticks);
+            Movie::continuation(&frames, &lengths, audio.as_ref(), self.decode)?
+        };
+        self.decode.0 = self.decode.0.checked_add(length).ok_or(Fault("timing"))?;
+        self.decode.1 = self.decode.1.checked_add(ticks).ok_or(Fault("timing"))?;
+        let part = Part {
+            sequence: 0,
+            independent,
+            codec: self.codec.clone(),
+            bytes: bytes.into(),
+            sound: self.with_sound && sound,
+        };
+        self.feed.queue.send_modify(|q| q.push(part));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn partial_groups_have_continuous_decode_times_before_the_next_key() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let feed = Feed::default();
+        let mut stream = Stream::new(feed.clone());
+        let format = Format::h264(
+            &[
+                0x67, 0x42, 0xc0, 0x0a, 0xa6, 0x9e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0x52, 0x10,
+            ],
+            &[0x68, 0xce, 0x3c, 0x80],
+        )?;
+        let now = std::time::Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        stream.audio.video(stamp(0));
+        for n in 0..=4 {
+            for i in 0..5 {
+                stream
+                    .audio
+                    .packet(stamp((n * 5 + i) * 960), &[0xf8, 0xff, 0xfe])?;
+            }
+            stream.picture(
+                &Frame {
+                    time: n * 9000,
+                    key: n == 0,
+                    data: Bytes::from_static(&[0, 0, 0, 2, 0x41, 5]),
+                },
+                &format,
+            )?;
+        }
+        let first = feed.read(0).await.ok_or(Fault("missing"))?;
+        assert_eq!(&first.bytes[4..8], b"ftyp");
+        assert!(first.independent && first.sound);
+        let next = feed.read(first.sequence).await.ok_or(Fault("missing"))?;
+        assert_eq!(&next.bytes[4..8], b"moof");
+        assert!(!next.independent && next.sound);
+        let clocks = next
+            .bytes
+            .windows(12)
+            .filter(|s| s.starts_with(b"tfdt"))
+            .map(|s| u32::from_be_bytes([s[8], s[9], s[10], s[11]]))
+            .collect::<Vec<_>>();
+        assert_eq!(clocks, [18_000, 9_600]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_viewers_start_at_the_latest_independent_frame() -> Result<()> {
+        let feed = Feed::default();
+        let get = |after| feed.read(after);
+        let send = |flag| {
+            feed.queue.send_modify(|q| {
+                q.push(Part {
+                    sequence: 0,
+                    independent: flag,
+                    codec: "avc1".to_owned(),
+                    sound: false,
+                    bytes: Bytes::from_static(b"sample"),
+                });
+            });
+        };
+        send(true);
+        send(false);
+        send(false);
+        send(true);
+        send(false);
+        let part = |p: Option<Part>| p.map(|v| v.sequence);
+        assert_eq!(part(get(0).await), Some(4));
+        assert_eq!(part(get(1).await), Some(2));
+        assert_eq!(part(get(4).await), Some(5));
+        for _ in 0..60 {
+            send(false);
+        }
+        send(true);
+        assert_eq!(part(get(3).await), Some(66));
+        feed.close();
+        assert!(get(0).await.is_none());
+        Ok(())
+    }
+}

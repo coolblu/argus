@@ -1,6 +1,7 @@
 import { routes, importSteps } from "/flow.js"
 import { videos } from "/zip.js"
 import { strings } from "/text.js"
+import { attachViewer, liveScreen } from "/live.js"
 
 const $ = selector => document.querySelector(selector)
 const content = $("#content")
@@ -52,7 +53,7 @@ function languageChoice() {
 
 let language = languageChoice()
 let t = strings(language)
-let clean, liveSession, home, timer, noticeTimer, stream, liveCamera, lastFocus, viewHandle
+let clean, liveSession, home, timer, noticeTimer, stream, viewer, liveCamera, lastFocus, viewHandle
 let locked = false
 let loading = 0
 let dialogRevision = 0
@@ -211,19 +212,23 @@ async function task(work) {
 
 function endView() {
   const job = home?.jobs[liveCamera]
-  if (!viewHandle || !job?.watch || job.session !== liveSession || !active(job) || job.phase === "stopping") return
-  const url = endpoint(liveCamera) + "/stop"
+  if (!viewHandle || (!job?.watch && !job?.live) || job.session !== liveSession || !active(job) || job.phase === "stopping") return
+  leaveView(liveCamera,liveSession,viewHandle)
+  liveSession = null
+  viewHandle = null
+}
+
+function leaveView(id,session,viewer) {
+  const url = endpoint(id) + "/stop"
   const options = {
     method: "POST", credentials: "omit", keepalive: true, redirect: "error",
     headers: { "X-Argus": "1", "Content-Type": "application/json" },
-    body: JSON.stringify({ session: liveSession, viewer: viewHandle }),
+    body: JSON.stringify({ session, viewer }),
   }
   fetch(url, options).then(r => {
     if (!r.ok && r.status !== 409) showNotice(t.err_stream)
     if (!document.hidden) refresh()
   }).catch(() => showNotice(t.offline))
-  liveSession = null
-  viewHandle = null
 }
 
 function release() {
@@ -235,6 +240,7 @@ function release() {
   clean = null
   stream?.abort()
   stream = null
+  viewer = null
   liveCamera = null
   liveSession = null
   viewHandle = null
@@ -1471,9 +1477,12 @@ function recordingPage() {
         ${home.cameras.map(c => `<option value="${c.id}" ${c.id === cameraFilter ? "selected" : ""}>${h(c.name)}</option>`).join("")}
       </select></label>
       <label>${t.date}<input type="date" min="1970-01-02" max="2200-01-01" id="date" value="${dateFilter}"></label>
-      ${btn("clear", t.clear, "", "link muted")}
     </div>
-    <div class="row"><button id="fresh" class="link" data-do="refreshList" hidden>${t.fresh}</button></div>
+    <div class="library-head">
+      <h2 id="firstDay" hidden></h2>
+      <button id="fresh" class="link" data-do="refreshList" hidden>${t.fresh}</button>
+      ${btn("clear", t.clear, "close", "link muted")}
+    </div>
     <div id="results"></div><div id="paging" aria-live="polite"></div>`
 }
 
@@ -1487,7 +1496,7 @@ function clipCard(c) {
       <span class="play">${icon("play")}</span><time>${elapsed(c.duration)}</time>
     </span>
     <span class="meta"><strong>${h(camera(c.camera)?.name || t.other)}</strong>
-      <small>${t.saved} ${localTime(c.saved)} · ${t[c.origin]}</small>
+      <time datetime="${new Date(c.saved).toISOString()}">${localTime(c.saved)}${c.origin === "upload" ? " · " + t.upload : ""}</time>
     </span>
   </button>`
 }
@@ -1505,6 +1514,7 @@ async function list(append = false) {
     results.replaceChildren()
     clips = []
     $("#fresh").hidden = true
+    $("#firstDay").hidden = true
   }
   $("[data-do=clear]").hidden = !(dateFilter || cameraFilter)
   let from = 0
@@ -1525,7 +1535,11 @@ async function list(append = false) {
     for (const clip of data.clips) {
       const day = localDate(clip.saved)
       if (lastDay !== day) {
-        next += `<h2>${day === localDate(Date.now()) ? t.today : day}</h2>`
+        const label = day === localDate(Date.now()) ? t.today : day
+        if (lastDay === null) {
+          $("#firstDay").textContent = label
+          $("#firstDay").hidden = false
+        } else next += `<h2>${label}</h2>`
         lastDay = day
       }
       next += clipCard(clip)
@@ -1538,7 +1552,7 @@ async function list(append = false) {
     if (!clips.length) {
       results.innerHTML = `<section class="blank">${icon("recordings")}
         <h2>${filtered ? t.noResults : t.noClips}</h2>
-        ${filtered ? btn("clear", t.clear) : home.cameras.length
+        ${filtered ? "" : home.cameras.length
           ? `<p>${t.noClipsInfo}</p><a class="btn" href="#cameras">${t.cameras}</a>`
           : firstRecordingActions()}</section>`
     }
@@ -1554,6 +1568,11 @@ async function list(append = false) {
 function play(id) {
   const c = clips.find(c => c.id === +id) || home.cameras.find(c => c.latest?.id === +id)?.latest
   if (!c) throw Error("missing")
+  playClip(c)
+}
+
+function playClip(c) {
+  const id = c.id
   const name = camera(c.camera)?.name || t.other
   const url = `/api/media/${c.id}`
   const quality = `${c.width} × ${c.height} · ${c.codec === "h264" ? "H.264" : "HEVC"} · ${c.depth}-bit · ${size(c.bytes)}`
@@ -1614,12 +1633,14 @@ function record(id) {
   if (driveNotice(home.storage)) return locations()
   const c = camera(id)
   const continuous = ["vivint", "other"].includes(c.brand) || c.mode === "continuous"
-  const rests = !continuous && ["eufy", "ring"].includes(c.brand)
+  const rests = !continuous && !nativeRing(id) && ["eufy", "ring"].includes(c.brand)
   const choices = [15, 30, 60, 120]
+  if (nativeRing(id)) choices.push(600)
   if (continuous) choices.push(0)
   dialog(c.name, `<form id="start"><label>${t.duration}
-    <select id="length">${choices.map(s => `<option value="${s}" ${s === 30 ? "selected" : ""}>${s ? s + " " + t.seconds : t.continuous}</option>`).join("")}</select>
+    <select id="length">${choices.map(s => `<option value="${s}" ${s === 30 ? "selected" : ""}>${s === 600 ? t.tenMinutes : s ? s + " " + t.seconds : t.continuous}</option>`).join("")}</select>
     </label>
+    ${nativeRing(id) ? `<p class="aside">${t.recordSound}</p>` : ""}
     ${continuous ? `<p class="aside" id="continuous" hidden>${t.continuousInfo}</p>` : ""}
     ${rests ? `<p>${c.mode === "events" ? t.eventInfo + " " : ""}${t.shortInfo}</p>` : ""}
     <div class="foot"><button class="btn primary">${icon("video")}${t.start}</button></div></form>`)
@@ -1630,141 +1651,108 @@ function record(id) {
   }
 }
 
+const nativeRing = id => camera(id)?.method === "ringLive"
+const watchTime = id => nativeRing(id) ? 600 : 30
+
 async function start(id, seconds, watch = false) {
-  const handle = watch ? crypto.getRandomValues(new Uint32Array(1))[0] || 1 : undefined
+  const revision = dialogRevision
+  const handle = watch || nativeRing(id) ? crypto.getRandomValues(new Uint32Array(1))[0] || 1 : undefined
   const job = await request(endpoint(id) + "/start", { seconds, watch, viewer: handle })
-  if (!home) return
+  const joined = job.watch || job.live ? handle : undefined
+  if (!home || revision !== dialogRevision || document.hidden) {
+    if (joined) leaveView(id,job.session,joined)
+    if (home && !document.hidden) await refresh()
+    return
+  }
   home.jobs[id] = job
-  preview(id, job.watch ? handle : undefined)
+  preview(id, joined)
   await refresh()
 }
 
-function once(target, event, signal) {
-  return new Promise((resolve, reject) => {
-    function finish(e) {
-      target.removeEventListener(event, finish)
-      target.removeEventListener("error", finish)
-      signal.removeEventListener("abort", finish)
-      if (e.type === event) resolve()
-      else reject(Error(e.type))
-    }
-    target.addEventListener(event, finish)
-    target.addEventListener("error", finish)
-    signal.addEventListener("abort", finish, { once: true })
-    if (signal.aborted) finish({ type: "abort" })
-  })
+function viewerHeader(id) {
+  const choices = home.cameras.filter(c => c.method !== "files" && !(home.jobs[c.id]?.retry_after > home.now))
+  if (choices.length < 2) return
+  const title = $("#dialogTitle")
+  title.innerHTML = `<span>${h(camera(id).name)}</span>${icon("chevron")}
+    <select aria-label="${t.switchCamera}">${choices.map(c => `<option value="${c.id}">${h(c.name)}</option>`).join("")}</select>`
+  const input = title.querySelector("select")
+  input.value = String(id)
+  input.onchange = () => {
+    const next = input.value
+    input.value = String(id)
+    if (next === String(id) || locked) return
+    viewer.muteMic()
+    task(() => start(next,watchTime(next),true))
+  }
 }
 
-async function follow(id, video, signal) {
-  let after = 0, src, buffer, previousMime
-  const Source = window.MediaSource || window.ManagedMediaSource
-  while (!signal.aborted && active(home.jobs[id])) {
-    const r = await fetch(`${endpoint(id)}/live/${after}`, { signal, cache: "no-store" })
-    if (r.status === 204) {
-      await delay(420)
-      continue
-    }
-    if (r.status === 403) throw expired()
-    if (!r.ok) throw Error("stream")
-    const mime = `video/mp4; codecs="${r.headers.get("x-codec")}"`
-    if (!Source?.isTypeSupported(mime)) throw Error("codec")
-    if (!src || previousMime !== mime) {
-      src = new Source()
-      const url = URL.createObjectURL(src)
-      signal.addEventListener("abort", () => URL.revokeObjectURL(url), { once: true })
-      video.disableRemotePlayback = true
-      video.src = url
-      await once(src, "sourceopen", signal)
-      buffer = src.addSourceBuffer(mime)
-      buffer.mode = "sequence"
-      previousMime = mime
-    }
-    const bytes = await r.arrayBuffer()
-    if (signal.aborted) return
-    if (video.currentTime > 20 && buffer.buffered.length && buffer.buffered.start(0) < video.currentTime - 15) {
-      buffer.remove(0, video.currentTime - 10)
-      await once(buffer, "updateend", signal)
-    }
-    buffer.appendBuffer(bytes)
-    await once(buffer, "updateend", signal)
-    const n = buffer.buffered.length
-    if (n && buffer.buffered.end(n - 1) - video.currentTime > 6) video.currentTime = buffer.buffered.end(n - 1) - 2
-    if (!after && !signal.aborted) video.play().catch(() => {})
-    after = +r.headers.get("x-part")
-    if (!signal.aborted && !video.hidden) $("#liveHint").textContent = home.jobs[id]?.watch ? t.viewLag : t.liveLag
+function recentClips(id,signal) {
+  const location = camera(id)
+  if (!location?.latest) return
+  const recent = document.createElement("section")
+  recent.className = "recent"
+  recent.innerHTML = `<div class="row"><h3>${t.recent}</h3>
+      <button data-do="review" data-id="${location.id}">${t.seeAll}${icon("chevron")}</button></div>
+    <div class="recent-cards"></div>`
+  panel.append(recent)
+  function show(items) {
+    const cards = recent.querySelector(".recent-cards")
+    cards.replaceChildren(...items.map(clip => {
+      const button = document.createElement("button")
+      const time = new Date(clip.saved).toLocaleTimeString(language,{hour:"numeric",minute:"2-digit"})
+      const day = localDate(clip.saved) === localDate(Date.now()) ? "" :
+        new Date(clip.saved).toLocaleDateString(language,{month:"short",day:"numeric"}) + " · "
+      button.innerHTML = `<span class="thumb"><img alt="" loading="lazy" src="/api/poster/${clip.id}">
+          <span class="play">${icon("play")}</span><time>${elapsed(clip.duration)}</time></span>
+        <span>${day}${time}</span>`
+      button.setAttribute("aria-label", t.play + " · " + stamp(clip.saved))
+      button.onclick = () => { if (!locked) playClip(clip) }
+      return button
+    }))
   }
-  if (!signal.aborted && src?.readyState === "open" && !buffer?.updating) src.endOfStream()
+  show([location.latest])
+  if (location.count < 2) return
+  request(`/api/clips/${location.id}/0/${end}/${end}`).then(({clips}) => {
+    if (!signal.aborted && clips.length && !recent.matches(":focus-within")) show(clips.slice(0,2))
+  }).catch(() => {})
 }
 
 function preview(id, handle) {
-  const c = camera(id)
-  dialog(c.name, `<div class="screen">
-      <video id="live" muted autoplay playsinline controls></video>
-      <img id="still" hidden alt="${t.latest}">
-    </div>
-    <div id="liveStatus" class="row" role="status"></div>
-    <p id="liveHint" class="caption">${t.liveInfo}</p>
-    <p id="liveError" class="warning" hidden></p>
-    <div class="foot" id="liveActions"></div>`, { wide: true })
+  const job = home.jobs[id]
+  const direct = Boolean(job.live && handle)
+  const session = job.session
+  const url = endpoint(id)
+  dialog(camera(id).name,liveScreen(icon,t,direct),{wide:true})
+  panel.classList.add("viewer")
   liveCamera = id
-  liveSession = home.jobs[id].session
+  liveSession = session
   viewHandle = handle
   stream = new AbortController()
-  const video = $("#live")
-  function fallback() {
-    if (video.isConnected) {
-      video.hidden = true
-      $("#still").hidden = false
-      $("#liveHint").textContent = t.livePost
+  const signal = stream.signal
+  viewerHeader(id)
+  recentClips(id,signal)
+  viewer = attachViewer({
+    panel,t,icon,elapsed,url,session,viewer:handle,direct,request,signal,refresh,expired,error,
+    leave:close,
+    save:() => task(async () => {
+      const updated = await request(url+"/record",{session,viewer:handle})
+      if (signal.aborted) return
+      home.jobs[id] = updated
       liveStatus()
-    }
-  }
-  video.onerror = fallback
-  follow(id, video, stream.signal).catch(fallback)
+      await refresh()
+    }),
+    stop:() => actions.stop(id),
+    review:() => review(id),
+    restart:() => task(() => start(id,watchTime(id),true)),
+  })
   liveStatus()
 }
 
 function liveStatus() {
-  const id = liveCamera
-  if (!id) return
-  const job = home.jobs[id]
-  if (!job || job.session !== liveSession) return close()
-  const last = job.last
-  const on = active(job)
-  const still = $("#still")
-  if (!still.hidden && job.groups && still.dataset.id !== String(job.groups)) {
-    still.src = endpoint(id) + "/image?" + job.groups
-    still.dataset.id = job.groups
-  }
-  const errorBox = $("#liveError")
-  errorBox.hidden = !job.error && !job.interruptions
-  errorBox.textContent = job.error ? (job.saved && job.error === "stream" ? t.stoppedPartial : error(Error(job.error))) : t.recovered
-  const status = $("#liveStatus")
-  const phase = !on && job.watch && !job.error ? "notSaving" : job.phase
-  const limit = job.seconds ? " / " + elapsed(job.seconds * 90000) : " · " + t.continuous
-  const view = `${badge(phase)}<small>${job.duration ? elapsed(job.duration) : "0:00"}${on ? limit : ""}</small>`
-  if (status.dataset.view !== view) {
-    status.innerHTML = view
-    status.dataset.view = view
-  }
-  if (on && job.groups) {
-    const hint = $("#liveHint")
-    if (hint.dataset.part !== String(job.groups)) {
-      hint.dataset.at = String(home.now)
-      hint.dataset.part = String(job.groups)
-      if (hint.textContent === t.stale) hint.textContent = still.hidden ? (job.watch ? t.viewLag : t.liveLag) : t.livePost
-    } else if (home.now - Number(hint.dataset.at) > 8500) hint.textContent = t.stale
-  }
-  if (!on) $("#liveHint").textContent = job.watch ? t.viewDone : job.saved ? t.stopDone : t.noSaved
-  const actions = $("#liveActions")
-  const stop = job.watch ? btn("close", t.viewStop, "close") : btn("stop", t.stop, "stop", "btn red", id)
-  const again = job.retry_after > home.now ? `<small>${t.restInfo} ${localTime(job.retry_after)}</small>` : btn("record", t.record, "video", "btn", id)
-  const html = on ? `<small>${job.watch ? t.viewInfo : t.liveClose}</small>${job.phase === "stopping" ? "" : stop}`
-    : `${btn("manage", t.manage, "", "link", id)}${last ? primary("review", t.review, "recordings", id) : again}`
-  if (actions.dataset.html !== html) {
-    actions.innerHTML = html
-    actions.dataset.html = html
-  }
+  if (!liveCamera) return
+  const job = home.jobs[liveCamera]
+  if (job?.session !== liveSession) return close()
+  viewer.update(job)
 }
 
 function adminSwitch() {
@@ -2008,8 +1996,8 @@ const actions = {
   play,
   check,
   record,
-  preview: id => home.jobs[id]?.watch ? task(() => start(id, 30, true)) : preview(id),
-  watch: id => task(() => start(id, 30, true)),
+  preview: id => home.jobs[id]?.watch || home.jobs[id]?.live ? task(() => start(id, watchTime(id), true)) : preview(id),
+  watch: id => task(() => start(id, watchTime(id), true)),
   stop: id => task(async () => {
     const session = liveCamera ? liveSession : home.jobs[id]?.session
     if (!session) return
@@ -2060,7 +2048,7 @@ function openLink() {
   return true
 }
 
-window.addEventListener("pagehide", endView)
+window.addEventListener("pagehide", () => { if (liveCamera) close() })
 window.addEventListener("hashchange", () => {
   if (!locked) close()
   if (home) render(true)
@@ -2070,7 +2058,7 @@ window.addEventListener("hashchange", () => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     clearTimeout(timer)
-    if (liveCamera) close()
+    viewer?.background()
   } else if (!locked) refresh()
   else schedule(1000)
 })

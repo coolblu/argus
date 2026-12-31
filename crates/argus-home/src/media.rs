@@ -1,11 +1,12 @@
 mod import;
 mod pack;
+pub(crate) mod sound;
 
 use crate::fault::{Fault, Result};
 use axum::body::Bytes;
 use std::ops::Range;
 
-pub(super) use import::parse;
+pub(super) use import::{parse, recorded};
 
 pub(super) const LIMIT: usize = 192 * 1024 * 1024;
 pub(super) const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -25,6 +26,7 @@ pub(super) struct Format {
     pub(super) matrix: [u32; 9],
 }
 
+#[derive(Clone)]
 pub(super) struct Frame {
     pub(super) time: i64,
     pub(super) key: bool,
@@ -37,6 +39,7 @@ pub(super) struct Movie {
     pub(super) scale: u32,
     pub(super) lengths: Vec<u32>,
     pub(super) groups: Vec<Range<usize>>,
+    pub(super) sound: Option<sound::Sound>,
     total: u32,
     offsets: Vec<i32>,
     ranks: Vec<i32>,
@@ -110,10 +113,19 @@ impl Movie {
             scale,
             lengths,
             groups,
+            sound: None,
             total,
             offsets,
             ranks,
         })
+    }
+
+    pub(super) fn codecs(&self) -> String {
+        let mut name = self.format.mime();
+        if self.sound.is_some() {
+            name.push_str(",opus");
+        }
+        name
     }
 
     pub(super) fn duration(&self) -> u64 {

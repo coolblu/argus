@@ -1,7 +1,7 @@
 # Argus Home
 
 Argus Home is a private Linux camera library. Its web app, SQLite
-catalog, video-only MP4 writer and native picture verifier work with
+catalog, MP4 writer and native picture verifier work with
 compatible local RTSP feeds, optional Ring Live View and finished video. Home has its own
 library. Keep older recorder archives in their original locations.
 
@@ -88,10 +88,12 @@ over UDP 443 to learn its public address. This sends a random request ID
 and no camera or account data. If unavailable, Argus still tries direct
 media negotiation. Networks that require a relay may fail.
 It does not require a public callback,
-a forwarded port, a local bridge or another process. It receives H.264
-video on demand. It has no talkback, doorbell event subscription, motion
-automation, cloud recording retrieval or continuous recording. Keep the
-Ring app for alerts. Use **Other options** for an existing bridge.
+a forwarded port, a local bridge or another process. A saved direct Ring
+camera can send H.264 video and Opus audio on demand. Camera, account
+and browser support vary. Keep the Ring app for doorbell and motion alerts,
+Quick Replies and device controls. Argus does not retrieve cloud recordings
+or continuously restart timed views. Use **Other options** for an existing
+bridge.
 
 The recorder handles sign-in details in memory and never saves your Ring
 password. One account can be linked at a time. Without **Stay connected**,
@@ -145,6 +147,34 @@ not encrypted separately at rest. A local RTSP feed may be unencrypted on
 the camera network. Use a trusted segment and keep the source’s own
 authentication enabled.
 
+## Using Live View
+
+Choose **Live view** on a saved camera. Playback starts muted.
+**Sound** controls listening on this device. It does not mute a recording.
+On a direct Ring connection, **Record** saves video with the camera's
+audio when available. Everyone with access to the library can play and
+download it. Check permissions and inform people who may be recorded.
+
+- Use **Talk** to request microphone permission and open the doorbell
+  speaker when the camera and browser support it. Only one viewer can
+  talk at a time. Choose **Mute mic** to stop. Changing cameras, leaving
+  the view or backgrounding the app turns off this microphone. Argus
+  does not mix the outgoing microphone into the recording. Sound heard
+  by the camera itself can be recorded, including the doorbell speaker.
+- Pinch or double-tap to zoom, then drag to pan. The zoom control cycles
+  through 1×, 2× and 4×. **Save snapshot** downloads a full frame to your
+  device. Full screen and picture in picture depend on the browser.
+  Use the camera name to switch between available live cameras.
+- The player tries short fragments first. If the browser cannot play
+  them, it tries complete groups with more delay, then still pictures.
+  Pictures marked **Last image** can be old. A live preview is not proof
+  of a recording. Storage uses verified video groups and checks the
+  framing and timing of compressed audio without listening to it.
+- **Record** in a direct Ring view starts saving at the next independent
+  video group. An immediate stop can leave no complete group to save.
+  **Leave** exits without stopping a recording. **Stop** ends the shared
+  recording. Check **Recordings** for what was saved.
+
 ## A shared household
 
 Authorized users share the library. The recorder owner alone manages
@@ -157,7 +187,11 @@ The Admin toggle controls visibility. It grants no extra permissions.
 See [diagnostics](observability.md) for Linux graphs, stage timings and
 agent reports.
 
-Multiple viewers can join a local camera's current short live session.
+Multiple viewers can join the same camera session. Each direct Ring view
+uses a separate handle. The recorder releases silent viewers after 25 seconds
+without a request, checked every five seconds. Starting or stopping a session,
+starting a recording and opening the microphone refresh the private viewer
+check. Continuing media requests reuse the existing five-second identity cache.
 Each viewer leaves independently. The shared deadline does not extend
 when another viewer joins. A viewer leaving a recording in progress
 does not end the recording.
@@ -167,13 +201,15 @@ does not end the recording.
 - **Testing and viewing** do not save video. A test ends at a suitable
   group boundary or after a brief sequence of forward-ordered frames.
   A usable short sample that ended early carries a warning. Missing packets
-  fail the test. Live view runs for up to 30 seconds. Closing it requests
-  an early stop when the last registered viewer leaves.
-- **Record** offers 15, 30, 60 or 120 seconds. A supported wired eufy feed
+  fail the test. Live view allows up to ten minutes for direct Ring cameras
+  and 30 seconds for local feeds. Ring can end a session earlier. The last
+  viewer leaving requests an early stop when no recording is in progress.
+- **Record** offers 15, 30, 60 or 120 seconds and, for direct Ring cameras,
+  ten minutes. A supported wired eufy feed
   explicitly set to Continuous Mode, or a suitable Vivint or standard RTSP
   feed, also offers recording until stopped. Only the latter sessions
   resume on service restart. Timed sessions do not imply automatic motion
-  detection. Allow two minutes between successful sessions on Ring and
+  detection. Allow two minutes between successful sessions on Ring bridges and
   non-continuous eufy feeds.
 - Four active camera sessions share two verification slots, a single
   import slot and bounded queues. A slow reader or a transport gap is
@@ -181,7 +217,7 @@ does not end the recording.
   groups are combined without crossing a known interruption. Missing video
   remains unknown.
 - Local streams use a single H.264 or HEVC video track with a 90 kHz
-  RTP clock over RTSP/TCP. Ring uses H.264 over WebRTC. Imports accept supported,
+  RTP clock over RTSP/TCP. Direct Ring uses WebRTC. Imports accept supported,
   unencrypted, self-contained MP4, M4V and MOV files. Limit each to
   192 MiB, 54,000 pictures, 4 MiB per picture and 4096 × 2160 coded
   dimensions. A batch can contain up to 200 videos. Ring ZIP imports
@@ -189,7 +225,7 @@ does not end the recording.
 - The browser preview uses its own decoder. Some browsers cannot play
   HEVC. A JPEG test image and a verified file download can still be
   available. Prefer H.264 when multiple compatible profiles exist.
-- Keep the original export. The library saves video without sound,
+- Keep the original export. The importer saves video without sound,
   preserves supported sample timing and rotation, and discards unrelated
   metadata. The displayed save time is the recorder’s time. It is not
   evidence of when an imported event happened.

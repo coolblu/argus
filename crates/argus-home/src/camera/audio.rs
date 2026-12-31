@@ -1,0 +1,245 @@
+use crate::{
+    fault::{Fault, Result},
+    media::sound::{self, Sound},
+};
+use axum::body::Bytes;
+use std::{collections::VecDeque, time::Instant};
+
+#[derive(Clone, Copy)]
+pub(super) struct Anchor {
+    pub(super) time: i64,
+    pub(super) arrived: Instant,
+    pub(super) sender: Option<i64>,
+}
+
+struct Sample {
+    at: i64,
+    ticks: u32,
+    data: Bytes,
+}
+
+#[derive(Default)]
+pub(super) struct Audio {
+    video: Option<Anchor>,
+    clock: Option<Anchor>,
+    first: Option<i64>,
+    written: i64,
+    queue: VecDeque<Sample>,
+    bytes: usize,
+}
+
+fn at_rate(time: i64) -> i64 {
+    time.saturating_mul(8) / 15
+}
+
+fn delta(a: Instant, b: Instant) -> i64 {
+    let ticks = |d: std::time::Duration| {
+        i64::try_from(d.as_micros().min(60_000_000) * 48 / 1000).unwrap_or(0)
+    };
+    ticks(a.saturating_duration_since(b)) - ticks(b.saturating_duration_since(a))
+}
+
+impl Audio {
+    pub(super) fn video(&mut self, stamp: Anchor) {
+        let origin = self.video.get_or_insert(stamp);
+        if let Some(sender) = stamp.sender {
+            origin.sender = sender.checked_sub(at_rate(stamp.time.saturating_sub(origin.time)));
+        }
+    }
+
+    pub(super) fn packet(&mut self, stamp: Anchor, data: &[u8]) -> Result<()> {
+        let ticks = sound::duration(data)?;
+        if self
+            .queue
+            .back()
+            .is_some_and(|p| stamp.time < p.at.saturating_add(i64::from(p.ticks)))
+        {
+            return Err(Fault("timing"));
+        }
+        let origin = self.clock.get_or_insert(stamp);
+        if let Some(sender) = stamp.sender {
+            origin.sender = sender.checked_sub(stamp.time.saturating_sub(origin.time));
+        }
+        while self.queue.len() >= 4800 || self.bytes + data.len() > 2 * 1024 * 1024 {
+            self.pop().ok_or(Fault("size"))?;
+        }
+        self.bytes += data.len();
+        self.queue.push_back(Sample {
+            at: stamp.time,
+            ticks,
+            data: Bytes::copy_from_slice(data),
+        });
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Sample> {
+        let p = self.queue.pop_front()?;
+        self.bytes -= p.data.len();
+        Some(p)
+    }
+
+    fn position(&self, time: i64) -> Option<i64> {
+        let (v, a) = (self.video?, self.clock?);
+        let offset = match (v.sender, a.sender) {
+            (Some(x), Some(y)) => x.checked_sub(y)?,
+            _ => delta(v.arrived, a.arrived),
+        };
+        a.time
+            .checked_add(offset)?
+            .checked_add(at_rate(time.checked_sub(v.time)?))
+    }
+
+    pub(super) fn take(&mut self, time: i64, length: u64) -> Result<Option<Sound>> {
+        let Some(start) = self.position(time) else {
+            return Ok(None);
+        };
+        let first = *self.first.get_or_insert(time);
+        let elapsed = at_rate(time.checked_sub(first).ok_or(Fault("timing"))?);
+        let goal = at_rate(
+            time.checked_sub(first)
+                .and_then(|v| v.checked_add(i64::try_from(length).ok()?))
+                .ok_or(Fault("timing"))?,
+        );
+        let mut cursor = start.saturating_add(self.written - elapsed);
+        let end = start.saturating_add(goal - elapsed);
+        let mut audio = Sound::default();
+        while let Some(next) = self.queue.front() {
+            let mid = next.at.saturating_add(i64::from(next.ticks / 2));
+            if mid >= end {
+                break;
+            }
+            let sample = self.pop().ok_or(Fault("timing"))?;
+            if mid < cursor {
+                continue;
+            }
+            cursor += silence(&mut audio, sample.at.saturating_sub(cursor))?;
+            audio.push(sample.data, sample.ticks)?;
+            cursor = cursor.saturating_add(i64::from(sample.ticks));
+        }
+        if audio.packets.is_empty() {
+            self.first = None;
+            self.written = 0;
+            return Ok(None);
+        }
+        silence(&mut audio, end.saturating_sub(cursor))?;
+        self.written += i64::from(audio.ticks());
+        Ok(Some(audio))
+    }
+}
+
+pub(super) fn quiet(length: u32) -> Result<Sound> {
+    let mut sound = Sound::default();
+    silence(&mut sound, at_rate(i64::from(length)).max(120))?;
+    Ok(sound)
+}
+
+fn silence(sound: &mut Sound, gap: i64) -> Result<i64> {
+    let mut filled = 0;
+    for (ticks, bytes) in [
+        (960, &[0xf8u8, 0xff, 0xfe]),
+        (480, &[0xf0, 0xff, 0xfe]),
+        (240, &[0xe8, 0xff, 0xfe]),
+        (120, &[0xe0, 0xff, 0xfe]),
+    ] {
+        while gap - filled >= i64::from(ticks) {
+            sound.push(Bytes::from_static(bytes), ticks)?;
+            filled += i64::from(ticks);
+        }
+    }
+    Ok(filled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn independent_rtp_clocks_keep_gaps_and_discard_pre_roll() -> Result<()> {
+        let mut audio = Audio::default();
+        let now = Instant::now();
+        audio.video(Anchor {
+            time: 555_000,
+            arrived: now,
+            sender: Some(48_000),
+        });
+        for n in [-1, 0, 1, 3, 4, 5] {
+            let stamp = Anchor {
+                time: 3_900_000_000 + 960 * n,
+                arrived: now + Duration::from_millis(70),
+                sender: Some(48_000 + 960 * n),
+            };
+            audio.packet(stamp, &[0xf8, u8::try_from(10 + n)?])?;
+        }
+        let first = audio.take(555_000, 9_000)?.ok_or(Fault("audio"))?;
+        assert_eq!(first.ticks(), 4800);
+        assert_eq!(first.packets.len(), 5);
+        assert_eq!(first.packets[0].as_ref(), &[0xf8, 10]);
+        assert_eq!(first.packets[2].as_ref(), &[0xf8, 0xff, 0xfe]);
+        assert_eq!(first.packets[4].as_ref(), &[0xf8, 14]);
+        let tail = audio.take(564_000, 1800)?.ok_or(Fault("audio"))?;
+        assert_eq!(tail.ticks(), 960);
+        assert_eq!(tail.packets[0].as_ref(), &[0xf8, 15]);
+        assert!(audio.take(565_800, 9_000)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn one_sender_report_alone_cannot_move_the_audio_clock() -> Result<()> {
+        let mut audio = Audio::default();
+        let now = Instant::now();
+        let first = Anchor {
+            time: 0,
+            arrived: now,
+            sender: None,
+        };
+        audio.video(first);
+        audio.packet(first, &[0xf8, 7])?;
+        audio.video(Anchor {
+            time: 18_000,
+            arrived: now + Duration::from_millis(455),
+            sender: Some(9600),
+        });
+        assert_eq!(audio.position(0), Some(0));
+        audio.packet(
+            Anchor {
+                time: 9600,
+                arrived: now + Duration::from_millis(675),
+                sender: Some(9120),
+            },
+            &[0xf8, 10],
+        )?;
+        assert_eq!(audio.position(18_000), Some(10_080));
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_groups_do_not_accumulate_audio_drift() -> Result<()> {
+        let mut audio = Audio::default();
+        let now = Instant::now();
+        audio.video(Anchor {
+            time: 0,
+            arrived: now,
+            sender: None,
+        });
+        let mut at = 0;
+        let mut total = 0;
+        for i in 0..100 {
+            while at * 15 < (i + 1) * 9009 * 8 {
+                audio.packet(
+                    Anchor {
+                        time: at,
+                        arrived: now,
+                        sender: None,
+                    },
+                    &[0xf8, 1],
+                )?;
+                at += 960;
+            }
+            let part = audio.take(i * 9009, 9009)?.ok_or(Fault("audio"))?;
+            total += part.ticks();
+        }
+        assert!(total.abs_diff(480_480) <= 480);
+        Ok(())
+    }
+}

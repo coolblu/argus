@@ -11,7 +11,13 @@ const read = name => fs.readFileSync(path.join(home, name), "utf8")
 const pageHtml = read("index.html").replace('<template id="illustrations"></template>', read("art.svg"))
 const types = { ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" }
 
-async function open(browser, errors, init, ring = null) {
+let browser
+
+test.before(async () => { browser = await chromium.launch({ executablePath: process.env.CHROMIUM }) })
+test.afterEach(async () => { await Promise.all(browser.contexts().map(context => context.close())) })
+test.after(async () => { await browser?.close() })
+
+async function open(errors, init, ring = null) {
   const page = await browser.newPage({
     viewport: { width: 360, height: 800 }, colorScheme: "light", locale: "en-US",
     reducedMotion: "reduce", serviceWorkers: "block", isMobile: true, hasTouch: true,
@@ -59,11 +65,9 @@ async function contrast(button) {
   return bg
 }
 
-test("Home keeps appearance local and usable across themes", async t => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
-  t.after(() => browser.close())
+test("Home keeps appearance local and usable across themes", async () => {
   const errors = []
-  const page = await open(browser, errors)
+  const page = await open(errors)
   const theme = page.getByRole("button", { name: "Appearance" })
   const find = page.getByRole("button", { name: "Find cameras", includeHidden: true })
   const canvas = () => page.locator("html").evaluate(el => getComputedStyle(el).backgroundColor)
@@ -91,7 +95,7 @@ test("Home keeps appearance local and usable across themes", async t => {
   await find.waitFor()
   assert.equal(await contrast(find), "rgb(240, 189, 37)")
   assert.equal(await page.locator("html").evaluate(el => getComputedStyle(el).colorScheme), "light")
-  const second = await open(browser, errors, () => {
+  const second = await open(errors, () => {
     Object.defineProperty(window, "localStorage", { get() { throw new Error("Storage blocked") } })
   })
   assert.equal(await contrast(second.getByRole("button", { name: "Find cameras" })), initial)
@@ -127,11 +131,9 @@ test("Home keeps appearance local and usable across themes", async t => {
   assert.deepEqual(errors, [])
 })
 
-test("An empty local search offers Ring without treating it as a discovered device", async t => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
-  t.after(() => browser.close())
+test("An empty local search offers Ring without treating it as a discovered device", async () => {
   const errors = []
-  const page = await open(browser, errors)
+  const page = await open(errors)
   let searches = 0
   await page.route(origin + "/api/setup/discover", route => {
     searches++
@@ -148,12 +150,10 @@ test("An empty local search offers Ring without treating it as a discovered devi
   assert.deepEqual(errors, [])
 })
 
-test("Only a selected, previewed Ring camera is added to the household", async t => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
-  t.after(() => browser.close())
+test("Only a selected, previewed Ring camera is added to the household", async () => {
   const errors = []
   const ring = { phase: "off", revision: "start", remembered: false }
-  const page = await open(browser, errors, null, ring)
+  const page = await open(errors, null, ring)
   const dialog = page.getByRole("dialog")
   const actions = []
   let added
@@ -224,11 +224,9 @@ test("Only a selected, previewed Ring camera is added to the household", async t
   assert.deepEqual(errors,[])
 })
 
-test("Ring keeps account setup private and leaves existing bridges available", async t => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
-  t.after(() => browser.close())
+test("Ring keeps account setup private and leaves existing bridges available", async () => {
   const errors = []
-  const page = await open(browser,errors)
+  const page = await open(errors)
   await page.getByRole("button",{name:"Ring",exact:true}).click()
   const panel = page.getByRole("dialog")
   await panel.getByText(/recorder owner connects Ring/).waitFor()
@@ -238,12 +236,10 @@ test("Ring keeps account setup private and leaves existing bridges available", a
   assert.deepEqual(errors,[])
 })
 
-test("Closing a Ring challenge clears the form and does not retry a refused connection", async t => {
-  const browser = await chromium.launch({executablePath:process.env.CHROMIUM})
-  t.after(() => browser.close())
+test("Closing a Ring challenge clears the form and does not retry a refused connection", async () => {
   const errors = []
   const ring = {phase:"off",revision:"before",remembered:false}
-  const page = await open(browser,errors,null,ring)
+  const page = await open(errors,null,ring)
   const panel = page.getByRole("dialog")
   const marker = require("node:crypto").randomUUID()
   let submitted = 0
@@ -272,12 +268,10 @@ test("Closing a Ring challenge clears the form and does not retry a refused conn
 })
 
 
-test("Ring can refresh a shared camera list without another sign-in or preview", async t => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
-  t.after(() => browser.close())
+test("Ring can refresh a shared camera list without another sign-in or preview", async () => {
   const errors = []
   const ring = { phase: "ready", revision: "linked", remembered: true }
-  const page = await open(browser, errors, null, ring)
+  const page = await open(errors, null, ring)
   const dialog = page.getByRole("dialog")
   const camera = { name: "Porch", source: "ring:first" }
   const actions = []
@@ -305,12 +299,10 @@ test("Ring can refresh a shared camera list without another sign-in or preview",
   assert.deepEqual(errors, [])
 })
 
-test("A second session changing the Ring account invalidates an open picker", async t => {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
-  t.after(() => browser.close())
+test("A second session changing the Ring account invalidates an open picker", async () => {
   const errors = []
   const ring = { phase: "ready", revision: "first", remembered: true }
-  const page = await open(browser, errors, null, ring)
+  const page = await open(errors, null, ring)
   const dialog = page.getByRole("dialog")
   const actions = []
   await page.route(origin + "/api/ring", route => {
@@ -338,4 +330,177 @@ test("A second session changing the Ring account invalidates an open picker", as
   await dialog.getByRole("button", { name: /Second home/ }).waitFor()
   assert.deepEqual(actions.at(-1), { action: "cameras", revision: "second" })
   assert.deepEqual(errors, [])
+})
+
+test("Changing filters keeps the native date and camera fields aligned and clearable on phones", async () => {
+  const errors = []
+  const page = await open(errors)
+  const camera = {id:1,name:"Garden gate",brand:"other",method:"files",count:1}
+  const clip = {id:1,camera:1,saved:Date.UTC(2025, 3, 8, 12),duration:90000,origin:"capture"}
+  await page.route(origin + "/api/home", route => route.fulfill({json:{
+    cameras:[camera],jobs:{},storage:{state:"ready"},destination:{choices:1},
+  }}))
+  await page.route(origin + "/api/clips/**", route => {
+    const [, , , ,from,until] = new URL(route.request().url()).pathname.split("/")
+    return route.fulfill({json:{clips:+from <= clip.saved && clip.saved < +until ? [clip] : [],more:false}})
+  })
+  await page.route(origin + "/api/poster/1", route => route.fulfill({contentType:"image/svg+xml",
+    body:'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="9"/>'}))
+  await page.goto(origin + "/#recordings")
+  await page.reload()
+  const cameraField = page.locator("#filter")
+  const date = page.locator("#date")
+  const clear = page.getByRole("button", {name:"Clear filters"})
+  await page.locator(".clip").waitFor()
+  for (const width of [402,320,375,430,768]) {
+    await page.setViewportSize({width,height:740})
+    const initial = await date.boundingBox()
+    await cameraField.selectOption("1")
+    await clear.waitFor()
+    const selected = await date.boundingBox()
+    assert(Math.abs(initial.width - selected.width) < 1, "Reset must not squeeze the date field at " + width)
+    await date.fill("2025-04-08")
+    await page.locator(".clip").waitFor()
+    const bounds = await Promise.all([cameraField,date,clear].map(c => c.boundingBox()))
+    for (const [i,a] of bounds.entries()) {
+      assert(a.x >= 0 && a.x + a.width <= width + 1 && a.height >= 44)
+      for (const b of bounds.slice(i+1)) {
+        assert(a.x+a.width <= b.x || b.x+b.width <= a.x || a.y+a.height <= b.y || b.y+b.height <= a.y)
+      }
+    }
+    if (width >= 375) {
+      assert.equal(bounds[0].y, bounds[1].y)
+      assert.equal(bounds[0].height, bounds[1].height)
+    }
+    await date.fill("2025-04-09")
+    await page.locator("#results .blank").waitFor()
+    await clear.tap()
+    await page.locator(".clip").waitFor()
+    assert.equal(await cameraField.inputValue(), "0")
+    assert.equal(await date.inputValue(), "")
+  }
+  assert.deepEqual(errors, [])
+})
+
+test("Ring opens a muted, session-bound viewer and closes only this phone's view", async () => {
+  const errors = []
+  const page = await open(errors, () => {
+    window.microphoneRequests = 0
+    navigator.mediaDevices.getUserMedia = async () => { window.microphoneRequests++; throw Error("Microphone") }
+  })
+  const camera = {id:3,name:"Garden gate",brand:"ring",method:"ringLive",count:0}
+  const jobs = {}
+  const actions = []
+  await page.route(origin + "/api/home", route => route.fulfill({json:{
+    cameras:[camera],jobs,storage:{state:"ready",available:5e9,limit:1e10},destination:{choices:1},now:Date.now(),
+  }}))
+  await page.route(origin + "/api/cameras/3/**", route => {
+    const req = route.request()
+    const path = new URL(req.url()).pathname.split("/").at(-1)
+    if (req.method() === "GET") return route.fulfill({status:204})
+    const data = req.postDataJSON()
+    if (path === "view") {
+      if (data.session !== 18 || data.viewer !== actions[0][1].viewer || data.after !== 0) errors.push("Wrong viewer")
+      return route.fulfill({status:204})
+    }
+    actions.push([path,data])
+    if (path === "start") {
+      jobs[3] = {session:18,phase:"connecting",watch:true,seconds:data.seconds,saved:0,groups:0,live:true}
+      return route.fulfill({json:jobs[3]})
+    }
+    if (path === "stop") return route.fulfill({status:202})
+    errors.push("Unexpected action " + path)
+    return route.abort()
+  })
+  await page.reload()
+  await page.getByRole("button", {name:"Live view",exact:true}).first().tap()
+  const panel = page.getByRole("dialog")
+  await panel.locator("video").waitFor()
+  assert.equal(actions[0][0],"start")
+  const {viewer,watch,seconds} = actions[0][1]
+  assert.equal(seconds,600,"A direct Ring session should allow the full Live View window")
+  assert(watch && viewer)
+  assert(await panel.locator("video").evaluate(v => v.muted && v.playsInline))
+  for (const size of [[320,568],[430,800],[740,320]]) {
+    await page.setViewportSize({width:size[0],height:size[1]})
+    for (const name of ["Sound","Talk","Record","End view"]) {
+      const b = await panel.getByRole("button",{name,exact:true}).boundingBox()
+      assert(b && b.width >= 44 && b.height >= 44 && b.x >= 0 && b.y >= 0 && b.x+b.width <= size[0]+1 && b.y+b.height <= size[1]+1,name + " at " + size)
+    }
+  }
+  const stopped = page.waitForRequest(origin + "/api/cameras/3/stop")
+  await panel.getByRole("button",{name:"End view"}).tap()
+  await stopped
+  assert.deepEqual(actions.slice(1),[["stop",{session:18,viewer}]])
+  assert.equal(await page.evaluate(() => window.microphoneRequests),0)
+  assert.deepEqual(errors,[])
+})
+
+test("Switching cameras keeps the recording and releases only the previous viewer", async () => {
+  const errors = []
+  const page = await open(errors, () => {
+    Object.defineProperty(window, "MediaSource", {value:undefined})
+    Object.defineProperty(window, "ManagedMediaSource", {value:undefined})
+    HTMLMediaElement.prototype.canPlayType = () => ""
+  })
+  const cameras = ["Garden", "Patio", "Archive"].map((name,i) => ({
+    id:i+1, name, brand:"ring", method:i===2 ? "files" : "ringLive", count:0,
+  }))
+  const jobs = {}
+  let shown, pulse
+  const picture = new Promise(resolve => { shown = resolve })
+  const heartbeat = new Promise(resolve => { pulse = resolve })
+  const started = [], left = []
+  await page.route(origin + "/api/home", route => route.fulfill({json:{
+    cameras,jobs,storage:{state:"ready",available:5e9,limit:1e10},destination:{choices:1},now:Date.now(),
+  }}))
+  await page.route(origin + "/api/cameras/**", async route => {
+    const req = route.request()
+    const [, , , id, path] = new URL(req.url()).pathname.split("/")
+    if (req.method() !== "POST") {
+      errors.push(path)
+      return route.abort()
+    }
+    const data = req.postDataJSON()
+    if (path === "view") {
+      if (data.output !== "still" || data.after) return route.fulfill({status:204})
+      pulse(data)
+      await picture
+      return route.fulfill({headers:{"x-part":"1"},contentType:"image/svg+xml",body:'<svg width="20" height="10" xmlns="http://www.w3.org/2000/svg"><rect width="20" height="10"/></svg>' })
+    }
+    if (path === "start") {
+      started.push(data)
+      jobs[id] = {session:+id+10,phase:id==="1"?"recording":"viewing",watch:id!=="1",seconds:600,saved:0,groups:1,live:true}
+      return route.fulfill({json:jobs[id]})
+    }
+    if (path === "stop") {
+      left.push(data)
+      return route.fulfill({status:202})
+    }
+    errors.push(path)
+    return route.abort()
+  })
+  await page.reload()
+  const incoming = page.waitForRequest(origin+"/api/cameras/1/view")
+  await page.getByRole("button", {name:"Live view",exact:true}).first().tap()
+  await incoming
+  const panel = page.getByRole("dialog")
+  assert(await panel.locator("#still").isHidden())
+  assert.equal(await panel.locator("#liveStatus.active").count(),0)
+  shown()
+  await panel.locator("#still").waitFor()
+  assert.equal(await panel.locator("#still").evaluate(i=>i.naturalWidth),20)
+  assert.deepEqual(await heartbeat,{session:11,viewer:started[0].viewer,after:0,output:"still"})
+  const choose = panel.getByRole("combobox",{name:"Switch camera"})
+  assert.deepEqual(await choose.locator("option").allTextContents(),["Garden","Patio"])
+  const released = page.waitForResponse(origin+"/api/cameras/1/stop")
+  await choose.selectOption("2")
+  await released
+  assert.equal(await choose.inputValue(),"2")
+  assert.equal(started.length,2)
+  const exited = page.waitForResponse(origin+"/api/cameras/2/stop")
+  await panel.getByRole("button",{name:"End view"}).tap()
+  await exited
+  assert.deepEqual(left,[{session:11,viewer:started[0].viewer},{session:12,viewer:started[1].viewer}])
+  assert.deepEqual(errors,[])
 })

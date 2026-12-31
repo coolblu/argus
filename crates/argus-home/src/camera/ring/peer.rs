@@ -1,11 +1,11 @@
 use super::super::{Fault, Result, STREAM};
-use crate::observe;
+use crate::{camera::audio::Anchor, observe};
 use std::{net::SocketAddr, time::Instant};
 use str0m::{
     Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError,
     change::{SdpAnswer, SdpPendingOffer},
     crypto::{CryptoError, DtlsError, dtls::DtlsVersion},
-    media::{Direction, MediaKind, MediaTime, Mid},
+    media::{Direction, MediaKind, Mid},
     net::{Protocol, Receive, Transmit},
 };
 
@@ -66,12 +66,14 @@ pub(super) struct Peer {
     rtc: Box<Rtc>,
     local: SocketAddr,
     mid: Mid,
+    audio: Mid,
+    duplex: bool,
     pending: Option<SdpPendingOffer>,
     remote: Vec<SocketAddr>,
 }
 
-pub(super) struct VideoPacket {
-    pub(super) time: MediaTime,
+pub(super) struct Packet {
+    pub(super) stamp: Anchor,
     pub(super) data: std::sync::Arc<[u8]>,
     pub(super) contiguous: bool,
 }
@@ -79,7 +81,8 @@ pub(super) struct VideoPacket {
 pub(super) enum Next {
     Send(Transmit),
     Wait(Instant),
-    Video(VideoPacket),
+    Video(Packet),
+    Audio(Packet),
 }
 
 pub(super) fn endpoint(address: SocketAddr) -> bool {
@@ -129,16 +132,26 @@ fn connection(local: SocketAddr, now: Instant, config: RtcConfig) -> Result<Rtc>
 }
 
 impl Peer {
+    #[cfg(test)]
     pub(super) fn offer(
         local: SocketAddr,
         mapped: Option<SocketAddr>,
         now: Instant,
     ) -> Result<(Self, String)> {
+        Self::negotiate(local, mapped, now, false)
+    }
+
+    pub(super) fn negotiate(
+        local: SocketAddr,
+        mapped: Option<SocketAddr>,
+        now: Instant,
+        duplex: bool,
+    ) -> Result<(Self, String)> {
         #[cfg(feature = "ring-openssl")]
         let config = system_tls();
         #[cfg(not(feature = "ring-openssl"))]
         let config = portable(DtlsVersion::Auto);
-        Self::offer_with(local, mapped, now, config)
+        Self::offer_with(local, mapped, now, config, duplex)
     }
 
     fn offer_with(
@@ -146,6 +159,7 @@ impl Peer {
         mapped: Option<SocketAddr>,
         now: Instant,
         config: RtcConfig,
+        duplex: bool,
     ) -> Result<(Self, String)> {
         let mut rtc = connection(local, now, config)?;
         if let Some(public) = mapped.filter(|v| *v != local && endpoint(*v)) {
@@ -154,13 +168,20 @@ impl Peer {
             rtc.add_local_candidate(candidate).ok_or(STREAM)?;
         }
         let mut change = rtc.sdp_api();
-        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+        let direction = if duplex {
+            Direction::SendRecv
+        } else {
+            Direction::RecvOnly
+        };
+        let audio = change.add_media(MediaKind::Audio, direction, None, None, None);
         let mid = change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
         let (offer, pending) = change.apply().ok_or(STREAM)?;
         Ok((
             Self {
                 rtc: Box::new(rtc),
                 mid,
+                audio,
+                duplex,
                 pending: Some(pending),
                 local,
                 remote: Vec::new(),
@@ -195,12 +216,16 @@ impl Peer {
     pub(super) fn answer(&mut self, raw: &str) -> Result<()> {
         let mut sdp = String::with_capacity(raw.len());
         let mut candidates = Vec::new();
+        let mut talk = false;
         for line in raw.lines() {
+            if line.starts_with("m=") {
+                talk = self.duplex && line.starts_with("m=audio ");
+            }
             if line.starts_with("a=candidate:") {
                 candidates.push(line);
                 continue;
             }
-            sdp.push_str(if line == "a=sendrecv" {
+            sdp.push_str(if !talk && line == "a=sendrecv" {
                 "a=sendonly"
             } else {
                 line
@@ -216,6 +241,43 @@ impl Peer {
             self.candidate(line)?;
         }
         Ok(())
+    }
+
+    pub(super) fn request_picture(&mut self) {
+        use str0m::media::KeyframeRequestKind;
+        if let Some(mut writer) = self.rtc.writer(self.mid)
+            && writer.is_request_keyframe_possible(KeyframeRequestKind::Pli)
+            && writer
+                .request_keyframe(None, KeyframeRequestKind::Pli)
+                .is_err()
+        {
+            observe::incident("ring_peer", "refresh", None);
+        }
+    }
+
+    pub(super) fn can_talk(&self) -> bool {
+        self.duplex
+            && self.rtc.is_connected()
+            && self
+                .rtc
+                .media(self.audio)
+                .is_some_and(|m| m.direction() == Direction::SendRecv)
+    }
+
+    pub(super) fn speak(&mut self, now: Instant, millis: u64, packet: Vec<u8>) -> Result<()> {
+        if !self.can_talk() {
+            return Err(Fault("talk_unavailable"));
+        }
+        let writer = self.rtc.writer(self.audio).ok_or(STREAM)?;
+        let pt = writer.payload_params().next().ok_or(STREAM)?.pt();
+        writer
+            .write(
+                pt,
+                now,
+                str0m::media::MediaTime::from_millis(millis),
+                packet,
+            )
+            .map_err(|_| STREAM)
     }
 
     pub(super) fn tick(&mut self, now: Instant) -> Result<()> {
@@ -257,12 +319,35 @@ impl Peer {
                 {
                     return Ok(Next::Send(t));
                 }
-                Output::Event(Event::MediaData(data)) if data.mid == self.mid => {
-                    return Ok(Next::Video(VideoPacket {
-                        time: data.time,
+                Output::Event(Event::MediaData(data))
+                    if data.mid == self.mid || data.mid == self.audio =>
+                {
+                    let video = data.mid == self.mid;
+                    let rate = if video { 90_000 } else { 48_000 };
+                    if data.time.denom() != rate {
+                        return Err(Fault("timing"));
+                    }
+                    let sender = data.last_sender_info.and_then(|info| {
+                        let since = info.ntp_time.duration_since(std::time::UNIX_EPOCH).ok()?;
+                        let base = i128::try_from(since.as_micros()).ok()? * 48 / 1000;
+                        let delta =
+                            i128::from(data.time.numer()) - i128::from(info.rtp_time.numer());
+                        i64::try_from(base + delta * 48_000 / i128::from(rate)).ok()
+                    });
+                    let packet = Packet {
+                        stamp: Anchor {
+                            time: data.time.numer().try_into()?,
+                            arrived: data.network_time,
+                            sender,
+                        },
                         data: data.data,
                         contiguous: data.contiguous,
-                    }));
+                    };
+                    return Ok(if video {
+                        Next::Video(packet)
+                    } else {
+                        Next::Audio(packet)
+                    });
                 }
                 Output::Event(Event::IceConnectionStateChange(
                     IceConnectionState::Disconnected,
@@ -503,6 +588,61 @@ mod tests {
         Ok(sender)
     }
 
+    #[test]
+    fn only_a_duplex_audio_offer_can_deliver_return_audio() -> Result<()> {
+        let local = SocketAddr::from(([192, 168, 2, 7], 5000));
+        let remote = SocketAddr::from(([1, 1, 1, 1], 51000));
+        let mut now = Instant::now();
+        let (mut peer, offer) = Peer::negotiate(local, None, now, true)?;
+        assert_eq!(offer.matches("a=sendrecv").count(), 1);
+        assert_eq!(offer.matches("a=recvonly").count(), 1);
+        let mut sender = negotiate(&mut peer, &offer, remote, now, DtlsVersion::Dtls12, false)?;
+        let mut sent = 0;
+        for step in 0..2000 {
+            loop {
+                match peer.poll()? {
+                    Next::Wait(_) => break,
+                    Next::Send(t) => sender
+                        .handle_input(Input::Receive(
+                            now,
+                            Receive {
+                                proto: Protocol::Udp,
+                                source: local,
+                                destination: remote,
+                                contents: (&*t.contents).try_into().map_err(|_| STREAM)?,
+                            },
+                        ))
+                        .map_err(|_| STREAM)?,
+                    _ => return Err(STREAM),
+                }
+            }
+            loop {
+                match sender.poll_output().map_err(|_| STREAM)? {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(t) => peer.packet(now, remote, &t.contents)?,
+                    Output::Event(Event::MediaData(p)) => {
+                        assert!(sent > 0);
+                        assert_eq!(p.mid, peer.audio);
+                        assert_eq!(p.time.denom(), 48_000);
+                        assert_eq!(p.data.as_ref(), &[0xf8, 0xff, 0xfe]);
+                        return Ok(());
+                    }
+                    Output::Event(_) => {}
+                }
+            }
+            if step % 4 == 0 && sender.is_connected() && peer.can_talk() {
+                peer.speak(now, 20 * sent, vec![0xf8, 0xff, 0xfe])?;
+                sent += 1;
+            }
+            now += Duration::from_millis(5);
+            peer.tick(now)?;
+            sender
+                .handle_input(Input::Timeout(now))
+                .map_err(|_| STREAM)?;
+        }
+        Err(Fault("timeout"))
+    }
+
     fn deliver(
         mapping: Option<SocketAddr>,
         announced: Option<SocketAddr>,
@@ -513,12 +653,50 @@ mod tests {
         let now = Instant::now();
         let (mut peer, offer) =
             if cfg!(feature = "ring-openssl") && matches!(version, DtlsVersion::Dtls13) {
-                Peer::offer_with(local, announced, now, portable(DtlsVersion::Auto))?
+                Peer::offer_with(local, announced, now, portable(DtlsVersion::Auto), false)?
             } else {
                 Peer::offer(local, announced, now)?
             };
         let sender = negotiate(&mut peer, &offer, remote, now, version, mapping.is_some())?;
         exchange(peer, sender, local, mapping, remote, now, version)
+    }
+
+    fn send_sample(sender: &mut Rtc, peer: &Peer, now: Instant, count: u64) -> Result<()> {
+        let writer = sender.writer(peer.audio).ok_or(STREAM)?;
+        let pt = writer.payload_params().next().ok_or(STREAM)?.pt();
+        writer
+            .write(
+                pt,
+                now,
+                MediaTime::from_millis(100 * count),
+                vec![0xf8, 0xff, 0xfe],
+            )
+            .map_err(|_| STREAM)?;
+        let writer = sender.writer(peer.mid).ok_or(STREAM)?;
+        let pt = writer.payload_params().next().ok_or(STREAM)?.pt();
+        let frame = if count % 2 == 0 {
+            FIRST
+        } else {
+            &[0, 0, 0, 1, 0x41, 0xe1, 0x14, 0xa0]
+        };
+        writer
+            .write(pt, now, MediaTime::from_90khz(9000 * count), frame.to_vec())
+            .map_err(|_| STREAM)?;
+        Ok(())
+    }
+
+    fn check_tracks(movie: &crate::media::Movie) -> Result<()> {
+        assert_eq!(movie.lengths, [9000, 9000]);
+        assert_eq!(movie.format.width, 16);
+        assert_eq!(movie.codecs(), "avc1.42c00a,opus");
+        let saved = crate::media::recorded(&movie.mp4()?.into())?;
+        assert!(saved.sound == movie.sound);
+        let audio = saved.sound.ok_or(STREAM)?;
+        assert_eq!(audio.packets[0].as_ref(), &[0xf8, 0xff, 0xfe]);
+        assert_eq!(audio.ticks(), 9600);
+        assert!(movie.stream()?.windows(4).any(|v| v == b"soun"));
+        assert!(!movie.indexed(0..2)?.windows(4).any(|v| v == b"soun"));
+        Ok(())
     }
 
     fn exchange(
@@ -531,6 +709,7 @@ mod tests {
         version: DtlsVersion,
     ) -> Result<()> {
         let on_wire = mapping.unwrap_or(local);
+        assert!(!peer.can_talk());
         let mut outbound = false;
         let mut count = 0_u64;
         let mut received = 0;
@@ -557,10 +736,10 @@ mod tests {
                             .map_err(|_| STREAM)?;
                     }
                     Next::Video(frame) => {
-                        assert_eq!(frame.time.denom(), 90000);
+                        video.group.audio.video(frame.stamp);
                         let step = video.accept(
                             &frame.data,
-                            frame.time.numer().try_into()?,
+                            frame.stamp.time,
                             frame.contiguous,
                             true,
                             &tx,
@@ -569,8 +748,7 @@ mod tests {
                         if step == Step::Preview {
                             let clip = rx.try_recv().map_err(|_| STREAM)?;
                             clip.waiting.end(None, 0);
-                            assert_eq!(clip.movie.lengths, [9000, 9000]);
-                            assert_eq!(clip.movie.format.width, 16);
+                            check_tracks(&clip.movie)?;
                             assert!(outbound);
                             assert_eq!(received, 3);
                             let expected = match version {
@@ -584,6 +762,9 @@ mod tests {
                             );
                             return Ok(());
                         }
+                    }
+                    Next::Audio(packet) => {
+                        video.group.audio.packet(packet.stamp, &packet.data)?;
                     }
                     Next::Wait(_) => break,
                 }
@@ -600,16 +781,7 @@ mod tests {
                 }
             }
             if sender.is_connected() && count < 8 {
-                let writer = sender.writer(peer.mid).ok_or(STREAM)?;
-                let pt = writer.payload_params().next().ok_or(STREAM)?.pt();
-                let frame = if count % 2 == 0 {
-                    FIRST
-                } else {
-                    &[0, 0, 0, 1, 0x41, 0xe1, 0x14, 0xa0]
-                };
-                writer
-                    .write(pt, now, MediaTime::from_90khz(9000 * count), frame.to_vec())
-                    .map_err(|_| STREAM)?;
+                send_sample(&mut sender, &peer, now, count)?;
                 count += 1;
             }
             now += Duration::from_millis(5);

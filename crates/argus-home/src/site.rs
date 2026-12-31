@@ -201,6 +201,10 @@ async fn guard(
     let path = req.uri().path();
     let fresh = (req.method() == axum::http::Method::POST
         && (path.starts_with("/api/storage/drives")
+            || (path.starts_with("/api/cameras/")
+                && (path.ends_with("/start")
+                    || path.ends_with("/stop")
+                    || path.ends_with("/record")))
             || matches!(path, "/api/ring" | "/api/setup/preview" | "/api/cameras")))
         || (req.method() == axum::http::Method::PATCH && path.starts_with("/api/cameras/"));
     let Some(viewer) = s
@@ -234,6 +238,8 @@ async fn guard(
         p if p.starts_with("/api/poster/") => "poster",
         p if p.starts_with("/api/clips/") => "catalog",
         p if p.starts_with("/api/admin/") => "admin",
+        p if p.ends_with("/view") => "live_wait",
+        p if p.ends_with("/talk") => "talk",
         p if p.starts_with("/api/") => "control",
         _ => "assets",
     };
@@ -269,7 +275,7 @@ async fn guard(
     );
     h.insert(
         "permissions-policy",
-        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+        HeaderValue::from_static("camera=(), microphone=(self), geolocation=()"),
     );
     h.insert("content-security-policy",HeaderValue::from_static("default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; img-src 'self' blob:; manifest-src 'self'; worker-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; connect-src 'self'"));
     res
@@ -412,6 +418,94 @@ async fn remove(State(s): State<App>, Id(id): Id<i64>) -> Result<StatusCode> {
 async fn start(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<Json<camera::State>> {
     let cmd: Capture = parse(&body)?;
     Ok(Json(s.start(id, cmd.seconds, cmd.watch, cmd.viewer)?))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Output {
+    #[default]
+    Stream,
+    Group,
+    Still,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct View {
+    session: i64,
+    viewer: u64,
+    after: u64,
+    #[serde(default)]
+    output: Output,
+}
+
+async fn view(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<Response> {
+    let cmd: View = parse(&body)?;
+    if !matches!(cmd.output, Output::Stream) {
+        let Some(segment) = s.jobs.group(id, cmd.session, cmd.viewer, cmd.after)? else {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        };
+        return Ok(if matches!(cmd.output, Output::Still) {
+            (
+                [
+                    ("content-type", "image/jpeg".to_owned()),
+                    ("x-part", segment.id.to_string()),
+                ],
+                segment.poster,
+            )
+                .into_response()
+        } else {
+            full_group(segment)
+        });
+    }
+    let Some((part, talk)) = s.jobs.view(id, cmd.session, cmd.viewer, cmd.after).await? else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    Ok((
+        [
+            ("content-type", "video/mp4".to_owned()),
+            ("x-codec", part.codec),
+            ("x-part", part.sequence.to_string()),
+            ("x-sync", u8::from(part.independent).to_string()),
+            ("x-audio", u8::from(part.sound).to_string()),
+            ("x-talk", talk.to_owned()),
+        ],
+        part.bytes,
+    )
+        .into_response())
+}
+
+async fn talk(
+    State(s): State<App>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Id(id): Id<i64>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode> {
+    let speech: camera::talk::Speech = parse(&body)?;
+    if speech.begins()
+        && s.access
+            .viewer(peer, &headers, &axum::http::Method::POST, true)
+            .await
+            .is_none()
+    {
+        return Ok(StatusCode::FORBIDDEN);
+    }
+    s.jobs.talk(id, speech)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn save_view(
+    State(s): State<App>,
+    Id(id): Id<i64>,
+    body: Bytes,
+) -> Result<Json<camera::State>> {
+    let cmd: Stop = parse(&body)?;
+    Ok(Json(s.save_view(
+        id,
+        cmd.session,
+        cmd.viewer.ok_or(Fault("input"))?,
+    )?))
 }
 
 async fn stop(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<StatusCode> {
@@ -598,18 +692,19 @@ async fn recent(State(s): State<App>, Id((id, after)): Id<(i64, i64)>) -> Result
     let Some(seg) = s.jobs.recent(id)?.filter(|seg| seg.id > after) else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    Ok((
+    Ok(full_group(seg))
+}
+
+fn full_group(seg: camera::Segment) -> Response {
+    (
         [
-            (header::CONTENT_TYPE, "video/mp4".to_owned()),
-            ("x-codec".parse().map_err(|_| Fault("codec"))?, seg.codec),
-            (
-                "x-part".parse().map_err(|_| Fault("codec"))?,
-                seg.id.to_string(),
-            ),
+            ("content-type", "video/mp4".to_owned()),
+            ("x-codec", seg.codec),
+            ("x-part", seg.id.to_string()),
         ],
         seg.bytes,
     )
-        .into_response())
+        .into_response()
 }
 
 pub(super) fn routes(service: App) -> Router {
@@ -622,6 +717,9 @@ pub(super) fn routes(service: App) -> Router {
         .route("/home.css", get(delivery::style))
         .route("/appearance.js", get(delivery::appearance))
         .route("/home.js", get(delivery::script))
+        .route("/live.js", get(delivery::live))
+        .route("/talk.js", get(delivery::talk))
+        .route("/pcm.js", get(delivery::pcm))
         .route("/health.js", get(delivery::health))
         .route("/devices.js", get(delivery::equipment))
         .route("/text.js", get(delivery::text))
@@ -656,6 +754,12 @@ pub(super) fn routes(service: App) -> Router {
         .route("/api/cameras/{id}", patch(change).delete(remove))
         .route("/api/cameras/{id}/start", post(start))
         .route("/api/cameras/{id}/stop", post(stop))
+        .route("/api/cameras/{id}/view", post(view))
+        .route(
+            "/api/cameras/{id}/talk",
+            post(talk).layer(DefaultBodyLimit::max(14_336)),
+        )
+        .route("/api/cameras/{id}/record", post(save_view))
         .route("/api/cameras/{id}/import", post(upload))
         .route("/api/cameras/{id}/image", get(image))
         .route("/api/cameras/{id}/live/{after}", get(recent))

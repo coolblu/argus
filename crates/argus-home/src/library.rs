@@ -488,6 +488,7 @@ impl Library {
         let first = parts.first().ok_or(Fault("missing"))?;
         let mut frames = Vec::new();
         let mut profile = None;
+        let mut sound: Option<media::sound::Sound> = None;
         let mut ticks = 0_i64;
         let mut lengths = Vec::new();
         for item in parts {
@@ -515,6 +516,12 @@ impl Library {
             {
                 return Err(Fault("changed"));
             }
+            if !frames.is_empty() && sound.is_some() != parsed.sound.is_some() {
+                return Err(Fault("changed_profile"));
+            }
+            if let Some(audio) = parsed.sound.take() {
+                sound.get_or_insert_default().append(audio)?;
+            }
             let origin = parsed.frames[0].time;
             for frame in &mut parsed.frames {
                 frame.time = frame.time - origin + ticks;
@@ -523,14 +530,16 @@ impl Library {
             frames.extend(parsed.frames);
             lengths.extend(parsed.lengths);
         }
-        let movie = Movie::new(profile.ok_or(Fault("missing"))?, frames, 90_000, lengths)?;
+        let mut movie = Movie::new(profile.ok_or(Fault("missing"))?, frames, 90_000, lengths)?;
+        movie.sound = sound;
         let data = axum::body::Bytes::from(movie.mp4()?);
-        let copy = media::parse(&data)?;
+        let copy = media::recorded(&data)?;
         if copy.duration() != movie.duration()
             || copy.frames.len() != movie.frames.len()
             || copy.scale != movie.scale
             || copy.lengths != movie.lengths
             || copy.format != movie.format
+            || copy.sound != movie.sound
             || copy
                 .frames
                 .iter()
@@ -693,7 +702,7 @@ impl Library {
 
     pub(super) fn confirmed(&self, id: i64) -> Result<(u8, Movie)> {
         let (info, data) = self.verified_file(id, false)?;
-        let movie = media::parse(&data)?;
+        let movie = media::recorded(&data)?;
         if movie.duration() != info.duration
             || movie.frames.len() as u64 != info.frames
             || movie.format.width != info.width

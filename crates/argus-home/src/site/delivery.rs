@@ -32,6 +32,9 @@ asset!(
     "text/javascript; charset=utf-8"
 );
 asset!(script, "home/home.js", "text/javascript; charset=utf-8");
+asset!(live, "home/live.js", "text/javascript; charset=utf-8");
+asset!(talk, "home/talk.js", "text/javascript; charset=utf-8");
+asset!(pcm, "home/pcm.js", "text/javascript; charset=utf-8");
 asset!(health, "home/health.js", "text/javascript; charset=utf-8");
 asset!(
     equipment,

@@ -1,4 +1,7 @@
+mod audio;
+mod live;
 pub(super) mod ring;
+pub(super) mod talk;
 
 use crate::{
     fault::{Fault, Result},
@@ -18,10 +21,10 @@ use retina::{
 };
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::IpAddr,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout};
@@ -185,12 +188,17 @@ async fn connect(
 }
 
 struct Pending {
+    interrupted: bool,
+    began: Instant,
     movie: Movie,
     waiting: observe::Watch,
 }
 
 #[derive(Default)]
 struct Group {
+    interrupted: bool,
+    began: Option<Instant>,
+    audio: audio::Audio,
     format: Option<Format>,
     frames: Vec<Frame>,
     bytes: usize,
@@ -198,6 +206,14 @@ struct Group {
 }
 
 impl Group {
+    fn loss(&mut self) -> Fault {
+        *self = Self {
+            interrupted: true,
+            ..Self::default()
+        };
+        Fault("loss")
+    }
+
     fn finish(&mut self, tx: &mpsc::Sender<Pending>, boundary: Option<i64>) -> Result<()> {
         if self.frames.is_empty() {
             return Ok(());
@@ -230,19 +246,24 @@ impl Group {
             .iter()
             .any(|&d| d > 90_000 || d > typical.saturating_mul(4))
         {
-            return Err(Fault("loss"));
+            return Err(self.loss());
         }
         if boundary.is_none() {
             lengths.push(typical);
         }
-        let movie = Movie::new(
+        self.hint = Some(i64::from(typical));
+        let start = self.frames[0].time;
+        let mut movie = Movie::new(
             self.format.take().ok_or(STREAM)?,
             std::mem::take(&mut self.frames),
             90_000,
             lengths,
         )?;
+        movie.sound = self.audio.take(start, movie.duration())?;
         self.bytes = 0;
         tx.try_send(Pending {
+            interrupted: std::mem::take(&mut self.interrupted),
+            began: self.began.take().ok_or(INTERRUPTED)?,
             movie,
             waiting: observe::start("queue_wait"),
         })
@@ -258,7 +279,7 @@ impl Group {
 
     fn accept(&mut self, media: &Demuxed, f: VideoFrame, tx: &mpsc::Sender<Pending>) -> Result<()> {
         if f.loss() != 0 {
-            return Err(Fault("loss"));
+            return Err(self.loss());
         }
         let key = f.is_random_access_point();
         if key {
@@ -287,6 +308,7 @@ impl Group {
         if data.len() > MAX_FRAME || self.bytes > 60 * 1024 * 1024 || self.frames.len() >= 1800 {
             return Err(Fault("size"));
         }
+        self.began.get_or_insert_with(Instant::now);
         self.frames.push(Frame { time, key, data });
         Ok(())
     }
@@ -299,6 +321,7 @@ async fn receive(
     mut stop: watch::Receiver<bool>,
     tx: mpsc::Sender<Pending>,
     preview: bool,
+    feed: Option<live::Feed>,
 ) -> Result<()> {
     if raw.starts_with("ring:") {
         return Box::pin(service.ring.receive(
@@ -307,6 +330,7 @@ async fn receive(
             stop,
             tx,
             preview,
+            feed,
         ))
         .await;
     }
@@ -373,7 +397,17 @@ async fn receive(
 pub(super) async fn sample(service: &Service, raw: &str) -> Result<(Movie, bool)> {
     let (_guard, stop) = watch::channel(false);
     let (tx, mut rx) = mpsc::channel(1);
-    let ended = match receive(service, raw, Some(Duration::from_secs(18)), stop, tx, true).await {
+    let ended = match receive(
+        service,
+        raw,
+        Some(Duration::from_secs(18)),
+        stop,
+        tx,
+        true,
+        None,
+    )
+    .await
+    {
         Ok(()) => false,
         Err(Fault("stream" | "timeout")) if !rx.is_empty() => true,
         Err(error) => return Err(error),
@@ -383,7 +417,7 @@ pub(super) async fn sample(service: &Service, raw: &str) -> Result<(Movie, bool)
     Ok((group.movie, ended))
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub(super) struct State {
     session: i64,
     phase: &'static str,
@@ -394,9 +428,14 @@ pub(super) struct State {
     groups: i64,
     interruptions: usize,
     duration: u64,
+    recorded: u64,
     last: Option<i64>,
     error: Option<&'static str>,
     retry_after: u64,
+    audio: bool,
+    live: bool,
+    #[serde(skip)]
+    audio_bytes: u64,
     #[serde(skip)]
     last_group_ms: Option<u64>,
     #[serde(skip)]
@@ -413,7 +452,52 @@ struct Job {
     state: State,
     cancel: Option<watch::Sender<bool>>,
     recent: Option<Segment>,
-    viewers: HashSet<u64>,
+    viewers: HashMap<u64, Instant>,
+    feed: Option<live::Feed>,
+    save_from: Option<Instant>,
+}
+
+impl Job {
+    fn join(&mut self, handle: u64) -> Result<State> {
+        if self.feed.is_some() {
+            self.sweep(Instant::now());
+        }
+        if self.state.phase == "stopping" || (self.state.watch && self.viewers.is_empty()) {
+            return Err(Fault("recording"));
+        }
+        if self.state.watch || self.feed.is_some() {
+            if self.viewers.len() >= 32 && !self.viewers.contains_key(&handle) {
+                return Err(Fault("busy"));
+            }
+            self.viewers.insert(handle, Instant::now());
+        }
+        Ok(self.state.clone())
+    }
+
+    fn viewer(&mut self, session: i64, handle: u64) -> Result<&live::Feed> {
+        let now = Instant::now();
+        self.sweep(now);
+        if self.state.session != session || self.cancel.is_none() || self.state.phase == "stopping"
+        {
+            return Err(Fault("changed"));
+        }
+        let feed = self.feed.as_ref().ok_or(Fault("changed"))?;
+        let seen = self.viewers.get_mut(&handle).ok_or(Fault("changed"))?;
+        *seen = now;
+        Ok(feed)
+    }
+
+    fn sweep(&mut self, now: Instant) {
+        self.viewers
+            .retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(25));
+        if self.state.watch
+            && self.viewers.is_empty()
+            && let Some(cancel) = &self.cancel
+        {
+            self.state.phase = "stopping";
+            cancel.send_replace(true);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -428,6 +512,53 @@ pub(super) struct Segment {
 pub(super) struct Jobs(Mutex<HashMap<i64, Job>>);
 
 impl Jobs {
+    pub(super) fn talk(&self, id: i64, speech: talk::Speech) -> Result<()> {
+        self.guard()?
+            .get_mut(&id)
+            .ok_or(Fault("changed"))?
+            .viewer(speech.session, speech.viewer)?
+            .speaker()?
+            .apply(speech, Instant::now())
+    }
+
+    pub(super) async fn view(
+        &self,
+        id: i64,
+        session: i64,
+        viewer: u64,
+        after: u64,
+    ) -> Result<Option<(live::Part, &'static str)>> {
+        let feed = self
+            .guard()?
+            .get_mut(&id)
+            .ok_or(Fault("changed"))?
+            .viewer(session, viewer)?
+            .clone();
+        let Some(part) = feed.read(after).await else {
+            return Ok(None);
+        };
+        let speaker = self
+            .guard()?
+            .get_mut(&id)
+            .ok_or(Fault("changed"))?
+            .viewer(session, viewer)?
+            .speaker()?
+            .status(viewer, Instant::now());
+        Ok(Some((part, speaker)))
+    }
+
+    async fn expire(&self, id: i64, session: i64) {
+        loop {
+            sleep(Duration::from_secs(5)).await;
+            let Ok(mut jobs) = self.guard() else { break };
+            let Some(job) = jobs.get_mut(&id) else { break };
+            if job.state.session != session || job.cancel.is_none() {
+                break;
+            }
+            job.sweep(Instant::now());
+        }
+    }
+
     fn guard(&self) -> Result<MutexGuard<'_, HashMap<i64, Job>>> {
         self.0.lock().map_err(|_| INTERRUPTED)
     }
@@ -490,7 +621,7 @@ impl Jobs {
                 serde_json::json!({
                     "camera": id, "state": s.phase, "session": s.session,
                     "started_ms": s.began, "last_group_ms": s.last_group_ms,
-                    "frames": s.frames, "video_bytes": s.received_bytes,
+                    "frames": s.frames, "video_bytes": s.received_bytes, "audio_bytes": s.audio_bytes,
                     "queue_peak": s.queue_peak, "groups": s.groups,
                     "interruptions": s.interruptions, "error": s.error,
                     "verification_us": s.verify_us, "watch": s.watch,
@@ -510,11 +641,55 @@ impl Jobs {
             .collect())
     }
 
+    fn capture_target(&self, id: i64, began: Instant) -> Result<Option<library::Target>> {
+        let jobs = self.guard()?;
+        let job = jobs.get(&id).ok_or(INTERRUPTED)?;
+        if job.state.watch || job.save_from.is_some_and(|at| began < at) {
+            return Ok(None);
+        }
+        Ok(Some(library::Target::Capture(id, job.state.session)))
+    }
+
     pub(super) fn recent(&self, id: i64) -> Result<Option<Segment>> {
-        Ok(self.guard()?.get(&id).and_then(|job| job.recent.clone()))
+        Ok(self
+            .guard()?
+            .get(&id)
+            .filter(|job| !job.state.live)
+            .and_then(|job| job.recent.clone()))
+    }
+
+    pub(super) fn group(
+        &self,
+        id: i64,
+        session: i64,
+        viewer: u64,
+        after: u64,
+    ) -> Result<Option<Segment>> {
+        let mut jobs = self.guard()?;
+        let job = jobs.get_mut(&id).ok_or(Fault("changed"))?;
+        job.viewer(session, viewer)?;
+        Ok(job
+            .recent
+            .as_ref()
+            .filter(|s| u64::try_from(s.id).is_ok_and(|n| n > after))
+            .cloned())
     }
 }
 impl Service {
+    pub(super) fn save_view(&self, id: i64, session: i64, viewer: u64) -> Result<State> {
+        let mut jobs = self.jobs.guard()?;
+        let job = jobs.get_mut(&id).ok_or(Fault("changed"))?;
+        job.viewer(session, viewer)?;
+        if !job.state.watch {
+            return Err(Fault("recording"));
+        }
+        self.library.room(1024 * 1024)?;
+        job.save_from = Some(Instant::now());
+        job.state.watch = false;
+        job.state.phase = "recording";
+        Ok(job.state.clone())
+    }
+
     fn validate_capture(&self, brand: &str, method: &str, raw: &str, setting: &str) -> Result<()> {
         if method == "files" {
             return Err(LINK);
@@ -534,24 +709,13 @@ impl Service {
         watch: bool,
         viewer: Option<u64>,
     ) -> Result<State> {
-        if viewer.is_some() && (!watch || seconds != 30 || viewer == Some(0)) {
+        if viewer == Some(0) || (viewer.is_some() && watch && !matches!(seconds, 30 | 600)) {
             return Err(Fault("input"));
         }
         let mut jobs = self.jobs.guard()?;
         if let Some(existing) = jobs.get_mut(&id).filter(|j| j.cancel.is_some()) {
-            if let Some(handle) = viewer
-                && existing.state.phase != "stopping"
-            {
-                if existing.state.watch {
-                    if existing.viewers.is_empty() {
-                        return Err(Fault("recording"));
-                    }
-                    if existing.viewers.len() >= 32 && !existing.viewers.contains(&handle) {
-                        return Err(Fault("busy"));
-                    }
-                    existing.viewers.insert(handle);
-                }
-                return Ok(existing.state.clone());
+            if watch && let Some(handle) = viewer {
+                return existing.join(handle);
             }
             return Err(Fault("recording"));
         }
@@ -560,7 +724,18 @@ impl Service {
         }
         let (brand, method, raw, setting) = self.library.source(id)?;
         self.validate_capture(&brand, &method, &raw, &setting)?;
-        let limit = duration(&brand, &setting, seconds)?;
+        let live = raw.starts_with("ring:") && method == "ringLive";
+        if live && watch && viewer.is_none() {
+            return Err(Fault("input"));
+        }
+        if !live && viewer.is_some() && (!watch || seconds != 30) {
+            return Err(Fault("input"));
+        }
+        let limit = if live && seconds == 600 {
+            Some(Duration::from_secs(seconds))
+        } else {
+            duration(&brand, &setting, seconds)?
+        };
         let began = library::now();
         if jobs.get(&id).is_some_and(|j| j.state.retry_after > began) {
             return Err(Fault("cooldown"));
@@ -577,19 +752,9 @@ impl Service {
             phase: "connecting",
             began,
             seconds,
-            saved: 0,
             watch,
-            groups: 0,
-            interruptions: 0,
-            duration: 0,
-            last: None,
-            error: None,
-            retry_after: 0,
-            last_group_ms: None,
-            frames: 0,
-            received_bytes: 0,
-            queue_peak: 0,
-            verify_us: 0,
+            live,
+            ..State::default()
         };
         let (cancel, stop) = watch::channel(false);
         jobs.insert(
@@ -598,38 +763,53 @@ impl Service {
                 state: state.clone(),
                 cancel: Some(cancel),
                 recent: None,
-                viewers: viewer.into_iter().collect(),
+                viewers: viewer.into_iter().map(|v| (v, Instant::now())).collect(),
+                feed: live.then(live::Feed::default),
+                save_from: None,
             },
         );
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            let result = service.capture(id, &raw, limit, stop).await;
-            if let Ok(mut jobs) = service.jobs.guard()
-                && let Some(job) = jobs.get_mut(&id)
-            {
-                let stopped = job.cancel.take().is_some_and(|s| *s.borrow());
-                job.state.phase = "finished";
-                job.recent = None;
-                if result.is_err() || (job.state.groups == 0 && !stopped) {
-                    job.state.phase = "error";
-                    let reason = result.err().unwrap_or(Fault("no_video")).0;
-                    observe::incident("capture", reason, Some(id));
-                    job.state.error = Some(reason);
-                    if let Err(e) = service.library.pause(id) {
-                        job.state.error = Some(e.0);
-                    }
-                } else {
-                    job.state.error = None;
-                }
-                if job.state.groups > 0
-                    && (brand == "ring" || (brand == "eufy" && setting != "continuous"))
-                {
-                    job.state.retry_after = library::now() + 120_000;
-                }
-            }
-            service.finished.notify_one();
+            let result = tokio::select! {
+                () = service.jobs.expire(id, session), if live => Err(INTERRUPTED),
+                outcome = service.capture(id, &raw, limit, stop) => outcome,
+            };
+            service.finish_job(
+                id,
+                result,
+                !live && (brand == "ring" || (brand == "eufy" && setting != "continuous")),
+            );
         });
         Ok(state)
+    }
+
+    fn finish_job(&self, id: i64, result: Result<()>, rest: bool) {
+        if let Ok(mut jobs) = self.jobs.guard()
+            && let Some(job) = jobs.get_mut(&id)
+        {
+            let stopped = job.cancel.take().is_some_and(|s| *s.borrow());
+            job.state.phase = "finished";
+            job.recent = None;
+            if let Some(feed) = job.feed.take() {
+                feed.close();
+            }
+            job.viewers.clear();
+            if result.is_err() || (job.state.groups == 0 && !stopped) {
+                job.state.phase = "error";
+                let reason = result.err().unwrap_or(Fault("no_video")).0;
+                observe::incident("capture", reason, Some(id));
+                job.state.error = Some(reason);
+                if let Err(e) = self.library.pause(id) {
+                    job.state.error = Some(e.0);
+                }
+            } else {
+                job.state.error = None;
+            }
+            if job.state.groups > 0 && rest {
+                job.state.retry_after = library::now() + 120_000;
+            }
+        }
+        self.finished.notify_one();
     }
 
     async fn capture(
@@ -691,66 +871,74 @@ impl Service {
         stop: watch::Receiver<bool>,
     ) -> Result<()> {
         let (tx, mut rx) = mpsc::channel(3);
-        let read = receive(self, raw, limit, stop, tx, false);
+        let feed = self.jobs.guard()?.get(&id).ok_or(INTERRUPTED)?.feed.clone();
+        let read = receive(self, raw, limit, stop, tx, false, feed);
         let store = async {
-            let policy = self
-                .jobs
-                .guard()?
-                .get(&id)
-                .ok_or(INTERRUPTED)?
-                .state
-                .clone();
             let mut parts = Vec::new();
             let mut profile = None;
             let (mut size, mut ticks) = (0, 0);
-            while let Some(Pending { movie, waiting }) = rx.recv().await {
+            while let Some(Pending {
+                interrupted,
+                movie,
+                waiting,
+                began: started,
+            }) = rx.recv().await
+            {
                 waiting.end(None, 0);
                 let queued = rx.len() + 1;
                 let len = movie.frames.iter().map(|f| f.data.len()).sum::<usize>();
-                if size + len > 64 * 1024 * 1024
+                let audio_bytes = movie
+                    .sound
+                    .as_ref()
+                    .map_or(0, crate::media::sound::Sound::bytes);
+                let audio = audio_bytes > 0;
+                if interrupted
+                    || size + len + audio_bytes > 64 * 1024 * 1024
                     || ticks + movie.duration() > 120 * 90000
                     || parts.len() >= 300
-                    || profile
-                        .as_ref()
-                        .is_some_and(|format| *format != movie.format)
+                    || profile.as_ref().is_some_and(|(format, has_sound)| {
+                        *format != movie.format || *has_sound != audio
+                    })
                 {
                     self.finish_clip(id, &mut parts).await?;
                     profile = None;
                     size = 0;
                     ticks = 0;
                 }
-                profile.get_or_insert_with(|| movie.format.clone());
-                size += len;
+                profile.get_or_insert_with(|| (movie.format.clone(), audio));
+                size += len + audio_bytes;
                 ticks += movie.duration();
                 let began = std::time::Instant::now();
                 let preview = self.examine(&movie).await?;
                 let verify_us = began.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
                 let packet = Bytes::from(observe::start("live_pack").result(movie.stream())?);
-                let codec = movie.format.mime();
-                let stored = if policy.watch {
-                    None
+                let codec = movie.codecs();
+                let stored = if let Some(target) = self.jobs.capture_target(id, started)? {
+                    Some(self.publish(target, preview.archive(&movie)?).await?)
                 } else {
-                    Some(
-                        self.publish(
-                            library::Target::Capture(id, policy.session),
-                            preview.archive(&movie)?,
-                        )
-                        .await?,
-                    )
+                    None
                 };
                 let mut jobs = self.jobs.guard()?;
                 let job = jobs.get_mut(&id).ok_or(INTERRUPTED)?;
                 if job.state.phase != "stopping" {
-                    job.state.phase = if policy.watch { "viewing" } else { "recording" };
+                    job.state.phase = if job.state.watch {
+                        "viewing"
+                    } else {
+                        "recording"
+                    };
                 }
+                job.state.interruptions += usize::from(interrupted);
                 job.state.groups += 1;
                 job.state.last_group_ms = Some(library::now());
                 job.state.frames += movie.frames.len() as u64;
                 job.state.received_bytes += len as u64;
+                job.state.audio = audio;
+                job.state.audio_bytes += audio_bytes as u64;
                 job.state.verify_us = job.state.verify_us.saturating_add(verify_us);
                 job.state.queue_peak = job.state.queue_peak.max(queued);
                 job.state.duration += movie.duration();
                 if let Some(clip) = stored {
+                    job.state.recorded += movie.duration();
                     job.state.last = Some(clip.id);
                     job.state.saved += 1;
                     parts.push(clip);
@@ -776,13 +964,16 @@ impl Service {
             .filter(|job| job.state.session == expected)
             .ok_or(Fault("changed"))?;
         if let Some(handle) = viewer {
-            if !job.state.watch || !job.viewers.remove(&handle) {
+            if job.viewers.remove(&handle).is_none() {
                 return Err(Fault("changed"));
             }
-            if !job.viewers.is_empty() {
+            if let Some(feed) = &job.feed {
+                feed.speaker()?.leave(handle);
+            }
+            if !job.state.watch || !job.viewers.is_empty() {
                 return Ok(());
             }
-        } else if !job.viewers.is_empty() {
+        } else if job.state.watch && !job.viewers.is_empty() {
             return Err(Fault("changed"));
         }
         if !job.state.watch {
@@ -821,6 +1012,109 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared_view() -> Job {
+        Job {
+            state: State {
+                session: 42,
+                phase: "viewing",
+                watch: true,
+                live: true,
+                ..State::default()
+            },
+            cancel: Some(watch::channel(false).0),
+            recent: None,
+            viewers: HashMap::from([(10, Instant::now())]),
+            feed: Some(live::Feed::default()),
+            save_from: None,
+        }
+    }
+
+    #[test]
+    fn starting_a_recording_excludes_groups_already_in_flight() -> Result<()> {
+        let jobs = Jobs::default();
+        let now = Instant::now();
+        jobs.guard()?.insert(8, shared_view());
+        assert!(jobs.capture_target(8, now)?.is_none());
+        let boundary = now + Duration::from_millis(70);
+        {
+            let mut map = jobs.guard()?;
+            let job = map.get_mut(&8).ok_or(INTERRUPTED)?;
+            job.state.watch = false;
+            job.save_from = Some(boundary);
+        }
+        assert!(jobs.capture_target(8, now)?.is_none());
+        assert!(matches!(
+            jobs.capture_target(8, boundary)?,
+            Some(library::Target::Capture(8, 42))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_media_is_bound_to_the_open_view() -> Result<()> {
+        let jobs = Jobs::default();
+        let mut job = shared_view();
+        job.recent = Some(Segment {
+            id: 3,
+            codec: "avc1".to_owned(),
+            bytes: Bytes::from_static(b"live"),
+            poster: Bytes::from_static(b"still"),
+        });
+        jobs.guard()?.insert(7, job);
+        assert!(jobs.recent(7)?.is_none());
+        assert!(jobs.view(7, 42, 11, 0).await.is_err());
+        assert!(jobs.view(7, 41, 10, 0).await.is_err());
+        assert!(jobs.group(7, 42, 11, 0).is_err());
+        assert!(jobs.group(7, 41, 10, 0).is_err());
+        let got = jobs.group(7, 42, 10, 0)?.ok_or(Fault("missing"))?;
+        assert_eq!(got.poster.as_ref(), b"still");
+        assert_eq!(got.bytes.as_ref(), b"live");
+        assert!(jobs.group(7, 42, 10, 3)?.is_none());
+        jobs.guard()?
+            .get_mut(&7)
+            .ok_or(Fault("missing"))?
+            .viewers
+            .clear();
+        assert!(jobs.group(7, 42, 10, 0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_poll_cannot_rejoin_a_view_after_its_lease() -> Result<()> {
+        let mut job = shared_view();
+        job.join(11)?;
+        job.viewers.insert(
+            10,
+            Instant::now()
+                .checked_sub(Duration::from_secs(26))
+                .ok_or(Fault("timing"))?,
+        );
+        assert!(job.viewer(42, 10).is_err());
+        assert!(job.viewer(43, 11).is_err());
+        assert!(job.viewer(42, 11).is_ok());
+        assert_eq!(job.viewers.len(), 1);
+        job.sweep(Instant::now() + Duration::from_secs(26));
+        assert!(job.cancel.is_some_and(|tx| *tx.borrow()));
+        assert_eq!(job.state.phase, "stopping");
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_and_expiry_do_not_stop_a_shared_recording() -> Result<()> {
+        let mut job = shared_view();
+        job.join(20)?;
+        job.state.watch = false;
+        job.state.phase = "recording";
+        job.sweep(Instant::now() + Duration::from_secs(30));
+        assert!(job.viewers.is_empty());
+        assert_eq!(job.state.phase, "recording");
+        assert!(job.cancel.as_ref().is_some_and(|tx| !*tx.borrow()));
+        job.join(30)?;
+        assert!(job.viewer(42, 30).is_ok());
+        Ok(())
+    }
+
     #[test]
     fn stream_access_requires_a_private_published_source() {
         assert!(!separate_device(std::net::Ipv4Addr::LOCALHOST.into()));

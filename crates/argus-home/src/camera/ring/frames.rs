@@ -4,7 +4,7 @@ const START: &[u8] = &[0, 0, 0, 1];
 
 #[derive(Default)]
 pub(super) struct Video {
-    group: Group,
+    pub(super) group: Group,
     sps: Vec<u8>,
     pps: Vec<u8>,
 }
@@ -83,7 +83,7 @@ impl Video {
     ) -> Result<Step> {
         let started = !self.group.frames.is_empty();
         if !contiguous && started {
-            return Err(Fault("loss"));
+            return Err(self.group.loss());
         }
         let picture = self.picture(data)?;
         if picture.changed && started && picture.key != Some(true) {
@@ -126,6 +126,126 @@ mod tests {
     const NEXT: &[u8] = &[0, 0, 0, 1, 0x41, 0xe1, 0x14, 0xa0];
 
     #[test]
+    fn a_gap_discards_dependent_pictures_until_an_independent_frame() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut video = Video::default();
+        assert_eq!(video.accept(FIRST, 0, true, false, &tx)?, Step::Frame);
+        assert_eq!(
+            video.accept(NEXT, 9000, false, false, &tx),
+            Err(Fault("loss"))
+        );
+        assert_eq!(video.accept(NEXT, 18000, true, false, &tx)?, Step::Waiting);
+        assert_eq!(video.accept(FIRST, 27000, true, false, &tx)?, Step::Frame);
+        assert!(rx.is_empty());
+        assert_eq!(video.accept(NEXT, 36000, true, false, &tx)?, Step::Frame);
+        video.finish(&tx)?;
+        let group = rx.try_recv().map_err(|_| Fault("no_video"))?;
+        group.waiting.end(None, 0);
+        assert_eq!(group.movie.lengths, [9000, 9000]);
+        assert!(group.interrupted);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_time_range_cannot_be_reused_on_the_next_key_frame() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut video = Video::default();
+        assert_eq!(video.accept(FIRST, 0, true, false, &tx)?, Step::Frame);
+        assert_eq!(video.accept(NEXT, 9000, true, false, &tx)?, Step::Frame);
+        assert_eq!(
+            video.accept(FIRST, 135_000, true, false, &tx),
+            Err(Fault("loss"))
+        );
+        assert_eq!(
+            video.accept(NEXT, 144_000, true, false, &tx)?,
+            Step::Waiting
+        );
+        assert!(rx.is_empty());
+        assert_eq!(video.accept(FIRST, 153_000, true, false, &tx)?, Step::Frame);
+        assert_eq!(video.group.frames[0].time, 153_000);
+        assert_eq!(video.accept(NEXT, 162_000, true, false, &tx)?, Step::Frame);
+        assert_eq!(video.accept(FIRST, 171_000, true, false, &tx)?, Step::Frame);
+        let group = rx.try_recv().map_err(|_| Fault("no_video"))?;
+        group.waiting.end(None, 0);
+        assert!(group.interrupted);
+        assert_eq!(group.movie.frames[0].time, 0);
+        assert_eq!(group.movie.frames[1].time, 9000);
+        assert_eq!(group.movie.lengths, [9000, 9000]);
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn stored_fragments_keep_their_sound_after_consolidation_and_restart() -> Result<()> {
+        use crate::{
+            camera::audio::Anchor,
+            library::{Library, Target},
+            verify::Preview,
+        };
+        use std::{fs, time::Instant};
+        let root = std::env::temp_dir().join(super::super::random_id()?);
+        fs::create_dir(&root)?;
+        let merged;
+        {
+            let library = Library::open(&root, true)?;
+            let id = library.add("Door", "ring", "ringLive", "ring:fixture", "", None)?;
+            let session = library.session(id, false)?;
+            let mut parts = Vec::new();
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut video = Video::default();
+            let now = Instant::now();
+            let stamp = |time| Anchor {
+                time,
+                arrived: now,
+                sender: None,
+            };
+            video.group.audio.video(stamp(0));
+            assert_eq!(video.accept(FIRST, 0, true, false, &tx)?, Step::Frame);
+            for n in 0..3 {
+                for i in 0..10 {
+                    let packet = u8::try_from(n * 10 + i)?;
+                    video
+                        .group
+                        .audio
+                        .packet(stamp(i64::from(packet) * 960), &[0xf8, packet])?;
+                }
+                assert_eq!(
+                    video.accept(NEXT, n * 18000 + 9000, true, false, &tx)?,
+                    Step::Frame
+                );
+                assert_eq!(
+                    video.accept(FIRST, (n + 1) * 18000, true, false, &tx)?,
+                    Step::Frame
+                );
+                let group = rx.try_recv().map_err(|_| Fault("no_video"))?;
+                group.waiting.end(None, 0);
+                let preview = Preview {
+                    poster: b"thumbnail".as_slice().into(),
+                    depth: 8,
+                };
+                let checked = preview.archive(&group.movie)?;
+                parts.push(library.store(Target::Capture(id, session), &checked, &[])?);
+            }
+            merged = library.consolidate(&parts)?.id;
+            assert_eq!(library.list()?.0[0].count, 1);
+        }
+        {
+            let library = Library::open(&root, true)?;
+            let (_, movie) = library.confirmed(merged)?;
+            assert_eq!(movie.duration(), 54_000);
+            assert_eq!(movie.frames.len(), 6);
+            let audio = movie.sound.ok_or(Fault("missing"))?;
+            assert_eq!(audio.ticks(), 28_800);
+            assert_eq!(audio.packets.len(), 30);
+            for (n, packet) in audio.packets.iter().enumerate() {
+                assert_eq!(packet.as_ref(), &[0xf8, u8::try_from(n)?]);
+            }
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn preview_begins_at_idr_and_preserves_capture_times() -> Result<()> {
         let (tx, mut rx) = mpsc::channel(1);
         let mut video = Video::default();
@@ -166,8 +286,9 @@ mod tests {
             video.accept(NEXT, 18000, false, false, &tx),
             Err(Fault("loss"))
         );
+        assert_eq!(video.accept(FIRST, 27000, true, false, &tx)?, Step::Frame);
         assert_eq!(
-            video.accept(&[0, 0, 0, 1, 0x68, 3], 18000, true, false, &tx),
+            video.accept(&[0, 0, 0, 1, 0x68, 3], 36000, true, false, &tx),
             Err(Fault("changed_profile"))
         );
         assert!(rx.is_empty());
