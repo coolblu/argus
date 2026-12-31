@@ -446,7 +446,7 @@ impl Connection {
     }
 }
 
-use super::{Pending, STREAM, mpsc};
+use super::{Pending, mpsc};
 use crate::observe;
 use frames::{Step, Video};
 use signal::Call;
@@ -515,7 +515,7 @@ async fn stream(
                 timeout_at(deadline, call.udp.send_to(&t.contents, t.destination))
                     .await
                     .map_err(|_| Fault("timeout"))?
-                    .map_err(|_| STREAM)?;
+                    .map_err(|_| peer::failure("send"))?;
             }
             peer::Next::Video(frame) => {
                 if frame.time.denom() != 90000 {

@@ -1,11 +1,30 @@
-use super::super::{Result, STREAM};
+use super::super::{Fault, Result, STREAM};
+use crate::observe;
 use std::{net::SocketAddr, time::Instant};
 use str0m::{
-    Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig,
+    Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError,
     change::{SdpAnswer, SdpPendingOffer},
     media::{Direction, MediaKind, MediaTime, Mid},
     net::{Protocol, Receive, Transmit},
 };
+
+pub(super) fn failure(code: &'static str) -> Fault {
+    observe::incident("ring_peer", code, None);
+    STREAM
+}
+
+fn transport(error: &RtcError) -> Fault {
+    failure(match error {
+        RtcError::RemoteSdp(_) | RtcError::Sdp(_) => "description",
+        RtcError::Dtls(_) => "dtls",
+        RtcError::Ice(_) => "ice",
+        RtcError::Packet(..) => "packet",
+        RtcError::Rtp(_) => "rtp",
+        RtcError::Io(_) | RtcError::Net(_) => "network",
+        RtcError::UnknownPt(_) | RtcError::UnknownRid(_) => "track",
+        _ => "rtc",
+    })
+}
 
 pub(super) struct Peer {
     rtc: Box<Rtc>,
@@ -103,7 +122,7 @@ impl Peer {
             return Ok(());
         }
         if self.remote.len() >= 32 {
-            return Err(STREAM);
+            return Err(failure("candidate_limit"));
         }
         self.remote.push(address);
         self.rtc.add_remote_candidate(candidate);
@@ -139,7 +158,7 @@ impl Peer {
     pub(super) fn tick(&mut self, now: Instant) -> Result<()> {
         self.rtc
             .handle_input(Input::Timeout(now))
-            .map_err(|_| STREAM)
+            .map_err(|error| transport(&error))
     }
 
     pub(super) fn packet(&mut self, now: Instant, source: SocketAddr, packet: &[u8]) -> Result<()> {
@@ -159,14 +178,16 @@ impl Peer {
             },
         );
         if self.rtc.accepts(&input) {
-            self.rtc.handle_input(input).map_err(|_| STREAM)?;
+            self.rtc
+                .handle_input(input)
+                .map_err(|error| transport(&error))?;
         }
         Ok(())
     }
 
     pub(super) fn poll(&mut self) -> Result<Next> {
         while self.rtc.is_alive() {
-            match self.rtc.poll_output().map_err(|_| STREAM)? {
+            match self.rtc.poll_output().map_err(|error| transport(&error))? {
                 Output::Timeout(t) => return Ok(Next::Wait(t)),
                 Output::Transmit(t)
                     if t.proto == Protocol::Udp && self.remote.contains(&t.destination) =>
@@ -182,11 +203,11 @@ impl Peer {
                 }
                 Output::Event(Event::IceConnectionStateChange(
                     IceConnectionState::Disconnected,
-                )) => return Err(STREAM),
+                )) => return Err(failure("disconnected")),
                 _ => {}
             }
         }
-        Err(STREAM)
+        Err(failure("closed"))
     }
 }
 
@@ -239,6 +260,19 @@ mod tests {
                     .contains("typ srflx")
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_peer_reports_the_failed_transport_without_changing_the_client_error() -> Result<()>
+    {
+        let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
+        peer.rtc.disconnect();
+        assert!(matches!(peer.poll(), Err(STREAM)));
+        assert!(
+            crate::observe::saw_incident("ring_peer", "closed"),
+            "Missing transport diagnostic"
+        );
         Ok(())
     }
 

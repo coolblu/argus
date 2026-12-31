@@ -285,7 +285,7 @@ impl Call {
             ()=tokio::time::sleep_until(wake.into())=>return self.peer.tick(Instant::now()),
             _=ping.tick()=>return self.ping().await,
             incoming=self.udp.recv_from(buf)=>{
-                let (n,source)=incoming.map_err(|_|STREAM)?;
+                let (n,source)=incoming.map_err(|_|super::peer::failure("receive"))?;
                 return self.peer.packet(Instant::now(),source,&buf[..n]);
             },
             incoming=self.socket.next()=>incoming.ok_or_else(||signal_error("end"))?.map_err(|_|signal_error("read"))?,

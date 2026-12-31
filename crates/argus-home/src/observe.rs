@@ -121,6 +121,14 @@ pub(super) fn incident(stage: &'static str, code: &'static str, camera: Option<i
     book().issue(stage, code, camera, now());
 }
 
+#[cfg(test)]
+pub(super) fn saw_incident(stage: &str, code: &str) -> bool {
+    book()
+        .issues
+        .iter()
+        .any(|item| item.stage == stage && item.code == code)
+}
+
 pub(super) struct Watch {
     stage: &'static str,
     began: Instant,
