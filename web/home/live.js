@@ -185,7 +185,7 @@ async function follow({url,session,viewer,direct,signal,video,playing,tracks,sta
       }
     }
     after = next
-    tracks(r.headers.get("x-audio") === "1" || (!direct && codec.includes(",")),r.headers.get("x-talk"))
+    tracks(codec.includes(","),r.headers.get("x-talk"),direct ? r.headers.get("x-audio") === "1" : undefined)
   }
   while (!signal.aborted) {
     try {
@@ -267,7 +267,7 @@ export function attachViewer(opts) {
   const sound = find("listen"), talk = find("talk"), record = find("liveRecord"), end = find("leave")
   const pip = find("pip"), expand = find("expand"), warning = find("liveError")
   let job, received = 0, first = 0, latest = -1, view = "waiting", speaking = "idle"
-  let audio = false, talkState = "off", supported, feedback = "", timer, fallback = false
+  let audioTrack = false, lastAudio = 0, talkState = "off", supported, feedback = "", timer, fallback = false
   let slower = false, frameAt = 0, videoTime = 0, frameRequest
   const playback = new AbortController()
   const on = () => job && job.phase !== "finished" && job.phase !== "error"
@@ -333,7 +333,7 @@ export function attachViewer(opts) {
   }
   video.onvolumechange = muted
   sound.onclick = () => {
-    if (video.muted && !audio) return message(t.noLiveAudio)
+    if (video.muted && !audioTrack) return message(t.noLiveAudio)
     video.muted = !video.muted
     muted()
     if (!video.muted) playing()
@@ -389,9 +389,10 @@ export function attachViewer(opts) {
   const returned = () => { if (document.hidden && !pictureInPicture()) leave() }
   video.addEventListener("leavepictureinpicture",returned,{signal})
   video.addEventListener("webkitpresentationmodechanged",returned,{signal})
-  function tracks(present,available) {
+  function tracks(hasAudio,available,present = hasAudio) {
     received = performance.now()
-    audio = present
+    audioTrack = hasAudio
+    if (present) lastAudio = received
     talkState = available || "off"
     if (talkState !== "ready" && speaking !== "idle") mic?.stop()
     if (view === "retry" && first && !video.paused) view = "playing"
@@ -407,6 +408,7 @@ export function attachViewer(opts) {
     const stalled = first && now - Math.min(received,frameAt) > (direct && !slower ? 2200 : 8000)
     const ready = running && first && !stopping && !fallback && !stalled && !video.paused && view === "playing"
     const saving = running && !job.watch
+    const quiet = direct && ready && (saving || !video.muted) && now - Math.max(first,lastAudio) > 2200
     const retry = view === "retry" || stalled
     if (!ready && speaking !== "idle") mic?.stop()
     const status = !running ? (job.saved ? t.stopDone : t.liveEnded)
@@ -424,7 +426,7 @@ export function attachViewer(opts) {
     warning.hidden = !job.error
     if (job.error) warning.textContent = job.saved && job.error === "stream" ? t.stoppedPartial : error(Error(job.error))
     const note = feedback || (speaking === "pending" ? t.sending : speaking === "speaking" ? t.talkLoud :
-      fallback && running ? still.hidden ? t.unavailableLive : t.livePost : saving && direct && ready && !audio ? t.noLiveAudio :
+      fallback && running ? still.hidden ? t.unavailableLive : t.livePost : quiet ? t.noLiveAudio :
       saving ? t.liveSaving : job.interruptions && running ? t.recovered : "")
     if (hint.textContent !== note) hint.textContent = note
     hint.classList.toggle("talking",speaking === "speaking")

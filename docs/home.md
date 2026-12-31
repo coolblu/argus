@@ -168,7 +168,8 @@ download it. Check permissions and inform people who may be recorded.
   device. Full screen and picture in picture depend on the browser.
   Use the camera name to switch between available live cameras.
 - The live player holds a short buffer for late packets. A gap in incoming
-  sound keeps the picture playing. You can still mute during that gap.
+  sound keeps the picture playing. The Sound button stays responsive
+  during gaps and applies your choice as soon as camera audio returns.
   After missing video, the player resumes at a complete key frame. A
   recording keeps verified footage on each side as separate clips.
   It tries short fragments first. If the browser cannot play

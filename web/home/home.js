@@ -1592,7 +1592,7 @@ function playClip(c) {
   const url = `/api/media/${c.id}`
   const quality = `${c.width} × ${c.height} · ${c.codec === "h264" ? "H.264" : "HEVC"} · ${c.depth}-bit · ${size(c.bytes)}`
   dialog(name, `<div class="screen">
-      <video id="movie" controls autoplay playsinline preload="metadata" poster="/api/poster/${c.id}"></video>
+      <video id="movie" controls playsinline preload="metadata" poster="/api/poster/${c.id}"></video>
     </div><p id="format" class="warning" hidden>${t.unsupported}</p>
     <h3>${t.saved} ${stamp(c.saved)}</h3><small>${quality} · ${elapsed(c.duration)}</small>
     <div class="foot spread">
@@ -1623,6 +1623,7 @@ function playClip(c) {
     hint.hidden = false
   }
   video.src = url
+  video.play().catch(() => {})
   $("[data-do=delete]").onclick = () => confirmation(t.delete, t.deleteConfirm, `${name} · ${stamp(c.saved)}`,
     `${endpoint(c.camera)}/clips/${id}`, () => play(id))
 }

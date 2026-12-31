@@ -13,7 +13,9 @@ const types = { ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg
 
 let browser
 
-test.before(async () => { browser = await chromium.launch({ executablePath: process.env.CHROMIUM }) })
+test.before(async () => {
+  browser = await chromium.launch({executablePath:process.env.CHROMIUM,args:["--autoplay-policy=user-gesture-required"]})
+})
 test.afterEach(async () => { await Promise.all(browser.contexts().map(context => context.close())) })
 test.after(async () => { await browser?.close() })
 
@@ -444,14 +446,7 @@ test("Ring opens a muted, session-bound viewer and closes only this phone's view
   assert.deepEqual(errors,[])
 })
 
-test("Live View keeps one player during an audio gap and a missing video segment", async t => {
-  const errors = []
-  const page = await open(errors, () => {
-    window.streamLoads = 0
-    document.addEventListener("loadstart", e => {
-      if (e.target.id === "live") window.streamLoads++
-    }, true)
-  })
+async function cameraSample(page,t) {
   const codec = "avc1.42E01E,opus"
   const sample = await page.evaluate(async codec => {
     const mimeType = `video/mp4;codecs="${codec}"`
@@ -489,9 +484,48 @@ test("Live View keeps one player during an audio gap and a missing video segment
       await audio.close()
     }
   }, codec)
-  if (!sample) return t.skip("This Chromium needs MP4 recording and H.264/Opus playback")
+  if (!sample) {
+    t.skip("This Chromium needs MP4 recording and H.264/Opus playback")
+    return
+  }
   const body = Buffer.from(sample)
   assert(body.includes("avc1") && body.includes("Opus") && body.includes("moof"))
+  return {codec,body}
+}
+
+test("A tap plays a saved clip with sound when the phone blocks autoplay", async t => {
+  const errors = []
+  const page = await open(errors)
+  const sample = await cameraSample(page,t)
+  if (!sample) return
+  const clip = {id:1,camera:2,saved:Date.now(),duration:90000,origin:"capture",
+    width:64,height:64,codec:"h264",depth:8,bytes:sample.body.length}
+  await page.route(origin + "/api/home", route => route.fulfill({json:{
+    cameras:[{id:2,name:"Doorbell",brand:"ring",method:"ringLive",count:1}],
+    jobs:{},storage:{state:"ready"},destination:{choices:1},
+  }}))
+  await page.route(origin + "/api/clips/**", route => route.fulfill({json:{clips:[clip],more:false}}))
+  await page.route(origin + "/api/poster/1", route => route.fulfill({status:204}))
+  await page.route(origin + "/api/media/1", route => route.fulfill({contentType:"video/mp4",body:sample.body}))
+  await page.reload()
+  await page.getByRole("link",{name:"Recordings"}).tap()
+  await page.locator(".clip").tap()
+  await page.waitForFunction(() => document.querySelector("#movie")?.currentTime > 0)
+  assert(await page.locator("#movie").evaluate(v => !v.muted && v.controls && !v.error))
+  assert.deepEqual(errors,[])
+})
+
+test("Live View keeps one player during an audio gap and a missing video segment", async t => {
+  const errors = []
+  const page = await open(errors, () => {
+    window.streamLoads = 0
+    document.addEventListener("loadstart", e => {
+      if (e.target.id === "live") window.streamLoads++
+    }, true)
+  })
+  const sample = await cameraSample(page,t)
+  if (!sample) return
+  const {codec,body} = sample
   const camera = {id:2,name:"Doorbell",brand:"ring",method:"ringLive",count:0}
   const jobs = {}
   let allow = 1, viewer, reached = 0
@@ -535,12 +569,15 @@ test("Live View keeps one player during an audio gap and a missing video segment
   await advance(2)
   await sound.tap()
   assert(await live.evaluate(v => v.muted))
+  await sound.tap()
+  assert(await live.evaluate(v => !v.muted))
   const endOfGap = await live.evaluate(v => v.buffered.end(v.buffered.length - 1))
   await advance(4)
   assert.equal(await page.evaluate(() => window.streamLoads),1)
   await page.waitForFunction(end => document.querySelector("#live").currentTime > end, endOfGap)
   assert.equal(await page.evaluate(() => window.streamLoads),1)
   assert.equal(reached,4)
+  assert(await live.evaluate(v => !v.muted))
   assert(await live.evaluate(v => !v.error && v.videoWidth === 64))
   const end = page.waitForRequest(origin + "/api/cameras/2/stop")
   await page.locator("#leave").tap()
