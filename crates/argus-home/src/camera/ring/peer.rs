@@ -28,6 +28,19 @@ fn dtls_category(error: &DtlsError) -> &'static str {
         _ if reason.starts_with("security error: received fatal alert:") => "dtls_alert",
         _ if reason.starts_with("security error: unsupported DTLS version") => "dtls_version",
         _ if reason.starts_with("security error:") => "dtls_policy",
+        "certificate error: no client certificate received"
+        | "certificate error: no client certificate for verification" => "dtls_client_missing",
+        "certificate error: no server certificate received"
+        | "certificate error: no server certificate for verification" => "dtls_server_missing",
+        "certificate error: failed to parse certificate" => "dtls_certificate_format",
+        "certificate error: unsupported EC curve"
+        | "certificate error: missing EC curve parameter in certificate"
+        | "certificate error: invalid EC curve parameter in certificate" => {
+            "dtls_certificate_curve"
+        }
+        _ if reason.starts_with("certificate error: unsupported hash algorithm:") => {
+            "dtls_certificate_hash"
+        }
         _ if reason.starts_with("certificate error:") => "dtls_certificate",
         _ if reason.starts_with("crypto error:") => "dtls_crypto",
         _ if reason.starts_with("unexpected message:") => "dtls_message",
@@ -302,6 +315,25 @@ mod tests {
         ] {
             let error = DtlsError::CryptoError(CryptoError::Other(detail.to_owned()));
             assert_eq!(dtls_category(&error), category);
+        }
+    }
+
+    #[test]
+    fn missing_peer_certificate_is_distinct_from_a_parse_error() {
+        for (reason, category) in [
+            ("no client certificate received", "dtls_client_missing"),
+            ("no server certificate received", "dtls_server_missing"),
+            ("failed to parse certificate", "dtls_certificate_format"),
+            ("unsupported EC curve", "dtls_certificate_curve"),
+        ] {
+            let error = DtlsError::CryptoError(CryptoError::Other(format!(
+                "DTLS error: certificate error: {reason}"
+            )));
+            assert_eq!(
+                dtls_category(&error),
+                category,
+                "Certificate causes were conflated"
+            );
         }
     }
 

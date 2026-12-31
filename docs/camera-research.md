@@ -215,6 +215,9 @@ using a fixed code. If activation succeeded but no frame arrived,
 check `ring_peer` for a transport, packet or disconnection failure.
 The receiver negotiates DTLS 1.2 or 1.3. A `dtls` incident or one
 of its subcategories means the secure media connection failed.
+A missing client or server certificate refers to the WebRTC peer
+roles, regardless of which side requested Live View. Format or curve
+errors indicate that the receiver could not interpret a certificate.
 Provider error text never enters the diagnostic report.
 Status notices cannot interrupt a call or change its selected camera.
 A start notice without a session ID leaves the call
