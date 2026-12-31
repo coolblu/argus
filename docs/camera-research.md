@@ -212,8 +212,11 @@ Check `ring_ticket`, `ring_signal_tls`, `ring_upgrade`, `ring_offer`,
 `ring_answer` and `ring_activate` in order, then `first_keyframe`.
 A `ring_signal` incident identifies the failed read or message check
 using a fixed code. Status notices cannot interrupt a call or change its
-selected camera. Keep account data, handshake payloads,
-network addresses and images out of diagnostics.
+selected camera. A start notice without a session ID leaves the call
+waiting within its original timeout. Home keeps the full opaque ID
+(up to 16 KiB) in memory for activation and checks subsequent IDs
+against it. Keep account data, handshake payloads, network addresses
+and images out of diagnostics.
 
 Start with Amazon's official examples before considering an unofficial
 client. [Ring API Hello World](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/README.md#L76-L128)

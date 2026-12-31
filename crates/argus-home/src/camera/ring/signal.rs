@@ -140,11 +140,17 @@ impl Dialog {
         }
         match method {
             "session_created" | "session_started" => {
-                let session = body["session_id"]
-                    .as_str()
-                    .filter(|v| !v.is_empty() && v.len() <= 256)
-                    .ok_or_else(|| signal_error("session"))?;
-                self.session = Some(session.to_owned());
+                let value = &body["session_id"];
+                if value.is_null() || value == "" {
+                    return Ok(None);
+                }
+                let session = value.as_str().ok_or_else(|| signal_error("session_type"))?;
+                if session.len() > 16 * 1024 {
+                    return Err(signal_error("session_size"));
+                }
+                if self.session.is_none() {
+                    self.session = Some(session.to_owned());
+                }
             }
             "sdp" => {
                 let sdp = body["sdp"]
@@ -443,6 +449,79 @@ mod tests {
         .map_err(|_| STREAM)?;
         sent?;
         assert_eq!(mapping, Some(SocketAddr::from(([1, 1, 1, 1], 50000))));
+        Ok(())
+    }
+
+    #[test]
+    fn session_notices_preserve_a_long_opaque_id_and_reject_changes() -> Result<()> {
+        let mut dialog = Dialog {
+            id: random_id()?,
+            camera: 21,
+            session: None,
+            answered: true,
+            active: false,
+        };
+        let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
+        let prefix = "a".repeat(800);
+        let id = format!("{prefix}b");
+        let mut msg = json!({"method":"session_created","dialog_id":dialog.id,
+                            "body":{"doorbot_id":21,"session_id":id}});
+        let reply = dialog.handle(&msg, &mut peer);
+        assert!(
+            matches!(reply, Ok(Some(_))),
+            "Session notice did not activate"
+        );
+        let activation = reply?.ok_or(STREAM)?;
+        assert_eq!(activation["method"], "activate_session");
+        assert_eq!(activation["body"]["session_id"], id);
+        msg["method"] = json!("ping");
+        assert_eq!(
+            dialog.handle(&msg, &mut peer)?.ok_or(STREAM)?["body"]["session_id"],
+            id
+        );
+        msg["body"]["session_id"] = json!(format!("{prefix}c"));
+        assert!(dialog.handle(&msg, &mut peer).is_err());
+        assert_eq!(dialog.session.as_deref(), Some(id.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn session_notices_wait_for_a_usable_id_without_activating_early() -> Result<()> {
+        let mut dialog = Dialog {
+            id: random_id()?,
+            camera: 24,
+            session: None,
+            answered: true,
+            active: false,
+        };
+        let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
+        let mut msg =
+            json!({"method":"session_started","dialog_id":dialog.id,"body":{"doorbot_id":24}});
+        for body in [
+            json!({"doorbot_id":24}),
+            json!({"doorbot_id":24,"session_id":null}),
+            json!({"doorbot_id":24,"session_id":""}),
+        ] {
+            msg["body"] = body;
+            assert_eq!(
+                dialog.handle(&msg, &mut peer),
+                Ok(None),
+                "Session notice ended the call before identification"
+            );
+            assert!(!dialog.active && dialog.session.is_none());
+        }
+        for invalid in [json!(4), json!("x".repeat(16 * 1024 + 1))] {
+            msg["body"]["session_id"] = invalid;
+            assert!(dialog.handle(&msg, &mut peer).is_err());
+            assert!(!dialog.active && dialog.session.is_none());
+        }
+        msg["method"] = json!("session_created");
+        msg["body"]["session_id"] = json!(random_id()?);
+        assert_eq!(
+            dialog.handle(&msg, &mut peer)?.ok_or(STREAM)?["body"],
+            msg["body"]
+        );
+        assert!(dialog.handle(&msg, &mut peer)?.is_none());
         Ok(())
     }
 
