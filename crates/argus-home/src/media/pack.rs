@@ -274,14 +274,18 @@ impl Movie {
     }
 
     pub(crate) fn indexed(&self, group: Range<usize>) -> Result<Vec<u8>> {
-        self.fragment(group, true)
+        self.fragment(group, true, (0, 0))
     }
 
     pub(crate) fn stream(&self) -> Result<Vec<u8>> {
-        self.fragment(0..self.frames.len(), false)
+        self.stream_at((0, 0))
     }
 
-    fn fragment(&self, group: Range<usize>, indexed: bool) -> Result<Vec<u8>> {
+    pub(crate) fn stream_at(&self, decode: (u32, u32)) -> Result<Vec<u8>> {
+        self.fragment(0..self.frames.len(), false, decode)
+    }
+
+    fn fragment(&self, group: Range<usize>, indexed: bool, decode: (u32, u32)) -> Result<Vec<u8>> {
         let frames = self
             .frames
             .get(group.clone())
@@ -322,7 +326,7 @@ impl Movie {
             &shifts[group],
             sound,
             (!indexed).then_some(step),
-            (0, 0),
+            decode,
         )
     }
 

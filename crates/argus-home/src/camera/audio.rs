@@ -80,13 +80,22 @@ impl Audio {
 
     fn position(&self, time: i64) -> Option<i64> {
         let (v, a) = (self.video?, self.clock?);
-        let offset = match (v.sender, a.sender) {
-            (Some(x), Some(y)) => x.checked_sub(y)?,
-            _ => delta(v.arrived, a.arrived),
-        };
+        let arrival = delta(v.arrived, a.arrived);
+        let offset = v
+            .sender
+            .zip(a.sender)
+            .and_then(|(x, y)| x.checked_sub(y))
+            .filter(|n| n.abs_diff(arrival) <= 48_000)
+            .unwrap_or(arrival);
         a.time
             .checked_add(offset)?
             .checked_add(at_rate(time.checked_sub(v.time)?))
+    }
+
+    pub(super) fn covers(&self, time: i64) -> bool {
+        self.position(time)
+            .zip(self.queue.back())
+            .is_some_and(|(end, last)| last.at.saturating_add(i64::from(last.ticks)) >= end)
     }
 
     pub(super) fn take(&mut self, time: i64, length: u64) -> Result<Option<Sound>> {
@@ -121,7 +130,8 @@ impl Audio {
             self.written = 0;
             return Ok(None);
         }
-        silence(&mut audio, end.saturating_sub(cursor))?;
+        let until = self.queue.front().map_or(end, |p| end.min(p.at));
+        silence(&mut audio, until.saturating_sub(cursor))?;
         self.written += i64::from(audio.ticks());
         Ok(Some(audio))
     }
@@ -210,6 +220,54 @@ mod tests {
             &[0xf8, 10],
         )?;
         assert_eq!(audio.position(18_000), Some(10_080));
+        Ok(())
+    }
+
+    #[test]
+    fn sixty_ms_packets_cross_part_boundaries_without_padding_or_loss() -> Result<()> {
+        let mut audio = Audio::default();
+        let now = Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        audio.video(stamp(0));
+        for n in 0..50_u8 {
+            audio.packet(stamp(i64::from(n) * 2880), &[0x18, n])?;
+        }
+        let mut merged = Sound::default();
+        for n in 0..15 {
+            let part = audio.take(n * 18_000, 18_000)?.ok_or(Fault("audio"))?;
+            merged.append(part)?;
+        }
+        assert_eq!(merged.packets.len(), 50);
+        assert_eq!(merged.ticks(), 144_000);
+        for (i, sample) in merged.packets.iter().enumerate() {
+            assert_eq!(sample.as_ref(), &[0x18, u8::try_from(i)?]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inconsistent_sender_clocks_do_not_erase_a_packet_interval() -> Result<()> {
+        let mut audio = Audio::default();
+        let now = Instant::now();
+        audio.video(Anchor {
+            time: 0,
+            arrived: now,
+            sender: Some(48_000),
+        });
+        audio.packet(
+            Anchor {
+                time: 0,
+                arrived: now,
+                sender: Some(528_000),
+            },
+            &[0xf8, 4],
+        )?;
+        let item = audio.take(0, 1800)?.ok_or(Fault("audio"))?;
+        assert_eq!(item.packets[0].as_ref(), &[0xf8, 4]);
         Ok(())
     }
 

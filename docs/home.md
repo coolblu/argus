@@ -165,7 +165,9 @@ download it. Check permissions and inform people who may be recorded.
   through 1×, 2× and 4×. **Save snapshot** downloads a full frame to your
   device. Full screen and picture in picture depend on the browser.
   Use the camera name to switch between available live cameras.
-- The player tries short fragments first. If the browser cannot play
+- The live player holds a short buffer for late packets. A gap in incoming
+  sound keeps the picture playing. You can still mute during that gap.
+  It tries short fragments first. If the browser cannot play
   them, it tries complete groups with more delay, then still pictures.
   Pictures marked **Last image** can be old. A live preview is not proof
   of a recording. Storage uses verified video groups and checks the

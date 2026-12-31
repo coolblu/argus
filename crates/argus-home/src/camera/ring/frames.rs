@@ -1,4 +1,9 @@
 use super::super::{Fault, Format, Group, MAX_FRAME, Pending, Result, mpsc};
+use super::peer::Packet;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 const START: &[u8] = &[0, 0, 0, 1];
 
@@ -7,6 +12,8 @@ pub(super) struct Video {
     pub(super) group: Group,
     sps: Vec<u8>,
     pps: Vec<u8>,
+    held: VecDeque<Packet>,
+    held_bytes: usize,
 }
 
 #[derive(PartialEq, Eq, Debug)]
@@ -24,6 +31,43 @@ struct Picture {
 }
 
 impl Video {
+    pub(super) fn hold(&mut self, frame: Packet) -> Result<()> {
+        if frame.data.len() > MAX_FRAME {
+            return Err(Fault("size"));
+        }
+        self.held_bytes += frame.data.len();
+        self.held.push_back(frame);
+        Ok(())
+    }
+
+    pub(super) fn ready(&mut self, now: Instant) -> Option<Packet> {
+        let frame = self.held.front()?;
+        if !self.group.frames.is_empty()
+            && self.held.len() < 12
+            && self.held_bytes < MAX_FRAME
+            && now.saturating_duration_since(frame.stamp.arrived) < Duration::from_millis(220)
+            && !self.group.audio.covers(frame.stamp.time)
+        {
+            return None;
+        }
+        self.held_bytes -= frame.data.len();
+        self.held.pop_front()
+    }
+
+    pub(super) fn process(
+        &mut self,
+        frame: &Packet,
+        preview: bool,
+        tx: &mpsc::Sender<Pending>,
+    ) -> Result<Step> {
+        self.group.audio.video(frame.stamp);
+        let step = self.accept(&frame.data, frame.stamp.time, frame.contiguous, preview, tx)?;
+        if step == Step::Frame && self.group.frames.len() == 1 {
+            self.group.began = Some(frame.stamp.arrived);
+        }
+        Ok(step)
+    }
+
     fn picture(&mut self, mut data: &[u8]) -> Result<Picture> {
         if data.len() > MAX_FRAME {
             return Err(Fault("size"));
@@ -108,6 +152,10 @@ impl Video {
     }
 
     pub(super) fn finish(&mut self, tx: &mpsc::Sender<Pending>) -> Result<()> {
+        while let Some(frame) = self.held.pop_front() {
+            self.held_bytes -= frame.data.len();
+            self.process(&frame, false, tx)?;
+        }
         self.group.finish(tx, None)
     }
 }
@@ -124,6 +172,69 @@ mod tests {
     use super::*;
 
     const NEXT: &[u8] = &[0, 0, 0, 1, 0x41, 0xe1, 0x14, 0xa0];
+
+    #[test]
+    fn delayed_audio_is_kept_without_moving_the_recording_boundary() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let (tx, mut rx) = mpsc::channel(3);
+        let mut video = Video::default();
+        let now = Instant::now();
+        let voice = |n: i64| Anchor {
+            time: n * 960,
+            arrived: now + Duration::from_millis(80),
+            sender: Some(n * 960),
+        };
+        let picture = |n: i64, data: &'static [u8]| Packet {
+            stamp: Anchor {
+                time: n * 9000,
+                arrived: now + Duration::from_millis(n.unsigned_abs() * 100),
+                sender: Some(n * 4800),
+            },
+            data: data.into(),
+            contiguous: true,
+        };
+        video.hold(picture(0, FIRST))?;
+        let first = video.ready(now).ok_or(Fault("missing"))?;
+        assert_eq!(video.process(&first, false, &tx)?, Step::Frame);
+        video.hold(picture(1, NEXT))?;
+        assert!(video.ready(now + Duration::from_millis(180)).is_none());
+        for i in 0..5 {
+            video.group.audio.packet(voice(i), &[0xf8, 7])?;
+        }
+        let second = video
+            .ready(now + Duration::from_millis(189))
+            .ok_or(Fault("missing"))?;
+        assert_eq!(video.process(&second, false, &tx)?, Step::Frame);
+        video.hold(picture(2, FIRST))?;
+        assert!(video.ready(now + Duration::from_millis(320)).is_none());
+        for i in 5..10 {
+            video.group.audio.packet(voice(i), &[0xf8, 8])?;
+        }
+        let third = video
+            .ready(now + Duration::from_millis(330))
+            .ok_or(Fault("missing"))?;
+        assert_eq!(video.process(&third, false, &tx)?, Step::Frame);
+        let head = rx.try_recv().map_err(|_| Fault("missing"))?;
+        head.waiting.end(None, 0);
+        assert_eq!(head.began, now);
+        let audio = head.movie.sound.ok_or(Fault("missing"))?;
+        assert_eq!(audio.packets.len(), 10);
+        assert_eq!(audio.packets[9].as_ref(), &[0xf8, 8]);
+        video.hold(picture(3, NEXT))?;
+        assert!(video.ready(now + Duration::from_millis(510)).is_none());
+        let fourth = video
+            .ready(now + Duration::from_millis(520))
+            .ok_or(Fault("missing"))?;
+        assert_eq!(video.process(&fourth, false, &tx)?, Step::Frame);
+        video.hold(picture(4, NEXT))?;
+        video.finish(&tx)?;
+        let tail = rx.try_recv().map_err(|_| Fault("missing"))?;
+        tail.waiting.end(None, 0);
+        assert_eq!(tail.began, now + Duration::from_millis(200));
+        assert_eq!(tail.movie.frames.len(), 3);
+        assert!(tail.movie.sound.is_none());
+        Ok(())
+    }
 
     #[test]
     fn a_gap_discards_dependent_pictures_until_an_independent_frame() -> Result<()> {

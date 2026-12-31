@@ -112,7 +112,6 @@ pub(super) struct Stream {
     frames: Vec<Frame>,
     format: Option<Format>,
     codec: String,
-    with_sound: bool,
     decode: (u32, u32),
 }
 
@@ -124,13 +123,13 @@ impl Stream {
             frames: Vec::new(),
             format: None,
             codec: String::new(),
-            with_sound: false,
             decode: (0, 0),
         }
     }
 
     pub(super) fn reset(&mut self) {
         self.frames.clear();
+        self.decode = (0, 0);
         self.format = None;
         self.audio = Audio::default();
         self.feed.queue.send_modify(|q| {
@@ -175,23 +174,17 @@ impl Stream {
         let length = lengths.iter().sum::<u32>();
         let mut audio = self.audio.take(start, u64::from(length))?;
         let sound = audio.is_some();
-        let mut ticks = audio.as_ref().map_or(0, crate::media::sound::Sound::ticks);
+        if audio.is_none() {
+            audio = Some(super::audio::quiet(length)?);
+        }
+        let ticks = audio.as_ref().map_or(0, crate::media::sound::Sound::ticks);
         let bytes = if independent {
-            self.decode = (0, 0);
             let format = self.format.clone().ok_or(Fault("format"))?;
             let mut movie = Movie::new(format, frames, 90_000, lengths)?;
             movie.sound = audio;
-            self.with_sound = sound;
             self.codec = movie.codecs();
-            movie.stream()?
+            movie.stream_at(self.decode)?
         } else {
-            if !self.with_sound {
-                audio = None;
-            }
-            if self.with_sound && audio.is_none() {
-                audio = Some(super::audio::quiet(length)?);
-            }
-            ticks = audio.as_ref().map_or(0, crate::media::sound::Sound::ticks);
             Movie::continuation(&frames, &lengths, audio.as_ref(), self.decode)?
         };
         self.decode.0 = self.decode.0.checked_add(length).ok_or(Fault("timing"))?;
@@ -201,7 +194,7 @@ impl Stream {
             independent,
             codec: self.codec.clone(),
             bytes: bytes.into(),
-            sound: self.with_sound && sound,
+            sound,
         };
         self.feed.queue.send_modify(|q| q.push(part));
         Ok(())
@@ -258,6 +251,57 @@ mod tests {
             .map(|s| u32::from_be_bytes([s[8], s[9], s[10], s[11]]))
             .collect::<Vec<_>>();
         assert_eq!(clocks, [18_000, 9_600]);
+        Ok(())
+    }
+
+    #[test]
+    fn live_track_survives_a_gap_at_a_key_frame() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let feed = Feed::default();
+        let mut stream = Stream::new(feed.clone());
+        let format = Format::h264(
+            &[
+                0x67, 0x42, 0xc0, 0x0a, 0xa6, 0x9e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0x52, 0x10,
+            ],
+            &[0x68, 0xce, 0x3c, 0x80],
+        )?;
+        let now = std::time::Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        stream.audio.video(stamp(0));
+        for n in 0..=6 {
+            if !(2..4).contains(&n) {
+                for i in 0..5 {
+                    stream.audio.packet(stamp((n * 5 + i) * 960), &[0xf8, 5])?;
+                }
+            }
+            stream.picture(
+                &Frame {
+                    time: n * 9000,
+                    key: n % 2 == 0,
+                    data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 5]),
+                },
+                &format,
+            )?;
+        }
+        let queue = feed.queue.borrow();
+        assert_eq!(queue.parts.len(), 3);
+        let parts = &queue.parts;
+        assert!(parts[0].sound && !parts[1].sound && parts[2].sound);
+        let clocks = parts[2]
+            .bytes
+            .windows(12)
+            .filter(|s| s.starts_with(b"tfdt"))
+            .map(|s| u32::from_be_bytes([s[8], s[9], s[10], s[11]]))
+            .collect::<Vec<_>>();
+        assert_eq!(clocks, [36_000, 19_200]);
+        for part in parts {
+            assert!(part.independent && part.codec.ends_with(",opus"));
+            assert!(part.bytes.windows(4).any(|s| s == b"Opus"));
+        }
         Ok(())
     }
 

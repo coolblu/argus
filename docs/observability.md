@@ -46,6 +46,9 @@ Check skipped slots even when the newest valid one is fresh.
    are **bytes per second**. Null means the reading was unavailable.
 2. Check `pipeline.camera_sessions` for numeric IDs, state, frames, bytes,
    last group, interruptions, peak queue and aggregate verification time.
+   `video_bytes` and `audio_bytes` measure encoded payload in checked groups.
+   Earlier snapshots omit `audio_bytes`. A nonzero value confirms that an
+   audio track is present. It cannot tell you whether the scene was silent.
    A null list indicates a busy lock. An empty list means no active local
    jobs. `viewers` counts registered on-demand viewers. Watching a recording
    does not register a separate capture job. In the loopback lab, `linked_free` reports spare

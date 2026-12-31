@@ -346,6 +346,18 @@ def agent_reports(app):
         old = write({**sample, "at_ms": ts})
         assert run([], 1)["investigate"] == ["check_recorder_and_snapshot_clock"]
         old.unlink()
+    camera = dict(camera=1, state="viewing", session=1, started_ms=sample["at_ms"], last_group_ms=None,
+                  frames=0, video_bytes=0, queue_peak=0, groups=0, interruptions=0, error=None,
+                  verification_us=0, watch=True, viewers=1)
+    for row in [camera, dict(camera, audio_bytes=2400)]:
+        current = write({**sample, "pipeline": {**sample["pipeline"], "camera_sessions": [row]}})
+        assert run(["--full"], 0)["report"]["pipeline"]["camera_sessions"] == [row]
+        current.unlink()
+    for invalid in [{"audio_bytes": "unpublished"}, {"audio_bytes": -1}, {"audio_samples": 1}]:
+        row = {**camera, **invalid}
+        bad = write({**sample, "pipeline": {**sample["pipeline"], "camera_sessions": [row]}})
+        assert run(["--full"], 2)["error"] == "no_readable_snapshot"
+        bad.unlink()
     valid = write(sample)
     extra = folder / f"{(int(valid.stem) + 1) % 96:02}.json"
     extra.symlink_to(valid)

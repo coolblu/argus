@@ -51,8 +51,9 @@ def check_snapshot(doc, slot):
         if not isinstance(pipe["camera_sessions"], list):
             raise ValueError("sessions")
         for row in pipe["camera_sessions"]:
+            audio = " audio_bytes" if "audio_bytes" in row else ""
             numbers(row, "camera state session started_ms last_group_ms frames video_bytes queue_peak groups "
-                         "interruptions error verification_us watch viewers", ("error", "state"))
+                         "interruptions error verification_us watch viewers" + audio, ("error", "state"))
     if not isinstance(doc["incidents"], list) or len(doc["incidents"]) > 32 or not isinstance(doc["stages"], dict):
         raise ValueError("records")
     for row in doc["incidents"]:

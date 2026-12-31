@@ -6,7 +6,7 @@ export function liveScreen(icon,t,direct) {
   return `<div class="theater">
     <div class="projection">
       <div id="pan"><div id="lens">
-        <video id="live" muted autoplay playsinline disableRemotePlayback></video>
+        <video id="live" muted preload="auto" playsinline disableRemotePlayback></video>
         <img id="still" hidden alt="${t.lastFrame}" draggable="false">
       </div></div>
       <div id="liveStatus" hidden><span role="status"></span><time></time></div>
@@ -132,10 +132,11 @@ function readPart(url,session,viewer,direct,signal,after,output) {
 async function follow({url,session,viewer,direct,signal,video,playing,tracks,status,expired,finish}) {
   const Source = window.ManagedMediaSource || window.MediaSource
   if (!Source) throw Error("unsupported")
-  let src, object, buffer, previousMime, after = 0, failures = 0
+  let src, object, buffer, previousMime, after = 0, failures = 0, primed = false
   function reset() {
     if (object) URL.revokeObjectURL(object)
     src = buffer = object = previousMime = null
+    primed = false
     after = 0
   }
   signal.addEventListener("abort",reset,{once:true})
@@ -176,10 +177,13 @@ async function follow({url,session,viewer,direct,signal,video,playing,tracks,sta
     if (n) {
       const end = buffer.buffered.end(n-1)
       const lag = end - video.currentTime
-      if (lag > (direct ? 1.4 : 5)) video.currentTime = Math.max(buffer.buffered.start(n-1),end-(direct ? .34 : 1.6))
-      video.playbackRate = direct && lag > .72 && lag <= 1.4 ? 1.05 : 1
+      if (lag > (direct ? 1.4 : 5)) video.currentTime = Math.max(buffer.buffered.start(n-1),end-(direct ? .55 : 1.6))
+      video.playbackRate = direct && lag > .92 && lag <= 1.4 ? 1.05 : 1
+      if (!primed && (!direct || lag >= .48)) {
+        primed = true
+        playing()
+      }
     }
-    if (!after) playing()
     after = next
     tracks(r.headers.get("x-audio") === "1" || (!direct && codec.includes(",")),r.headers.get("x-talk"))
   }
@@ -329,10 +333,10 @@ export function attachViewer(opts) {
   }
   video.onvolumechange = muted
   sound.onclick = () => {
-    if (!audio) return message(t.noLiveAudio)
+    if (video.muted && !audio) return message(t.noLiveAudio)
     video.muted = !video.muted
     muted()
-    playing()
+    if (!video.muted) playing()
   }
   record.onclick = () => job.watch ? save() : stop()
   end.onclick = leave
@@ -429,7 +433,7 @@ export function attachViewer(opts) {
       still.src = url + "/image?" + latest
     }
     shot.disabled = !ready
-    sound.disabled = !ready
+    sound.disabled = !ready && video.muted
     if (talk) talk.disabled = speaking === "idle" && (!ready || stopping)
     record.hidden = job.watch && !direct
     record.disabled = stopping || (job.watch && !ready && still.hidden)

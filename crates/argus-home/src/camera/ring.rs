@@ -513,7 +513,17 @@ async fn stream(
         if tokio::time::Instant::now() >= deadline {
             return Err(Fault("timeout"));
         }
-        match call.peer.poll()? {
+        let next = if let Some(frame) = video.ready(Instant::now()) {
+            peer::Next::Video(frame)
+        } else {
+            let next = call.peer.poll()?;
+            if !preview && let peer::Next::Video(frame) = next {
+                video.hold(frame)?;
+                continue;
+            }
+            next
+        };
+        match next {
             peer::Next::Wait(wake) => {
                 let wake = if let Some(feed) = &feed {
                     call.voice(feed, wake).await?
@@ -541,9 +551,7 @@ async fn stream(
                 }
             }
             peer::Next::Video(frame) => {
-                video.group.audio.video(frame.stamp);
-                let step =
-                    video.accept(&frame.data, frame.stamp.time, frame.contiguous, preview, tx);
+                let step = video.process(&frame, preview, tx);
                 if !preview && step == Err(Fault("loss")) {
                     observe::incident("ring_peer", "loss", None);
                     if let Some(output) = &mut live {
