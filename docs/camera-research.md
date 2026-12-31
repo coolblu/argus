@@ -213,6 +213,9 @@ Check `ring_ticket`, `ring_signal_tls`, `ring_upgrade`, `ring_offer`,
 A `ring_signal` incident identifies the failed read or message check
 using a fixed code. If activation succeeded but no frame arrived,
 check `ring_peer` for a transport, packet or disconnection failure.
+The receiver negotiates DTLS 1.2 or 1.3. A `dtls` incident or one
+of its subcategories means the secure media connection failed.
+Provider error text never enters the diagnostic report.
 Status notices cannot interrupt a call or change its selected camera.
 A start notice without a session ID leaves the call
 waiting within its original timeout. Home keeps the full opaque ID

@@ -4,6 +4,7 @@ use std::{net::SocketAddr, time::Instant};
 use str0m::{
     Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig, RtcError,
     change::{SdpAnswer, SdpPendingOffer},
+    crypto::{CryptoError, DtlsError, dtls::DtlsVersion},
     media::{Direction, MediaKind, MediaTime, Mid},
     net::{Protocol, Receive, Transmit},
 };
@@ -13,10 +14,32 @@ pub(super) fn failure(code: &'static str) -> Fault {
     STREAM
 }
 
+fn dtls_category(error: &DtlsError) -> &'static str {
+    let DtlsError::CryptoError(CryptoError::Other(detail)) = error else {
+        return "dtls";
+    };
+    let Some(reason) = detail.strip_prefix("DTLS error: ") else {
+        return "dtls";
+    };
+    match reason {
+        "security error: extended master secret not negotiated" => "dtls_extension",
+        "security error: no mutually acceptable cipher suite"
+        | "security error: no common cipher suite found" => "dtls_suite",
+        _ if reason.starts_with("security error: received fatal alert:") => "dtls_alert",
+        _ if reason.starts_with("security error: unsupported DTLS version") => "dtls_version",
+        _ if reason.starts_with("security error:") => "dtls_policy",
+        _ if reason.starts_with("certificate error:") => "dtls_certificate",
+        _ if reason.starts_with("crypto error:") => "dtls_crypto",
+        _ if reason.starts_with("unexpected message:") => "dtls_message",
+        _ if reason.starts_with("invalid state:") => "dtls_state",
+        _ => "dtls",
+    }
+}
+
 fn transport(error: &RtcError) -> Fault {
     failure(match error {
         RtcError::RemoteSdp(_) | RtcError::Sdp(_) => "description",
-        RtcError::Dtls(_) => "dtls",
+        RtcError::Dtls(error) => dtls_category(error),
         RtcError::Ice(_) => "ice",
         RtcError::Packet(..) => "packet",
         RtcError::Rtp(_) => "rtp",
@@ -66,8 +89,9 @@ pub(super) fn endpoint(address: SocketAddr) -> bool {
         )
 }
 
-fn connection(local: SocketAddr, now: Instant) -> Result<Rtc> {
+fn connection(local: SocketAddr, now: Instant, version: DtlsVersion) -> Result<Rtc> {
     let mut rtc = RtcConfig::new()
+        .set_dtls_version(version)
         .set_crypto_provider(str0m::crypto::from_feature_flags().into())
         .clear_codecs()
         .enable_opus(true, false)
@@ -84,7 +108,7 @@ impl Peer {
         mapped: Option<SocketAddr>,
         now: Instant,
     ) -> Result<(Self, String)> {
-        let mut rtc = connection(local, now)?;
+        let mut rtc = connection(local, now, DtlsVersion::Auto)?;
         if let Some(public) = mapped.filter(|v| *v != local && endpoint(*v)) {
             let candidate =
                 Candidate::server_reflexive(public, local, "udp").map_err(|_| STREAM)?;
@@ -217,7 +241,7 @@ mod tests {
     use super::*;
     use crate::fault::Fault;
     use std::time::Duration;
-    use str0m::{change::SdpOffer, media::MediaTime};
+    use str0m::{change::SdpOffer, crypto::dtls::ProtocolVersion, media::MediaTime};
 
     #[test]
     fn only_remote_public_media_candidates_are_accepted() -> Result<()> {
@@ -264,6 +288,24 @@ mod tests {
     }
 
     #[test]
+    fn dtls_diagnostics_use_only_fixed_categories() {
+        for (detail, category) in [
+            (
+                "DTLS error: certificate error: opaque private detail",
+                "dtls_certificate",
+            ),
+            (
+                "DTLS error: security error: received fatal alert: description=40",
+                "dtls_alert",
+            ),
+            ("unexpected provider detail", "dtls"),
+        ] {
+            let error = DtlsError::CryptoError(CryptoError::Other(detail.to_owned()));
+            assert_eq!(dtls_category(&error), category);
+        }
+    }
+
+    #[test]
     fn a_closed_peer_reports_the_failed_transport_without_changing_the_client_error() -> Result<()>
     {
         let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
@@ -278,38 +320,63 @@ mod tests {
 
     #[test]
     fn synthetic_peer_delivers_h264_over_webrtc() -> Result<()> {
-        deliver(None, None)
+        deliver(None, None, DtlsVersion::Dtls12)
+    }
+
+    #[test]
+    fn video_arrives_from_a_dtls_thirteen_sender() -> Result<()> {
+        deliver(None, None, DtlsVersion::Dtls13)
     }
 
     #[test]
     fn private_recorder_uses_outgoing_ice_through_address_and_port_translation() -> Result<()> {
-        deliver(Some(SocketAddr::from(([203, 0, 113, 7], 53521))), None)
+        deliver(
+            Some(SocketAddr::from(([203, 0, 113, 7], 53521))),
+            None,
+            DtlsVersion::Dtls12,
+        )
     }
 
     #[test]
     fn announced_address_delivers_video_to_the_same_private_socket() -> Result<()> {
         let mapped = Some(SocketAddr::from(([8, 8, 4, 4], 53521)));
-        deliver(mapped, mapped)
+        deliver(mapped, mapped, DtlsVersion::Dtls12)
     }
-    fn deliver(mapping: Option<SocketAddr>, announced: Option<SocketAddr>) -> Result<()> {
+    fn negotiate(
+        peer: &mut Peer,
+        offer: &str,
+        remote: SocketAddr,
+        now: Instant,
+        version: DtlsVersion,
+        trickle: bool,
+    ) -> Result<Rtc> {
+        let mut sender = connection(remote, now, version)?;
+        let answer = sender
+            .sdp_api()
+            .accept_offer(SdpOffer::from_sdp_string(offer).map_err(|_| STREAM)?)
+            .map_err(|_| STREAM)?;
+        let reply = answer.to_sdp_string();
+        if trickle {
+            super::super::signal::trickle(peer, &reply)?;
+        } else {
+            peer.answer(&reply)?;
+        }
+        assert_eq!(peer.remote, vec![remote]);
+        Ok(sender)
+    }
+
+    fn deliver(
+        mapping: Option<SocketAddr>,
+        announced: Option<SocketAddr>,
+        version: DtlsVersion,
+    ) -> Result<()> {
         let local = SocketAddr::from(([192, 168, 2, 7], 5000));
         let on_wire = mapping.unwrap_or(local);
         let mut outbound = false;
         let remote = SocketAddr::from(([1, 1, 1, 1], 51000));
         let mut now = Instant::now();
         let (mut peer, offer) = Peer::offer(local, announced, now)?;
-        let mut sender = connection(remote, now)?;
-        let answer = sender
-            .sdp_api()
-            .accept_offer(SdpOffer::from_sdp_string(&offer).map_err(|_| STREAM)?)
-            .map_err(|_| STREAM)?;
-        let reply = answer.to_sdp_string();
-        if mapping.is_some() {
-            super::super::signal::trickle(&mut peer, &reply)?;
-        } else {
-            peer.answer(&reply)?;
-        }
-        assert_eq!(peer.remote, vec![remote]);
+        let mut sender = negotiate(&mut peer, &offer, remote, now, version, mapping.is_some())?;
         let mut count = 0_u64;
         let mut received = 0;
         let mut video = Video::default();
@@ -351,6 +418,15 @@ mod tests {
                             assert_eq!(clip.movie.format.width, 16);
                             assert!(outbound);
                             assert_eq!(received, 3);
+                            let expected = match version {
+                                DtlsVersion::Dtls12 => ProtocolVersion::DTLS1_2,
+                                DtlsVersion::Dtls13 => ProtocolVersion::DTLS1_3,
+                                _ => return Err(STREAM),
+                            };
+                            assert_eq!(
+                                peer.rtc.direct_api().dtls_protocol_version(),
+                                Some(expected)
+                            );
                             return Ok(());
                         }
                     }
