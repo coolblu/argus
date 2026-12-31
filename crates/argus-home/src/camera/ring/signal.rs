@@ -2,10 +2,12 @@ use super::super::STREAM;
 use super::{
     Fault, Result, UNAVAILABLE,
     peer::Peer,
-    provider::{Channel, tls},
+    provider::{Channel, USER_AGENT, tls},
     random_id,
 };
+use crate::observe;
 use futures::{SinkExt, StreamExt};
+use hyper::header;
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -14,7 +16,7 @@ use std::{
 use tokio::{net::UdpSocket, time::timeout};
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 use zeroize::Zeroizing;
 
@@ -113,7 +115,7 @@ impl Dialog {
             return Err(STREAM);
         }
         match message["method"].as_str().ok_or(STREAM)? {
-            "session_created" => {
+            "session_created" | "session_started" => {
                 let session = body["session_id"]
                     .as_str()
                     .filter(|v| !v.is_empty() && v.len() <= 256)
@@ -121,7 +123,8 @@ impl Dialog {
                 self.session = Some(session.to_owned());
             }
             "sdp" => {
-                peer.answer(body["sdp"].as_str().ok_or(STREAM)?)?;
+                let sdp = body["sdp"].as_str().ok_or(STREAM)?;
+                observe::start("ring_answer").result(peer.answer(sdp))?;
                 self.answered = true;
             }
             "ice" => {
@@ -129,6 +132,7 @@ impl Dialog {
                     peer.candidate(line)?;
                 }
             }
+            "ping" if self.session.is_some() => return Ok(Some(self.command("pong"))),
             "close" | "error" => return Err(Fault("ring_ended")),
             _ => {}
         }
@@ -140,6 +144,25 @@ impl Dialog {
     }
 }
 
+fn signal_request(ticket: &str) -> Result<hyper::Request<()>> {
+    let mut address = url::Url::parse(&format!("wss://{HOST}/ws")).map_err(|_| UNAVAILABLE)?;
+    address
+        .query_pairs_mut()
+        .append_pair("api_version", "4.0")
+        .append_pair("auth_type", "ring_solutions")
+        .append_pair("client_id", &format!("ring_site-{}", random_id()?))
+        .append_pair("token", ticket);
+    let mut request = address
+        .as_str()
+        .into_client_request()
+        .map_err(|_| UNAVAILABLE)?;
+    request.headers_mut().insert(
+        header::USER_AGENT,
+        header::HeaderValue::from_static(USER_AGENT),
+    );
+    Ok(request)
+}
+
 pub(super) struct Call {
     dialog: Dialog,
     socket: WebSocketStream<Channel>,
@@ -149,7 +172,7 @@ pub(super) struct Call {
 
 impl Call {
     pub(super) async fn open(camera: u64, ticket: Zeroizing<String>) -> Result<Self> {
-        let channel = tls(HOST).await?;
+        let channel = observe::start("ring_signal_tls").result(tls(HOST).await)?;
         let IpAddr::V4(ip) = channel
             .get_ref()
             .0
@@ -162,23 +185,25 @@ impl Call {
         let udp = UdpSocket::bind(SocketAddr::from((ip, 0)))
             .await
             .map_err(|_| UNAVAILABLE)?;
-        let mut address = url::Url::parse(&format!("wss://{HOST}/ws")).map_err(|_| UNAVAILABLE)?;
-        address
-            .query_pairs_mut()
-            .append_pair("api_version", "4.0")
-            .append_pair("auth_type", "ring_solutions")
-            .append_pair("client_id", &format!("ring_site-{}", random_id()?))
-            .append_pair("token", &ticket);
+        let request = signal_request(&ticket)?;
         let config = WebSocketConfig::default()
             .read_buffer_size(16384)
             .write_buffer_size(16384)
             .max_message_size(Some(256 * 1024))
             .max_frame_size(Some(256 * 1024));
+        let upgrade = async {
+            let stage = observe::start("ring_upgrade");
+            stage.result(
+                client_async_with_config(request, channel, Some(config))
+                    .await
+                    .map_err(|_| UNAVAILABLE),
+            )
+        };
         let (handshake, discovered) = tokio::join!(
-            client_async_with_config(address.as_str(), channel, Some(config)),
+            upgrade,
             timeout(Duration::from_millis(700), mapped_address(&udp))
         );
-        let (socket, _) = handshake.map_err(|_| UNAVAILABLE)?;
+        let (socket, _) = handshake?;
         let (peer, sdp) = Peer::offer(
             udp.local_addr().map_err(|_| UNAVAILABLE)?,
             discovered.ok().flatten(),
@@ -197,7 +222,7 @@ impl Call {
             udp,
             peer,
         };
-        call.send(call.dialog.offer(&sdp)).await?;
+        observe::start("ring_offer").result(call.send(call.dialog.offer(&sdp)).await)?;
         Ok(call)
     }
 
@@ -292,6 +317,57 @@ pub(super) fn trickle(peer: &mut Peer, reply: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_upgrade_identifies_argus() -> Result<()> {
+        let request = signal_request(&random_id()?)?;
+        assert_eq!(request.uri().host(), Some(HOST));
+        assert_eq!(request.uri().path(), "/ws");
+        assert_eq!(request.headers()["upgrade"], "websocket");
+        assert!(
+            request
+                .headers()
+                .get("user-agent")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("Argus-Home/")),
+            "Live View requires a client identity on the WebSocket upgrade"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_already_started_session_can_activate_and_answer_a_ping() -> Result<()> {
+        let mut dialog = Dialog {
+            id: random_id()?,
+            camera: 23,
+            session: None,
+            answered: true,
+            active: false,
+        };
+        let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
+        let id = random_id()?;
+        let mut event = json!({
+            "method":"session_started","dialog_id":dialog.id,
+            "body":{"session_id":id,"doorbot_id":23}
+        });
+        let response = dialog.handle(&event, &mut peer)?;
+        assert!(
+            response.is_some(),
+            "A started session should activate the selected camera"
+        );
+        let activate = response.ok_or(STREAM)?;
+        assert_eq!(activate["method"], "activate_session");
+        assert_eq!(activate["body"]["session_id"], id);
+        assert!(dialog.handle(&event, &mut peer)?.is_none());
+        event["method"] = json!("ping");
+        let pong = dialog.handle(&event, &mut peer)?.ok_or(STREAM)?;
+        assert_eq!(pong["method"], "pong");
+        assert_eq!(pong["body"]["session_id"], id);
+        assert_eq!(pong["body"]["doorbot_id"], 23);
+        event["body"]["session_id"] = json!(random_id()?);
+        assert!(dialog.handle(&event, &mut peer).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_matching_stun_responses_on_the_video_socket_can_supply_an_address() -> Result<()>

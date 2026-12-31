@@ -17,6 +17,7 @@ use tokio_rustls::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+pub(super) const USER_AGENT: &str = concat!("Argus-Home/", env!("CARGO_PKG_VERSION"), " (Linux)");
 const OAUTH: &str = "oauth.ring.com";
 const API: &str = "api.ring.com";
 const SIGNAL: &str = "prd-api-us.prd.rings.solutions";
@@ -125,10 +126,7 @@ fn headers(
         .method(method)
         .uri(path)
         .header(header::HOST, host)
-        .header(
-            header::USER_AGENT,
-            concat!("Argus-Home/", env!("CARGO_PKG_VERSION"), " (Linux)"),
-        )
+        .header(header::USER_AGENT, USER_AGENT)
         .header(header::ACCEPT, "application/json")
         .header("hardware_id", hardware)
 }

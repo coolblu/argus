@@ -440,7 +440,8 @@ impl Connection {
         let account = state.account.as_mut().ok_or(EXPIRED)?;
         self.checked(account.ready(&self.vault, false).await)?;
         let id = account.camera(source)?;
-        let ticket = self.checked(account.api().ticket().await)?;
+        let request = observe::start("ring_ticket");
+        let ticket = self.checked(request.result(account.api().ticket().await))?;
         Ok((id, ticket, self.status.subscribe()))
     }
 }

@@ -205,6 +205,14 @@ limit bounds the extra lookup. The `ring_shared` diagnostic stage records
 the outcome of the additional request without device or account data.
 A camera in the list still needs a successful Live View test.
 
+For Live View, Argus identifies itself on the WebSocket upgrade as well
+as the HTTP requests. The [community streaming client](https://github.com/dgreif/ring/blob/main/packages/ring-client-api/streaming/webrtc-connection.ts)
+reports that omitting the User-Agent can end the connection immediately.
+Check `ring_ticket`, `ring_signal_tls`, `ring_upgrade`, `ring_offer` and
+`ring_answer` in order, then `first_keyframe`. These stages record
+timings and fixed error codes. Keep account data, handshake payloads,
+network addresses and images out of diagnostics.
+
 Start with Amazon's official examples before considering an unofficial
 client. [Ring API Hello World](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/README.md#L76-L128)
 ([MIT](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/LICENSE)) demonstrates capabilities and event history.
