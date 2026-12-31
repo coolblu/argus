@@ -160,9 +160,11 @@ impl Service {
                 .unwrap_or(false)
                 && plan.selected.as_ref() == Some(id)
                 && plan.running()
-                && self.resume().is_err()
             {
-                observe::incident("resume", "storage", None);
+                if self.resume().is_err() {
+                    observe::incident("resume", "storage", None);
+                }
+                self.monitor.restored.notify_one();
             }
         }
     }

@@ -15,6 +15,8 @@ struct Queue {
     sequence: u64,
     bytes: usize,
     parts: VecDeque<Part>,
+    audio: super::audio::Coverage,
+    ticks: u64,
     closed: bool,
 }
 
@@ -70,6 +72,11 @@ impl Default for Feed {
 impl Feed {
     pub(super) fn speaker(&self) -> Result<std::sync::MutexGuard<'_, super::talk::Speaker>> {
         self.speaker.lock().map_err(|_| Fault("interrupted"))
+    }
+
+    pub(super) fn audio(&self) -> (super::audio::Coverage, u64) {
+        let queue = self.queue.borrow();
+        (queue.audio, queue.ticks)
     }
 
     pub(super) fn close(&self) {
@@ -196,7 +203,11 @@ impl Stream {
             bytes: bytes.into(),
             sound,
         };
-        self.feed.queue.send_modify(|q| q.push(part));
+        self.feed.queue.send_modify(|q| {
+            q.audio = self.audio.coverage;
+            q.ticks += u64::from(ticks);
+            q.push(part);
+        });
         Ok(())
     }
 }

@@ -46,7 +46,8 @@ impl Video {
         if !self.group.frames.is_empty()
             && self.held.len() < 12
             && self.held_bytes < MAX_FRAME
-            && now.saturating_duration_since(frame.stamp.arrived) < Duration::from_millis(220)
+            && now.saturating_duration_since(frame.stamp.arrived)
+                < Duration::from_millis(super::super::audio::MAX_WAIT_MS)
             && !self.group.audio.covers(frame.stamp.time)
         {
             return None;

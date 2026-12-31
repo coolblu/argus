@@ -38,6 +38,15 @@ export function mount({root, t, language, h, icon, size, stamp, request, adminSw
   const bytes = n => finite(n) ? size(n) : empty
   const rate = n => finite(n) ? size(n) + "/s" : empty
   const time = n => !finite(n) ? empty : n < 1000 ? num(n) + " µs" : n < 1000000 ? num(n / 1000) + " ms" : num(n / 1000000) + " s"
+  function liveSound(c) {
+    if (!finite(c.live_audio_ms)) return ""
+    const notes = [[tr("Live audio","Âm thanh trực tiếp"), c.live_audio_ms]]
+    if (c.live_fill_ms) notes.push([tr("Silence added","Bù im lặng"), c.live_fill_ms])
+    if (c.audio_gap_ms) notes.push([tr("Input gaps","Ngắt đầu vào"), c.audio_gap_ms])
+    if (c.audio_late_ms) notes.push([tr("Late","Đến trễ"), c.audio_late_ms])
+    if (c.audio_skew_ms > 220) notes.push([tr("Clock offset","Độ lệch đồng hồ"), c.audio_skew_ms])
+    return `<small class="sound-stats">${notes.map(([label,ms]) => `<span>${label} ${ms ? time(ms*1000) : "0 ms"}</span>`).join(" ")}</small>`
+  }
   const lines = entries => `<dl class="readings">${entries.map(([label,value]) =>
     `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>`
   const parts = {app: "Argus", host: tr("Linux host","Máy Linux"), work: tr("Stages","Công đoạn"), log: tr("Incidents","Sự cố")}
@@ -161,7 +170,8 @@ export function mount({root, t, language, h, icon, size, stamp, request, adminSw
       ${cams == null ? `<p>${unknown}</p>` : !cams.length ? `<p>${tr("No active camera sessions.","Hiện không có phiên camera.")}</p>` :
         cams.map(c => `<div class="session-row"><strong>#${c.camera} · ${h(t[c.state] || c.state)}</strong>
           <small>${num(c.frames)} ${t.verifiedFrames} · ${bytes(c.video_bytes)}</small>
-          ${c.watch ? `<small>${num(c.viewers)} ${tr("viewers","người xem")}</small>` : ""}
+          ${liveSound(c)}
+          ${c.watch ? `<small>${num(c.viewers)} ${tr(c.viewers === 1 ? "viewer" : "viewers","người xem")}</small>` : ""}
           <small>${tr("Queue peak","Đỉnh hàng đợi")} ${num(c.queue_peak)} · ${tr("Interruptions","Gián đoạn")} ${num(c.interruptions)}</small>
           <small>${tr("Total verification incl. wait","Tổng xác minh gồm chờ")} ${time(c.verification_us)}</small></div>`).join("")}
       </section></div>

@@ -618,7 +618,7 @@ impl Jobs {
             .filter(|(_, job)| job.cancel.is_some())
             .map(|(&id, job)| {
                 let s = &job.state;
-                serde_json::json!({
+                let mut row = serde_json::json!({
                     "camera": id, "state": s.phase, "session": s.session,
                     "started_ms": s.began, "last_group_ms": s.last_group_ms,
                     "frames": s.frames, "video_bytes": s.received_bytes, "audio_bytes": s.audio_bytes,
@@ -626,7 +626,16 @@ impl Jobs {
                     "interruptions": s.interruptions, "error": s.error,
                     "verification_us": s.verify_us, "watch": s.watch,
                     "viewers": job.viewers.len()
-                })
+                });
+                if let Some(feed) = &job.feed {
+                    let (sound, total) = feed.audio();
+                    row["live_audio_ms"] = (sound.used / 48).into();
+                    row["live_fill_ms"] = (total.saturating_sub(sound.used) / 48).into();
+                    row["audio_gap_ms"] = (sound.gap / 48).into();
+                    row["audio_late_ms"] = (sound.late / 48).into();
+                    row["audio_skew_ms"] = (sound.skew / 48).into();
+                }
+                row
             })
             .collect::<Vec<_>>();
         result.sort_by_key(|r| r["camera"].as_i64());
@@ -1028,6 +1037,52 @@ mod tests {
             feed: Some(live::Feed::default()),
             save_from: None,
         }
+    }
+
+    #[test]
+    fn live_audio_counters_separate_late_packets_from_missing_input() -> Result<()> {
+        let jobs = Jobs::default();
+        let job = shared_view();
+        let mut stream = live::Stream::new(job.feed.clone().ok_or(STREAM)?);
+        jobs.guard()?.insert(7, job);
+        let now = Instant::now();
+        let stamp = |time| audio::Anchor {
+            time,
+            arrived: now,
+            sender: Some(time),
+        };
+        let format = Format::h264(
+            &[
+                0x67, 0x42, 0xc0, 0x0a, 0xa6, 0x9e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0x52, 0x10,
+            ],
+            &[0x68, 0xce, 0x3c, 0x80],
+        )?;
+        let key = |time| Frame {
+            time,
+            key: true,
+            data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 5]),
+        };
+        stream.audio.video(audio::Anchor {
+            sender: Some(28_800),
+            ..stamp(0)
+        });
+        stream.picture(&key(0), &format)?;
+        for i in [0, 1, 5, 6, 7] {
+            stream.audio.packet(stamp(i * 960), &[0xf8, 5])?;
+        }
+        stream.picture(&key(18_000), &format)?;
+        for i in 8..20 {
+            stream.audio.packet(stamp(i * 960), &[0xf8, 5])?;
+        }
+        stream.picture(&key(36_000), &format)?;
+        let sessions = jobs.diagnostics().ok_or(STREAM)?;
+        let s = &sessions[0];
+        assert_eq!(s["live_audio_ms"], 300);
+        assert_eq!(s["live_fill_ms"], 100);
+        assert_eq!(s["audio_gap_ms"], 60);
+        assert_eq!(s["audio_late_ms"], 40);
+        assert_eq!(s["audio_skew_ms"], 600);
+        Ok(())
     }
 
     #[test]

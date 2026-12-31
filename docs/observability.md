@@ -49,6 +49,16 @@ Check skipped slots even when the newest valid one is fresh.
    `video_bytes` and `audio_bytes` measure encoded payload in checked groups.
    Earlier snapshots omit `audio_bytes`. A nonzero value confirms that an
    audio track is present. It cannot tell you whether the scene was silent.
+   Direct live sessions also report milliseconds of source audio included
+   in the live stream (`live_audio_ms`) and silence added to keep the
+   transport playing (`live_fill_ms`). `audio_gap_ms` counts gaps between
+   incoming audio timestamps, including possible silence suppression.
+   `audio_late_ms` counts packets arriving after their live interval closed,
+   by duration. These values can overlap. Do not add them to infer lost
+   coverage. `audio_skew_ms` is the largest absolute difference between the
+   relative sender clocks and the initial arrival offset. Offsets beyond
+   the 220 ms buffer use arrival timing. These counters describe live
+   delivery. Check saved clips separately.
    A null list indicates a busy lock. An empty list means no active local
    jobs. `viewers` counts registered on-demand viewers. Watching a recording
    does not register a separate capture job. In the loopback lab, `linked_free` reports spare
@@ -147,9 +157,9 @@ is opened to generate a report.
 
 ## Retention and privacy
 
-The sampler keeps one hour in memory. At startup, roughly once per
-minute and when new incidents are observed, it writes the latest report
-into one of 96 rotating slots under `data/diagnostics`. Each slot covers
+The sampler keeps one hour in memory and saves a report at startup,
+roughly once per minute, after restoring the selected drive and when it
+sees new incidents. It rotates through 96 slots in `data/diagnostics`. Each slot covers
 15 minutes and is capped at 64 KiB, for at most 6 MiB of completed
 snapshots. Slots are replaced on use. An interrupted write can leave a
 staging file. There are eight staging names, `.pending-0` through

@@ -349,11 +349,14 @@ def agent_reports(app):
     camera = dict(camera=1, state="viewing", session=1, started_ms=sample["at_ms"], last_group_ms=None,
                   frames=0, video_bytes=0, queue_peak=0, groups=0, interruptions=0, error=None,
                   verification_us=0, watch=True, viewers=1)
-    for row in [camera, dict(camera, audio_bytes=2400)]:
+    live = dict(camera, audio_bytes=2400, live_audio_ms=300, live_fill_ms=100,
+                audio_gap_ms=60, audio_late_ms=40, audio_skew_ms=600)
+    for row in [camera, dict(camera, audio_bytes=2400), live]:
         current = write({**sample, "pipeline": {**sample["pipeline"], "camera_sessions": [row]}})
         assert run(["--full"], 0)["report"]["pipeline"]["camera_sessions"] == [row]
         current.unlink()
-    for invalid in [{"audio_bytes": "unpublished"}, {"audio_bytes": -1}, {"audio_samples": 1}]:
+    for invalid in [{"audio_bytes": "unpublished"}, {"audio_bytes": -1}, {"audio_samples": 1},
+                    {"live_fill_ms": 5}, {**live, "audio_late_ms": -1}]:
         row = {**camera, **invalid}
         bad = write({**sample, "pipeline": {**sample["pipeline"], "camera_sessions": [row]}})
         assert run(["--full"], 2)["error"] == "no_readable_snapshot"

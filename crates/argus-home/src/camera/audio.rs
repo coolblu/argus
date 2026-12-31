@@ -18,8 +18,21 @@ struct Sample {
     data: Bytes,
 }
 
+pub(super) const MAX_WAIT_MS: u64 = 220;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Coverage {
+    pub(super) used: u64,
+    pub(super) gap: u64,
+    pub(super) late: u64,
+    pub(super) skew: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Audio {
+    pub(super) coverage: Coverage,
+    received_until: Option<i64>,
+    played_until: Option<i64>,
     video: Option<Anchor>,
     clock: Option<Anchor>,
     first: Option<i64>,
@@ -63,6 +76,19 @@ impl Audio {
         while self.queue.len() >= 4800 || self.bytes + data.len() > 2 * 1024 * 1024 {
             self.pop().ok_or(Fault("size"))?;
         }
+        let end = stamp.time.saturating_add(i64::from(ticks));
+        if let Some(last) = self.received_until
+            && stamp.time > last
+        {
+            self.coverage.gap = self.coverage.gap.saturating_add(stamp.time.abs_diff(last));
+        }
+        self.received_until = Some(end.max(self.received_until.unwrap_or(end)));
+        if self
+            .played_until
+            .is_some_and(|t| stamp.time.saturating_add(i64::from(ticks / 2)) < t)
+        {
+            self.coverage.late += u64::from(ticks);
+        }
         self.bytes += data.len();
         self.queue.push_back(Sample {
             at: stamp.time,
@@ -78,15 +104,20 @@ impl Audio {
         Some(p)
     }
 
+    fn correction(&self) -> Option<i64> {
+        let (v, a) = (self.video?, self.clock?);
+        v.sender?
+            .checked_sub(a.sender?)?
+            .checked_sub(delta(v.arrived, a.arrived))
+    }
+
     fn position(&self, time: i64) -> Option<i64> {
         let (v, a) = (self.video?, self.clock?);
-        let arrival = delta(v.arrived, a.arrived);
-        let offset = v
-            .sender
-            .zip(a.sender)
-            .and_then(|(x, y)| x.checked_sub(y))
-            .filter(|n| n.abs_diff(arrival) <= 48_000)
-            .unwrap_or(arrival);
+        let correction = self
+            .correction()
+            .filter(|n| n.unsigned_abs() <= MAX_WAIT_MS * 48)
+            .unwrap_or(0);
+        let offset = delta(v.arrived, a.arrived) + correction;
         a.time
             .checked_add(offset)?
             .checked_add(at_rate(time.checked_sub(v.time)?))
@@ -116,6 +147,10 @@ impl Audio {
         );
         let mut cursor = start.saturating_add(self.written - elapsed);
         let end = start.saturating_add(goal - elapsed);
+        self.played_until = Some(end);
+        if let Some(shift) = self.correction() {
+            self.coverage.skew = self.coverage.skew.max(shift.unsigned_abs());
+        }
         let mut audio = Sound::default();
         while let Some(next) = self.queue.front() {
             let mid = next.at.saturating_add(i64::from(next.ticks / 2));
@@ -128,6 +163,7 @@ impl Audio {
             }
             cursor += silence(&mut audio, sample.at.saturating_sub(cursor))?;
             audio.push(sample.data, sample.ticks)?;
+            self.coverage.used += u64::from(sample.ticks);
             cursor = cursor.saturating_add(i64::from(sample.ticks));
         }
         if audio.packets.is_empty() {
@@ -250,6 +286,41 @@ mod tests {
         for (i, sample) in merged.packets.iter().enumerate() {
             assert_eq!(sample.as_ref(), &[0x18, u8::try_from(i)?]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inconsistent_reports_cannot_move_sound_past_the_live_buffer() -> Result<()> {
+        let mut audio = Audio::default();
+        let now = Instant::now();
+        let mut next = 0_u8;
+        let mut heard = Vec::new();
+        for n in 0..15_i64 {
+            let start = n * 9600;
+            let jump = match n {
+                4..=6 => 28_800,
+                10 => -24_000,
+                _ => 0,
+            };
+            audio.video(Anchor {
+                time: n * 18_000,
+                arrived: now + Duration::from_millis(n.unsigned_abs() * 200),
+                sender: Some(start + jump),
+            });
+            while i64::from(next) * 2880 < start + 9600 {
+                let time = i64::from(next) * 2880;
+                let stamp = Anchor {
+                    time,
+                    arrived: now + Duration::from_millis(u64::from(next) * 60),
+                    sender: Some(time),
+                };
+                audio.packet(stamp, &[0x18, next])?;
+                next += 1;
+            }
+            let part = audio.take(n * 18_000, 18_000)?.ok_or(Fault("audio"))?;
+            heard.extend(part.packets.iter().map(|p| p[1]));
+        }
+        assert_eq!(heard, (0..50).collect::<Vec<_>>());
         Ok(())
     }
 

@@ -389,12 +389,27 @@ def drive_startup(app):
                     pending = app.home()
                     assert pending["destination"]["connecting"]
                     assert pending["storage"]["state"] == "offline" and pending["storage"]["available"] == 0
+                    started = json.loads(app.request("/api/admin/diagnostics"))["started_ms"]
+
+                    def saved_state(state):
+                        deadline = time.monotonic() + 3
+                        while time.monotonic() < deadline:
+                            for path in (app.root / "diagnostics").glob("*.json"):
+                                report = json.loads(path.read_bytes())
+                                if (report["started_ms"] == started
+                                        and report["pipeline"]["storage"]["state"] == state):
+                                    return
+                            time.sleep(0.02)
+                        raise AssertionError(f"agent report did not reach {state} during restore")
+
+                    saved_state("offline")
                     assert not (app.root / "media").exists()
                     active[1].set()
                     assert archive[0].wait(5)
                     status = app.home()
                     assert status["destination"]["label"] == "Current" and not status["destination"]["connecting"]
                     assert status["storage"]["state"] == "ready"
+                    saved_state("ready")
                     options = json.loads(app.request("/api/storage"))
                     assert [(d["label"], d["state"]) for d in options["locations"]] == [
                         ("Unavailable", "offline"), ("Current", "ready")]
