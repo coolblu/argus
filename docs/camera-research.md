@@ -208,9 +208,11 @@ A camera in the list still needs a successful Live View test.
 For Live View, Argus identifies itself on the WebSocket upgrade as well
 as the HTTP requests. The [community streaming client](https://github.com/dgreif/ring/blob/main/packages/ring-client-api/streaming/webrtc-connection.ts)
 reports that omitting the User-Agent can end the connection immediately.
-Check `ring_ticket`, `ring_signal_tls`, `ring_upgrade`, `ring_offer` and
-`ring_answer` in order, then `first_keyframe`. These stages record
-timings and fixed error codes. Keep account data, handshake payloads,
+Check `ring_ticket`, `ring_signal_tls`, `ring_upgrade`, `ring_offer`,
+`ring_answer` and `ring_activate` in order, then `first_keyframe`.
+A `ring_signal` incident identifies the failed read or message check
+using a fixed code. Status notices cannot interrupt a call or change its
+selected camera. Keep account data, handshake payloads,
 network addresses and images out of diagnostics.
 
 Start with Amazon's official examples before considering an unofficial

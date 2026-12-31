@@ -79,6 +79,11 @@ async fn mapped_address(socket: &UdpSocket) -> Option<SocketAddr> {
     binding(socket, server).await
 }
 
+fn signal_error(code: &'static str) -> Fault {
+    observe::incident("ring_signal", code, None);
+    STREAM
+}
+
 struct Dialog {
     id: String,
     camera: u64,
@@ -100,30 +105,51 @@ impl Dialog {
     }
 
     fn handle(&mut self, message: &Value, peer: &mut Peer) -> Result<Option<Value>> {
-        let body = &message["body"];
-        if message.get("dialog_id").is_some_and(|id| id != &self.id)
-            || body.get("doorbot_id").is_some_and(|id| {
-                id != self.camera
-                    && id.as_str().and_then(|v| v.parse::<u64>().ok()) != Some(self.camera)
-            })
-            || self
-                .session
-                .as_ref()
-                .zip(body.get("session_id"))
-                .is_some_and(|(a, b)| b != a)
-        {
-            return Err(STREAM);
+        let method = message["method"]
+            .as_str()
+            .ok_or_else(|| signal_error("method"))?;
+        if matches!(
+            method,
+            "notification" | "camera_started" | "stream_info" | "pong"
+        ) {
+            return Ok(None);
         }
-        match message["method"].as_str().ok_or(STREAM)? {
+        let body = &message["body"];
+        if let Some(id) = message.get("dialog_id")
+            && id != &self.id
+        {
+            return Err(signal_error(if id.is_null() || id == "" {
+                "empty_dialog"
+            } else {
+                "other_dialog"
+            }));
+        }
+        if body.get("doorbot_id").is_some_and(|id| {
+            id != self.camera
+                && id.as_str().and_then(|v| v.parse::<u64>().ok()) != Some(self.camera)
+        }) {
+            return Err(signal_error("other_camera"));
+        }
+        if self
+            .session
+            .as_ref()
+            .zip(body.get("session_id"))
+            .is_some_and(|(a, b)| b != a)
+        {
+            return Err(signal_error("other_session"));
+        }
+        match method {
             "session_created" | "session_started" => {
                 let session = body["session_id"]
                     .as_str()
                     .filter(|v| !v.is_empty() && v.len() <= 256)
-                    .ok_or(STREAM)?;
+                    .ok_or_else(|| signal_error("session"))?;
                 self.session = Some(session.to_owned());
             }
             "sdp" => {
-                let sdp = body["sdp"].as_str().ok_or(STREAM)?;
+                let sdp = body["sdp"]
+                    .as_str()
+                    .ok_or_else(|| signal_error("description"))?;
                 observe::start("ring_answer").result(peer.answer(sdp))?;
                 self.answered = true;
             }
@@ -256,14 +282,19 @@ impl Call {
                 let (n,source)=incoming.map_err(|_|STREAM)?;
                 return self.peer.packet(Instant::now(),source,&buf[..n]);
             },
-            incoming=self.socket.next()=>incoming.ok_or(STREAM)?.map_err(|_|STREAM)?,
+            incoming=self.socket.next()=>incoming.ok_or_else(||signal_error("end"))?.map_err(|_|signal_error("read"))?,
         };
         match message {
             Message::Text(_) | Message::Binary(_) => {
-                let value: Value =
-                    serde_json::from_slice(&message.into_data()).map_err(|_| STREAM)?;
+                let value: Value = serde_json::from_slice(&message.into_data())
+                    .map_err(|_| signal_error("json"))?;
                 if let Some(reply) = self.dialog.handle(&value, &mut self.peer)? {
-                    self.send(reply).await?;
+                    observe::start(if reply["method"] == "activate_session" {
+                        "ring_activate"
+                    } else {
+                        "ring_pong"
+                    })
+                    .result(self.send(reply).await)?;
                 }
             }
             Message::Close(_) => return Err(Fault("ring_ended")),
@@ -412,6 +443,40 @@ mod tests {
         .map_err(|_| STREAM)?;
         sent?;
         assert_eq!(mapping, Some(SocketAddr::from(([1, 1, 1, 1], 50000))));
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_status_cannot_interrupt_or_change_a_call() -> Result<()> {
+        let mut dialog = Dialog {
+            id: random_id()?,
+            camera: 27,
+            session: None,
+            answered: true,
+            active: false,
+        };
+        let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
+        let mut notice = json!({
+            "method": "notification", "dialog_id": random_id()?,
+            "body": {"doorbot_id": 28, "session_id": random_id()?}
+        });
+        for name in ["notification", "camera_started", "stream_info", "pong"] {
+            notice["method"] = json!(name);
+            assert_eq!(
+                dialog.handle(&notice, &mut peer),
+                Ok(None),
+                "Unrelated status interrupted Live View"
+            );
+            assert!(dialog.session.is_none() && !dialog.active);
+        }
+        notice["method"] = json!("session_started");
+        assert!(dialog.handle(&notice, &mut peer).is_err());
+        assert!(dialog.session.is_none() && !dialog.active);
+        let selected = json!({"method":"session_created","dialog_id":dialog.id,
+                             "body":{"doorbot_id":27, "session_id":random_id()?}});
+        let activate = dialog.handle(&selected, &mut peer)?.ok_or(STREAM)?;
+        assert_eq!(activate["body"], selected["body"]);
+        assert_eq!(activate["method"], "activate_session");
         Ok(())
     }
 
