@@ -53,7 +53,10 @@ async fn reply(
     assert_eq!(req.headers()["hardware_id"].as_bytes().len(), 36);
     assert_eq!(
         req.method(),
-        if step.route.ends_with("ring_devices") {
+        if matches!(
+            step.route,
+            "/clients_api/ring_devices" | "/device_info/v3/devices"
+        ) {
             "GET"
         } else {
             "POST"
@@ -178,6 +181,7 @@ async fn temporary_login_exposes_one_preview_and_does_not_survive_a_restart() ->
         authorize(200)?,
         register(),
         devices(),
+        shared(200, json!({"devices":[]})),
         Exchange {
             host: SIGNAL,
             route: "/api/v1/clap/ticket/request/signalsocket",
@@ -211,9 +215,11 @@ async fn saved_access_rotates_after_restart_and_expired_access_can_be_forgotten(
         authorize(200)?,
         register(),
         devices(),
+        shared(200, json!({"devices":[]})),
         authorize(200)?,
         register(),
         devices(),
+        shared(200, json!({"devices":[]})),
         authorize(400)?,
     ]);
     WIRE.scope(RefCell::new(wire), async {
@@ -277,6 +283,167 @@ async fn denied_connection_leaves_no_authorization_or_automatic_retry() -> Resul
         assert!(WIRE.with(|q| q.borrow().is_empty()));
         assert_eq!(link.overview(Viewer::Owner)["phase"], "off");
         assert!(link.vault.load()?.is_none());
+        fs::remove_dir(root)?;
+        Ok(())
+    })
+    .await
+}
+
+fn shared(status: u16, response: Value) -> Exchange {
+    Exchange {
+        host: API,
+        route: "/device_info/v3/devices",
+        status,
+        response,
+    }
+}
+
+fn empty_devices() -> Exchange {
+    Exchange {
+        response: json!({"doorbots":[],"authorized_doorbots":[],"stickup_cams":[]}),
+        ..devices()
+    }
+}
+
+#[tokio::test]
+async fn a_shared_doorbell_can_be_selected_when_the_legacy_list_is_empty() -> Result<()> {
+    let wire = VecDeque::from([
+        authorize(412)?,
+        authorize(200)?,
+        register(),
+        empty_devices(),
+        shared(
+            200,
+            json!({"devices":[
+                {"id":81,"kind":"chime","description":"Hall"},
+                {"id":82,"kind":"base_station_v1","description":"Hub"},
+                {"id":83,"kind":"lpd_v2","description":"Porch","owned":false},
+                {"id":"not-a-camera","kind":"sensor"},
+                {"id":84,"kind":"cocoa_camera","description":"Garden","owned":false},
+                {"id":"85","kind":"cocoa_doorbell_v4w","description":"Side","owned":false},
+                {"id":86,"kind":"lpd_v3","description":"Entry","owned":false},
+                {"id":87,"kind":"lpd_v1","description":"Shed","owned":false}
+            ]}),
+        ),
+        Exchange {
+            host: SIGNAL,
+            route: "/api/v1/clap/ticket/request/signalsocket",
+            status: 200,
+            response: json!({"ticket":random_id()?}),
+        },
+        empty_devices(),
+        shared(200, json!({"devices":[]})),
+    ]);
+    WIRE.scope(RefCell::new(wire), async {
+        let root = std::env::temp_dir().join(random_id()?);
+        fs::create_dir(&root)?;
+        let link = Connection::new(&root, false);
+        let first = connect(&link, false).await?;
+        assert_eq!(first["partial"], false);
+        let cameras = first["cameras"].as_array().ok_or(UNAVAILABLE)?;
+        let names: Vec<_> = cameras.iter().filter_map(|c| c["name"].as_str()).collect();
+        assert_eq!(names, ["Porch", "Garden", "Side", "Entry", "Shed"]);
+        assert!(
+            cameras
+                .iter()
+                .all(|camera| { camera.as_object().is_some_and(|fields| fields.len() == 2) })
+        );
+        let raw = cameras[0]["source"].as_str().ok_or(UNAVAILABLE)?;
+        let revision = first["status"]["revision"]
+            .as_str()
+            .ok_or(UNAVAILABLE)?
+            .to_owned();
+        let selected = format!("{revision}/{raw}");
+        assert_eq!(link.selection(Viewer::Owner, &selected)?, raw);
+        assert_eq!(
+            link.selection(Viewer::Member, &selected),
+            Err(Fault("ring_owner"))
+        );
+        let (id, _, _) = link.ticket(raw).await?;
+        assert_eq!(id, 83);
+        let next = link
+            .manage(Viewer::Owner, Command::Cameras { revision })
+            .await?;
+        assert_eq!(next["cameras"], json!([]));
+        assert_eq!(next["partial"], false);
+        assert_eq!(
+            link.selection(Viewer::Owner, &selected),
+            Err(Fault("ring_missing"))
+        );
+        assert!(WIRE.with(|q| q.borrow().is_empty()));
+        fs::remove_dir(root)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn mixed_accounts_keep_working_through_shared_lookup_errors() -> Result<()> {
+    let wire = VecDeque::from([
+        authorize(412)?,
+        authorize(200)?,
+        register(),
+        devices(),
+        shared(503, json!({})),
+        Exchange {
+            response: json!({
+                "authorized_doorbots":[{"id":123_456,"description":"Porch"}],
+                "stickup_cams":[{"id":104,"description":"Side"}]
+            }),
+            ..devices()
+        },
+        shared(
+            200,
+            json!({"devices":[
+                {"id":123_456,"kind":"lpd_v1","description":"Same porch"},
+                {"id":104,"kind":"stickup_cam","description":"Duplicate"},
+                {"id":"118","kind":"stickup_cam_mini_v2","description":"Back"},
+                {"id":106,"kind":"unknown","description":"Unrelated"},
+                {"id":0,"kind":"doorbell","description":"Bad id"},
+                {"id":108,"kind":{"unexpected":true},"description":5},
+                {"id":"bad","kind":"lpd_v1"},
+                {"kind":"camera_unrecognized"}
+            ]}),
+        ),
+        empty_devices(),
+        shared(200, json!({"unrecognized":[]})),
+        Exchange {
+            status: 401,
+            response: json!({}),
+            ..devices()
+        },
+        shared(200, json!({"devices":[]})),
+    ]);
+    WIRE.scope(RefCell::new(wire), async {
+        let root = std::env::temp_dir().join(random_id()?);
+        fs::create_dir(&root)?;
+        let link = Connection::new(&root, false);
+        let first = connect(&link, false).await?;
+        assert_eq!(first["partial"], true);
+        let revision = first["status"]["revision"].as_str().ok_or(UNAVAILABLE)?;
+        let query = || Command::Cameras {
+            revision: revision.to_owned(),
+        };
+        let merged = link.manage(Viewer::Owner, query()).await?;
+        assert_eq!(merged["partial"], false);
+        assert_eq!(merged["cameras"].as_array().map(Vec::len), Some(3));
+        assert_eq!(merged["cameras"][0], first["cameras"][0]);
+        assert_eq!(merged["cameras"][1]["name"], "Side");
+        assert_eq!(merged["cameras"][2]["name"], "Back");
+        let missing = link.manage(Viewer::Owner, query()).await?;
+        assert_eq!(missing["partial"], true);
+        assert_eq!(missing["cameras"], json!([]));
+        let raw = merged["cameras"][2]["source"].as_str().ok_or(UNAVAILABLE)?;
+        assert_eq!(
+            link.selection(Viewer::Owner, &format!("{revision}/{raw}")),
+            Err(UNAVAILABLE)
+        );
+        assert_eq!(
+            link.manage(Viewer::Owner, query()).await,
+            Err(Fault("ring_expired"))
+        );
+        assert_eq!(link.overview(Viewer::Owner)["phase"], "expired");
+        assert!(WIRE.with(|q| q.borrow().is_empty()));
         fs::remove_dir(root)?;
         Ok(())
     })

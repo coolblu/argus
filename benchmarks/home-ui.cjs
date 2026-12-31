@@ -270,3 +270,72 @@ test("Closing a Ring challenge clears the form and does not retry a refused conn
   assert.equal(submitted,2)
   assert.deepEqual(errors,[])
 })
+
+
+test("Ring can refresh a shared camera list without another sign-in or preview", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
+  t.after(() => browser.close())
+  const errors = []
+  const ring = { phase: "ready", revision: "linked", remembered: true }
+  const page = await open(browser, errors, null, ring)
+  const dialog = page.getByRole("dialog")
+  const camera = { name: "Porch", source: "ring:first" }
+  const actions = []
+  await page.route(origin + "/api/ring", route => {
+    actions.push(route.request().postDataJSON())
+    const cameras = actions.length > 2 ? [camera] : []
+    return route.fulfill({ json: { status: ring, cameras, partial: [1, 3].includes(actions.length) } })
+  })
+  await page.getByRole("button", { name: "Ring", exact: true }).click()
+  await dialog.getByRole("button", { name: /Choose cameras/ }).click()
+  await dialog.getByRole("heading", { name: "Ring cameras" }).waitFor()
+  const retry = dialog.getByRole("button", { name: "Try again", exact: true })
+  assert.equal(await dialog.getByText(/shared cameras/i).count(), 1, "Show a failed shared lookup even when there are no owned devices")
+  assert.equal(await dialog.getByText(/No cameras found/).count(), 0)
+  await retry.click()
+  await dialog.getByText(/No cameras found/).waitFor()
+  await retry.click()
+  await dialog.getByRole("button", { name: /Porch/ }).waitFor()
+  assert.equal(await dialog.getByText(/shared cameras/i).count(), 1)
+  await retry.click()
+  await dialog.getByText(/Choose a camera to preview/).waitFor()
+  assert.equal(await dialog.getByRole("button", { name: /Porch/ }).count(), 1)
+  assert.equal(await retry.count(), 0)
+  assert.deepEqual(actions, Array(4).fill({ action: "cameras", revision: "linked" }))
+  assert.deepEqual(errors, [])
+})
+
+test("A second session changing the Ring account invalidates an open picker", async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
+  t.after(() => browser.close())
+  const errors = []
+  const ring = { phase: "ready", revision: "first", remembered: true }
+  const page = await open(browser, errors, null, ring)
+  const dialog = page.getByRole("dialog")
+  const actions = []
+  await page.route(origin + "/api/ring", route => {
+    const request = route.request().postDataJSON()
+    actions.push(request)
+    if (request.revision !== ring.revision) {
+      return route.fulfill({ status: 409, json: { error: "ring_changed" } })
+    }
+    const cameras = ring.revision === "first" ? [] : [{ name: "Second home", source: "ring:other" }]
+    return route.fulfill({ json: { status: ring, cameras, partial: false } })
+  })
+  await page.getByRole("button", { name: "Ring", exact: true }).click()
+  await dialog.getByRole("button", { name: /Choose cameras/ }).click()
+  const retry = dialog.getByRole("button", { name: "Try again", exact: true })
+  await retry.waitFor()
+  ring.revision = "second"
+  const refreshed = page.waitForResponse(origin + "/api/home")
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))
+  await (await refreshed).finished()
+  await retry.click()
+  await dialog.getByText(/Ring setup changed|Second home/).first().waitFor()
+  assert.deepEqual(actions, Array(2).fill({ action: "cameras", revision: "first" }))
+  assert.equal(await dialog.getByText("Second home").count(), 0)
+  await dialog.getByRole("button", { name: /Choose cameras/ }).click()
+  await dialog.getByRole("button", { name: /Second home/ }).waitFor()
+  assert.deepEqual(actions.at(-1), { action: "cameras", revision: "second" })
+  assert.deepEqual(errors, [])
+})

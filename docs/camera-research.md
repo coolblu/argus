@@ -196,6 +196,15 @@ only for a chosen camera. Account access, provider eligibility, firmware
 and network compatibility require real-device verification. Synthetic
 tests cover account lifecycle and video reception independently.
 
+New [shared-device permissions](https://github.com/python-ring-doorbell/python-ring-doorbell/issues/568#issuecomment-7869730624)
+can leave the original camera list empty. The additional
+[device inventory](https://github.com/dgreif/ring/pull/1924) also
+contains non-video devices. Home filters by [camera family](https://github.com/python-ring-doorbell/python-ring-doorbell/blob/master/ring_doorbell/const.py)
+and combines results by ID, keeping existing names. A four-second
+limit bounds the extra lookup. The `ring_shared` diagnostic stage records
+the outcome of the additional request without device or account data.
+A camera in the list still needs a successful Live View test.
+
 Start with Amazon's official examples before considering an unofficial
 client. [Ring API Hello World](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/README.md#L76-L128)
 ([MIT](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/LICENSE)) demonstrates capabilities and event history.

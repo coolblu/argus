@@ -56,6 +56,7 @@ fn inventory(devices: Devices) -> Result<Vec<Choice>> {
         .into_iter()
         .chain(devices.authorized_doorbots)
         .chain(devices.stickup_cams)
+        .chain(devices.additional.into_iter().flatten())
     {
         if device.id == 0 || result.iter().any(|c| c.camera == device.id) {
             continue;
@@ -146,6 +147,7 @@ struct Account {
     access: Zeroizing<String>,
     expires: Instant,
     cameras: Vec<Choice>,
+    partial: bool,
     listed: Option<Instant>,
 }
 
@@ -170,6 +172,7 @@ impl Account {
             access: Zeroizing::default(),
             expires: Instant::now(),
             cameras: Vec::new(),
+            partial: false,
             listed: None,
         }
     }
@@ -213,7 +216,13 @@ impl Account {
                 .listed
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(300))
         {
-            self.cameras = inventory(self.api().list().await?)?;
+            self.cameras.clear();
+            self.listed = None;
+            self.partial = true;
+            let devices = self.api().list().await?;
+            let partial = devices.additional.is_none();
+            self.cameras = inventory(devices)?;
+            self.partial = partial;
             self.listed = Some(Instant::now());
         }
         Ok(())
@@ -224,7 +233,11 @@ impl Account {
             .iter()
             .find(|c| c.source == source)
             .map(|c| c.camera)
-            .ok_or(Fault("ring_missing"))
+            .ok_or(if self.partial {
+                UNAVAILABLE
+            } else {
+                Fault("ring_missing")
+            })
     }
 }
 
@@ -378,7 +391,11 @@ impl Connection {
 
     fn choices(&self, state: &State) -> Value {
         let status = self.status.borrow();
-        json!({"status": *status, "cameras": state.account.as_ref().map(|a| &a.cameras)})
+        json!({
+            "status": *status,
+            "cameras": state.account.as_ref().map(|a| &a.cameras),
+            "partial": state.account.as_ref().is_some_and(|a| a.partial)
+        })
     }
 
     pub(crate) async fn manage(&self, viewer: Viewer, command: Command) -> Result<Value> {

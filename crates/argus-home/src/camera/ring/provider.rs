@@ -249,8 +249,28 @@ impl Api<'_> {
     }
 
     pub(super) async fn list(&self) -> Result<Devices> {
-        self.call(API, "/clients_api/ring_devices", Method::GET, Bytes::new())
-            .await
+        let (legacy, directory) = tokio::join!(
+            biased;
+            self.call::<Devices>(API, "/clients_api/ring_devices", Method::GET, Bytes::new()),
+            async {
+                let check = crate::observe::start("ring_shared");
+                let request = self.call::<Directory>(
+                    API,
+                    "/device_info/v3/devices",
+                    Method::GET,
+                    Bytes::new(),
+                );
+                let result = timeout(Duration::from_secs(4), request)
+                    .await
+                    .unwrap_or(Err(Fault("timeout")));
+                check.result(result)
+            }
+        );
+        let mut devices = legacy?;
+        devices.additional = directory
+            .ok()
+            .map(|d| d.devices.iter().filter_map(Entry::camera).collect());
+        Ok(devices)
     }
 
     pub(super) async fn ticket(&self) -> Result<Zeroizing<String>> {
@@ -274,6 +294,76 @@ impl Api<'_> {
 }
 
 #[derive(Deserialize)]
+struct Directory {
+    devices: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    #[serde(default)]
+    id: serde_json::Value,
+    #[serde(default)]
+    kind: serde_json::Value,
+    #[serde(default)]
+    description: serde_json::Value,
+}
+
+impl Entry {
+    fn camera(&self) -> Option<Device> {
+        let kind = self.kind.as_str()?;
+        let family = kind
+            .rsplit_once("_v")
+            .filter(|(_, v)| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(kind, |(family, _)| family);
+        if !matches!(
+            family,
+            "doorbot"
+                | "doorbell"
+                | "lpd"
+                | "jbox"
+                | "doorbell_oyster"
+                | "doorbell_portal"
+                | "doorbell_scallop"
+                | "doorbell_scallop_lite"
+                | "doorbell_graham_cracker"
+                | "doorbell_tahoe"
+                | "doorbell_sunray"
+                | "df_doorbell_clownfish"
+                | "newport_portal"
+                | "stickup_cam"
+                | "stickup_cam_elite"
+                | "stickup_cam_wired"
+                | "stickup_cam_longfin"
+                | "stickup_cam_lunar"
+                | "stickup_cam_mini"
+                | "stickup_cam_mini_ptz"
+                | "spotlightw"
+                | "hp_cam"
+                | "floodlight"
+                | "floodlight_pro"
+                | "cocoa_camera"
+                | "cocoa_doorbell"
+                | "cocoa_doorbell_v4w"
+                | "cocoa_floodlight"
+                | "cocoa_spotlight"
+                | "osprey_floodlight"
+                | "chromis_stickup"
+                | "hexa_camera_2"
+                | "hexa_camera_6"
+                | "onvif_camera"
+        ) {
+            return None;
+        }
+        let id = self
+            .id
+            .as_u64()
+            .or_else(|| self.id.as_str()?.parse().ok())?;
+        let description = self.description.as_str().map(str::to_owned);
+        Some(Device { id, description })
+    }
+}
+
+#[derive(Deserialize)]
 pub(super) struct Devices {
     #[serde(default)]
     pub(super) doorbots: Vec<Device>,
@@ -281,6 +371,8 @@ pub(super) struct Devices {
     pub(super) authorized_doorbots: Vec<Device>,
     #[serde(default)]
     pub(super) stickup_cams: Vec<Device>,
+    #[serde(skip)]
+    pub(super) additional: Option<Vec<Device>>,
 }
 
 #[derive(Deserialize)]

@@ -287,7 +287,7 @@ function ringSetup(ctx, back, current = null, plan = null) {
     plan ? ctx.setup("ring",null,["bridge"],plan) : models(ctx,"ring",again)
   const rows = []
   if (off) rows.push(["link",tr("Connect Ring","Kết nối Ring"),tr("Choose a camera to preview","Chọn camera để xem thử"),() => ringLogin(ctx,status.revision,again,show)])
-  if (linked) rows.push(["video",tr("Choose cameras","Chọn camera"),tr("Preview before sharing","Xem thử trước khi chia sẻ"),list])
+  if (linked) rows.push(["video",tr("Choose cameras","Chọn camera"),tr("Preview before sharing","Xem thử trước khi chia sẻ"),event => list(event.currentTarget,status.revision)])
   rows.push(["box",tr("Other options","Tùy chọn khác"),tr("Existing bridge or device details","Cầu nối có sẵn hoặc chi tiết thiết bị"),alternate])
   const info = off ? tr("Live View uses your Ring account. No recording plan needed.","Xem trực tiếp bằng tài khoản Ring. Không cần gói ghi hình.") :
     linked ? status.remembered ? tr("Connected on this recorder.","Đã kết nối trên đầu ghi này.") : tr("Connected until the recorder app restarts.","Đã kết nối đến khi ứng dụng đầu ghi khởi động lại.") :
@@ -305,13 +305,12 @@ function ringSetup(ctx, back, current = null, plan = null) {
     })
   }
 
-  function list() {
+  function list(entry, revision) {
     task(async () => {
-      const entry = target("pick-0")
       const previous = entry.innerHTML
       entry.innerHTML = `<span class="spinner"></span>${t.loading}`
       try {
-        const result = await request("/api/ring",{action:"cameras",revision:status.revision})
+        const result = await request("/api/ring",{action:"cameras",revision})
         if (entry.isConnected) show(result)
       } catch (error) {
         if (entry.isConnected) entry.innerHTML = previous
@@ -327,9 +326,12 @@ function ringSetup(ctx, back, current = null, plan = null) {
   function show(result) {
     getHome().ring = result.status
     const choices = result.cameras.map(({name}) => ["video",name,tr("Preview","Xem thử")])
-    const intro = choices.length ? tr("Choose a camera to preview. Nothing is saved yet.","Chọn một camera để xem thử. Chưa lưu gì.") :
+    const intro = result.partial ? tr("Couldn’t check shared cameras.","Không thể kiểm tra camera được chia sẻ.") :
+      choices.length ? tr("Choose a camera to preview. Nothing is saved yet.","Chọn một camera để xem thử. Chưa lưu gì.") :
       tr("No cameras found. Check that this account can open Live View in Ring.","Không tìm thấy camera. Kiểm tra xem tài khoản này mở được video trực tiếp trong Ring không.")
-    dialog(tr("Ring cameras","Camera Ring"),`<p>${intro}</p><form id="ringCameras">${options(ctx,choices)}</form>`,{back:"flow"})
+    const retry = result.partial || !choices.length ? `<div class="foot">${button("ringRetry",t.retry,choices.length ? "link" : "btn primary")}</div>` : ""
+    dialog(tr("Ring cameras","Camera Ring"),`<p>${intro}</p><form id="ringCameras">${options(ctx,choices)}${retry}</form>`,{back:"flow"})
+    if (retry) target("ringRetry").onclick = event => list(event.currentTarget,result.status.revision)
     document.querySelector("#panel [data-do=back]").onclick = again
     result.cameras.forEach(({name,source},i) => {
       const tile = target("pick-"+i)

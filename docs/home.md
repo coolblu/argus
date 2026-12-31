@@ -73,6 +73,12 @@ to the cameras you choose.
    record that camera. Recording requires a separate action and available
    recording storage. Other camera names stay in the owner's picker.
 
+For shared homes, Argus combines Ring's camera list with its newer
+device list and shows each camera once. When the newer list is unavailable,
+cameras from the original list are still available. **Try again** refreshes
+the list without opening video. If there are still no cameras, check
+Live View in the Ring app under the same account and location.
+
 This experimental community connection uses Ring's cloud. Ring can change
 or decline it. The recorder contacts Ring only for explicit account or
 camera requests. It needs outgoing HTTPS, secure WebSocket signaling and
