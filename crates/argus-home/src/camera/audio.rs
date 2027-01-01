@@ -19,6 +19,7 @@ struct Sample {
 }
 
 pub(super) const MAX_WAIT_MS: u64 = 220;
+const MAX_SLEW_PPM: i64 = 1_000;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Coverage {
@@ -33,6 +34,7 @@ pub(super) struct Audio {
     pub(super) coverage: Coverage,
     received_until: Option<i64>,
     played_until: Option<i64>,
+    last_mapping: Option<(i64, i64)>,
     video: Option<Anchor>,
     clock: Option<Anchor>,
     first: Option<i64>,
@@ -113,17 +115,31 @@ impl Audio {
 
     fn position(&self, time: i64) -> Option<i64> {
         let (v, a) = (self.video?, self.clock?);
+        let ticks = at_rate(time.checked_sub(v.time)?);
+        let base = a
+            .time
+            .checked_add(delta(v.arrived, a.arrived))?
+            .checked_add(ticks)?;
         let correction = self
             .correction()
-            .filter(|n| n.unsigned_abs() <= MAX_WAIT_MS * 48)
-            .unwrap_or(0);
-        let offset = delta(v.arrived, a.arrived) + correction;
-        a.time
-            .checked_add(offset)?
-            .checked_add(at_rate(time.checked_sub(v.time)?))
+            .filter(|n| n.unsigned_abs() <= MAX_WAIT_MS * 48);
+        let Some((previous, position)) = self.last_mapping else {
+            return base.checked_add(correction.unwrap_or(0));
+        };
+        let elapsed = ticks.checked_sub(at_rate(previous.checked_sub(v.time)?))?;
+        let steady = position.checked_add(elapsed)?;
+        let Some(shift) = correction else {
+            return Some(steady);
+        };
+        let limit = elapsed.max(0).saturating_mul(MAX_SLEW_PPM) / 1_000_000;
+        Some(
+            base.checked_add(shift)?
+                .clamp(steady.saturating_sub(limit), steady.saturating_add(limit)),
+        )
     }
 
     pub(super) fn discontinuity(&mut self) {
+        self.last_mapping = None;
         self.first = None;
         self.written = 0;
     }
@@ -138,6 +154,7 @@ impl Audio {
         let Some(start) = self.position(time) else {
             return Ok(None);
         };
+        self.last_mapping = Some((time, start));
         let first = *self.first.get_or_insert(time);
         let elapsed = at_rate(time.checked_sub(first).ok_or(Fault("timing"))?);
         let goal = at_rate(
@@ -298,8 +315,12 @@ mod tests {
         for n in 0..15_i64 {
             let start = n * 9600;
             let jump = match n {
+                2 => 7_632,
+                3 => -2_928,
                 4..=6 => 28_800,
+                7..=8 => 3_408,
                 10 => -24_000,
+                12 => -7_200,
                 _ => 0,
             };
             audio.video(Anchor {
@@ -321,6 +342,37 @@ mod tests {
             heard.extend(part.packets.iter().map(|p| p[1]));
         }
         assert_eq!(heard, (0..50).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn late_reports_adjust_gradually_and_a_new_sequence_can_realign() -> Result<()> {
+        let mut audio = Audio::default();
+        let first = Anchor {
+            time: 0,
+            arrived: Instant::now(),
+            sender: Some(0),
+        };
+        audio.video(first);
+        for n in 0..10 {
+            let time = n * 960;
+            audio.packet(
+                Anchor {
+                    time,
+                    sender: Some(time),
+                    ..first
+                },
+                &[0xf8, 1],
+            )?;
+        }
+        assert_eq!(audio.take(0, 18_000)?.ok_or(Fault("audio"))?.ticks(), 9_600);
+        audio.video(Anchor {
+            sender: Some(4_800),
+            ..first
+        });
+        assert!((9_601..=9_610).contains(&audio.position(18_000).ok_or(Fault("timing"))?));
+        audio.discontinuity();
+        assert_eq!(audio.position(18_000), Some(14_400));
         Ok(())
     }
 

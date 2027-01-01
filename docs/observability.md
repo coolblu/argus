@@ -56,8 +56,10 @@ Check skipped slots even when the newest valid one is fresh.
    `audio_late_ms` counts packets arriving after their live interval closed,
    by duration. These values can overlap. Do not add them to infer lost
    coverage. `audio_skew_ms` is the largest absolute difference between the
-   relative sender clocks and the initial arrival offset. Offsets beyond
-   the 220 ms buffer use arrival timing. These counters describe live
+   relative sender clocks and the initial arrival offset. Argus ignores
+   corrections beyond the 220 ms buffer. During continuous audio it adjusts
+   alignment by at most 1 ms per second. A new sequence can start with a
+   fresh offset. These counters describe live
    delivery. Check saved clips separately.
    A null list indicates a busy lock. An empty list means no active local
    jobs. `viewers` counts registered on-demand viewers. Watching a recording
