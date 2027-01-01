@@ -1,5 +1,6 @@
 mod audio;
 mod live;
+pub(super) use live::Part;
 pub(super) mod ring;
 pub(super) mod talk;
 
@@ -132,6 +133,14 @@ pub(super) fn mode(brand: &str, method: &str, setting: &str) -> Result<()> {
     }
 }
 
+fn capture_limit(brand: &str, setting: &str, live: bool, seconds: u64) -> Result<Option<Duration>> {
+    match (live, seconds) {
+        (true, 0) => Ok(None),
+        (true, 600) => Ok(Some(Duration::from_secs(seconds))),
+        _ => duration(brand, setting, seconds),
+    }
+}
+
 fn duration(brand: &str, setting: &str, seconds: u64) -> Result<Option<Duration>> {
     match seconds {
         0 if matches!(brand, "vivint" | "other")
@@ -191,6 +200,7 @@ struct Pending {
     interrupted: bool,
     began: Instant,
     movie: Movie,
+    source_audio: u64,
     waiting: observe::Watch,
 }
 
@@ -259,12 +269,14 @@ impl Group {
             90_000,
             lengths,
         )?;
+        let used = self.audio.coverage.used;
         movie.sound = self.audio.take(start, movie.duration())?;
         self.bytes = 0;
         tx.try_send(Pending {
             interrupted: std::mem::take(&mut self.interrupted),
             began: self.began.take().ok_or(INTERRUPTED)?,
             movie,
+            source_audio: self.audio.coverage.used.saturating_sub(used),
             waiting: observe::start("queue_wait"),
         })
         .map_err(|_| Fault("slow"))
@@ -324,15 +336,7 @@ async fn receive(
     feed: Option<live::Feed>,
 ) -> Result<()> {
     if raw.starts_with("ring:") {
-        return Box::pin(service.ring.receive(
-            raw,
-            limit.ok_or(Fault("limit"))?,
-            stop,
-            tx,
-            preview,
-            feed,
-        ))
-        .await;
+        return Box::pin(service.ring.receive(raw, limit, stop, tx, preview, feed)).await;
     }
     let (url, creds) = endpoint(raw, service.access.laboratory())?;
     let group = Arc::new(SessionGroup::default());
@@ -429,6 +433,8 @@ pub(super) struct State {
     interruptions: usize,
     duration: u64,
     recorded: u64,
+    recorded_audio_ticks: u64,
+    recorded_fill_ticks: u64,
     last: Option<i64>,
     error: Option<&'static str>,
     retry_after: u64,
@@ -519,6 +525,28 @@ impl Jobs {
             .viewer(speech.session, speech.viewer)?
             .speaker()?
             .apply(speech, Instant::now())
+    }
+
+    pub(super) fn opening(
+        &self,
+        id: i64,
+        state: &State,
+        viewer: u64,
+    ) -> Result<Option<(Part, &'static str)>> {
+        if !state.live || !matches!(state.phase, "viewing" | "recording") {
+            return Ok(None);
+        }
+        let feed = self
+            .guard()?
+            .get_mut(&id)
+            .ok_or(Fault("changed"))?
+            .viewer(state.session, viewer)?
+            .clone();
+        let Some(part) = feed.opening() else {
+            return Ok(None);
+        };
+        let talk = feed.speaker()?.status(viewer, Instant::now());
+        Ok(Some((part, talk)))
     }
 
     pub(super) async fn view(
@@ -740,11 +768,7 @@ impl Service {
         if !live && viewer.is_some() && (!watch || seconds != 30) {
             return Err(Fault("input"));
         }
-        let limit = if live && seconds == 600 {
-            Some(Duration::from_secs(seconds))
-        } else {
-            duration(&brand, &setting, seconds)?
-        };
+        let limit = capture_limit(&brand, &setting, live, seconds)?;
         let began = library::now();
         if jobs.get(&id).is_some_and(|j| j.state.retry_after > began) {
             return Err(Fault("cooldown"));
@@ -838,7 +862,11 @@ impl Service {
             if *stop.borrow() && matches!(e.0, "stream" | "timeout") {
                 return Ok(());
             }
-            if limit.is_some() || !matches!(e.0, "stream" | "timeout" | "loss") {
+            if limit.is_some()
+                || !(matches!(e.0, "stream" | "timeout" | "loss")
+                    || (raw.starts_with("ring:")
+                        && matches!(e.0, "ring_ended" | "ring_unavailable")))
+            {
                 return Err(e);
             }
             observe::incident("retry", e.0, Some(id));
@@ -847,6 +875,9 @@ impl Service {
                 j.state.interruptions += 1;
                 j.state.error = Some(e.0);
                 j.recent = None;
+                if let Some(feed) = &j.feed {
+                    feed.interrupt();
+                }
             }
             tokio::select! {
                 _=stop.changed()=>return Ok(()),
@@ -889,6 +920,7 @@ impl Service {
             while let Some(Pending {
                 interrupted,
                 movie,
+                source_audio,
                 waiting,
                 began: started,
             }) = rx.recv().await
@@ -948,6 +980,9 @@ impl Service {
                 job.state.duration += movie.duration();
                 if let Some(clip) = stored {
                     job.state.recorded += movie.duration();
+                    let sound = movie.sound.as_ref().map_or(0, |s| u64::from(s.ticks()));
+                    job.state.recorded_audio_ticks += source_audio;
+                    job.state.recorded_fill_ticks += sound.saturating_sub(source_audio);
                     job.state.last = Some(clip.id);
                     job.state.saved += 1;
                     parts.push(clip);
@@ -1083,6 +1118,22 @@ mod tests {
         assert_eq!(s["audio_late_ms"], 40);
         assert_eq!(s["audio_skew_ms"], 600);
         Ok(())
+    }
+
+    #[test]
+    fn a_direct_ring_recorder_has_an_explicit_unbounded_mode() {
+        assert_eq!(capture_limit("ring", "", false, 0), Err(Fault("limit")));
+        assert_eq!(capture_limit("ring", "", false, 600), Err(Fault("limit")));
+        assert_eq!(
+            capture_limit("ring", "", true, 30),
+            Ok(Some(Duration::from_secs(30)))
+        );
+        assert_eq!(
+            capture_limit("ring", "", true, 600),
+            Ok(Some(Duration::from_secs(600)))
+        );
+        assert_eq!(capture_limit("ring", "", true, 601), Err(Fault("limit")));
+        assert_eq!(capture_limit("ring", "", true, 0), Ok(None));
     }
 
     #[test]

@@ -57,10 +57,16 @@ Check skipped slots even when the newest valid one is fresh.
    by duration. These values can overlap. Do not add them to infer lost
    coverage. `audio_skew_ms` is the largest absolute difference between the
    relative sender clocks and the initial arrival offset. Argus ignores
-   corrections beyond the 220 ms buffer. During continuous audio it adjusts
-   alignment by at most 1 ms per second. A new sequence can start with a
-   fresh offset. These counters describe live
-   delivery. Check saved clips separately.
+   corrections beyond the 220 ms buffer. The buffer adjusts its estimate
+   by at most 1 ms per second. Once audio starts, the source sample clock
+   determines packet placement. Changing sender reports alone cannot add
+   silence or discard sound. A new sequence can start with a fresh offset. These counters describe live
+   delivery. For saved media, the camera job in `/api/home` reports
+   `recorded` in 90 kHz video ticks, `recorded_audio_ticks` for source
+   audio and `recorded_fill_ticks` for inserted silence, both at 48 kHz.
+   Only published groups count. Missing audio can leave both audio
+   counters at zero. Compare durations and inspect interruptions and
+   the actual saved sample tables before drawing conclusions.
    A null list indicates a busy lock. An empty list means no active local
    jobs. `viewers` counts registered on-demand viewers. Watching a recording
    does not register a separate capture job. In the loopback lab, `linked_free` reports spare
@@ -86,6 +92,7 @@ Check skipped slots even when the newest valid one is fresh.
 | Signal | What to distinguish |
 | --- | --- |
 | `connect`, `first_keyframe`, `capture` or `retry` | Transport establishment, waiting for a decodable group, gaps and reconnects. A frozen or cached preview is not proof of current video. |
+| `ring_prepare`, `ring_handoff`, `ring_retire` | Establishing an overlapping call, matching its media to the running recording and releasing the previous call. An unmatched attempt leaves the current stream in place. Check `retry` and the camera interruption count to distinguish reconnects. |
 | `queue_wait` and `decode_wait` | Queued media versus waiting for one of two decode slots. A high peak alone does not establish sustained congestion. |
 | `verify_h264`, `verify_hevc` and `thumbnail` | Native validation of one group, including subprocess and result validation, versus conversion of a checked frame to JPEG. Compare similar clips and frame counts. |
 | `index`, `live_pack`, `pack` and `consolidate` | Preparation for verification, live fragment packaging, MP4 generation and grouping complete segments. |

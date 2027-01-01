@@ -92,8 +92,7 @@ a forwarded port, a local bridge or another process. A saved direct Ring
 camera can send H.264 video and Opus audio on demand. Camera, account
 and browser support vary. Keep the Ring app for doorbell and motion alerts,
 Quick Replies and device controls. Argus does not retrieve cloud recordings
-or continuously restart timed views. Use **Other options** for an existing
-bridge.
+or extend timed sessions. Use **Other options** for an existing bridge.
 
 The recorder handles sign-in details in memory and never saves your Ring
 password. One account can be linked at a time. Without **Stay connected**,
@@ -177,6 +176,10 @@ download it. Check permissions and inform people who may be recorded.
   Pictures marked **Last image** can be old. A live preview is not proof
   of a recording. Storage uses verified video groups and checks the
   framing and timing of compressed audio without listening to it.
+- For a powered direct Ring camera, choose **Record → Until stopped** on
+  the camera card. Recording continues after you close the app. Tap the
+  camera to join that recording. Argus sends recent video with the first
+  response when available. Joining does not open a new Ring call.
 - **Record** in a direct Ring view starts saving at the next independent
   video group. An immediate stop can leave no complete group to save.
   **Leave** exits without stopping a recording. **Stop** ends the shared
@@ -212,12 +215,20 @@ does not end the recording.
   and 30 seconds for local feeds. Ring can end a session earlier. The last
   viewer leaving requests an early stop when no recording is in progress.
 - **Record** offers 15, 30, 60 or 120 seconds and, for direct Ring cameras,
-  ten minutes. A supported wired eufy feed
-  explicitly set to Continuous Mode, or a suitable Vivint or standard RTSP
-  feed, also offers recording until stopped. Only the latter sessions
-  resume on service restart. Timed sessions do not imply automatic motion
-  detection. Allow two minutes between successful sessions on Ring bridges and
+  ten minutes. **Until stopped** is available for direct Ring, supported wired
+  eufy cameras set to Continuous Mode and suitable Vivint or standard RTSP
+  feeds. This setting persists across a restart. The selected drive and camera
+  must be available, and Ring needs a saved connection to resume.
+  Timed sessions do not imply automatic motion detection. Allow two minutes between successful sessions on Ring bridges and
   non-continuous eufy feeds.
+- For **Until stopped**, Argus starts a replacement Ring call after nine
+  minutes. It checks the overlapping video and, when present, audio against
+  the current stream before switching. Only one call supplies the recording
+  and speaker at a time. A failed match keeps the working call and permits
+  one more attempt before expiry. Network loss, a camera restart or a
+  rejected renewal can leave gaps. Review interruptions and recorded
+  coverage. This mode needs sustained internet access and can drain a
+  battery. Recording stops if storage fills or access is revoked.
 - Four active camera sessions share two verification slots, a single
   import slot and bounded queues. A slow reader or a transport gap is
   reported. Complete verified groups can survive a disconnect. Compatible

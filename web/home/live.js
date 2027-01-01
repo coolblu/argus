@@ -129,9 +129,12 @@ function readPart(url,session,viewer,direct,signal,after,output) {
     body:JSON.stringify({session,viewer,after,output})})
 }
 
-async function follow({url,session,viewer,direct,signal,video,playing,tracks,status,expired,finish}) {
+async function follow({url,session,viewer,direct,signal,video,playing,tracks,status,expired,finish},initial) {
   const Source = window.ManagedMediaSource || window.MediaSource
-  if (!Source) throw Error("unsupported")
+  if (!Source) {
+    initial?.body?.cancel().catch(() => {})
+    throw Error("unsupported")
+  }
   let src, object, buffer, previousMime, after = 0, failures = 0, primed = false
   function reset() {
     if (object) URL.revokeObjectURL(object)
@@ -189,7 +192,8 @@ async function follow({url,session,viewer,direct,signal,video,playing,tracks,sta
   }
   while (!signal.aborted) {
     try {
-      const r = await readPart(url,session,viewer,direct,signal,after)
+      const r = initial || await readPart(url,session,viewer,direct,signal,after)
+      initial = null
       if (signal.aborted) return
       if (r.status === 403) { expired(); return }
       if (r.status === 409) { finish(); return }
@@ -487,7 +491,7 @@ export function attachViewer(opts) {
       started = true
       const options = {url,session,viewer,direct,signal:playback.signal,video,still,playing,tracks,expired,alternate,
         status:next => { view = next; render() },finish:refresh}
-      follow(options).catch(() => {
+      follow(options,opts.initial).catch(() => {
         if (!playback.signal.aborted) return progressive(options)
       })
     },

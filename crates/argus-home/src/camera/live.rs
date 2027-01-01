@@ -18,6 +18,7 @@ struct Queue {
     audio: super::audio::Coverage,
     ticks: u64,
     closed: bool,
+    published: Option<std::time::Instant>,
 }
 
 impl Queue {
@@ -25,6 +26,7 @@ impl Queue {
         if self.closed {
             return;
         }
+        self.published = Some(std::time::Instant::now());
         self.sequence += 1;
         part.sequence = self.sequence;
         self.bytes += part.bytes.len();
@@ -35,6 +37,37 @@ impl Queue {
             };
             self.bytes -= old.bytes.len();
         }
+    }
+
+    fn opening(&self, now: std::time::Instant) -> Option<Part> {
+        if now.saturating_duration_since(self.published?) > Duration::from_millis(1200) {
+            return None;
+        }
+        let last = self.parts.back()?;
+        let mut size = 0;
+        let mut start = None;
+        for (n, part) in self.parts.iter().rev().enumerate() {
+            size += part.bytes.len();
+            if part.codec != last.codec || size > 2 * 1024 * 1024 {
+                break;
+            }
+            if part.independent {
+                start = Some((self.parts.len() - n - 1, size));
+                if n >= 2 {
+                    break;
+                }
+            }
+        }
+        let (first, size) = start?;
+        let mut data = Vec::with_capacity(size);
+        for part in self.parts.range(first..) {
+            data.extend_from_slice(&part.bytes);
+        }
+        Some(Part {
+            bytes: data.into(),
+            independent: true,
+            ..last.clone()
+        })
     }
 
     fn next(&self, after: u64) -> Option<Part> {
@@ -79,15 +112,27 @@ impl Feed {
         (queue.audio, queue.ticks)
     }
 
-    pub(super) fn close(&self) {
+    pub(super) fn interrupt(&self) {
         if let Ok(mut speaker) = self.speaker() {
             speaker.enable(false);
         }
         self.queue.send_modify(|q| {
-            q.closed = true;
+            q.sequence += 1;
             q.parts.clear();
+            q.published = None;
             q.bytes = 0;
+            q.ticks = 0;
+            q.audio = super::audio::Coverage::default();
         });
+    }
+
+    pub(super) fn close(&self) {
+        self.interrupt();
+        self.queue.send_modify(|q| q.closed = true);
+    }
+
+    pub(super) fn opening(&self) -> Option<Part> {
+        self.queue.borrow().opening(std::time::Instant::now())
     }
 
     pub(super) async fn read(&self, after: u64) -> Option<Part> {
@@ -186,6 +231,9 @@ impl Stream {
         }
         let ticks = audio.as_ref().map_or(0, crate::media::sound::Sound::ticks);
         let bytes = if independent {
+            if self.decode.0 > u32::MAX - 120 * 90_000 || self.decode.1 > u32::MAX - 120 * 48_000 {
+                self.decode = (0, 0);
+            }
             let format = self.format.clone().ok_or(Fault("format"))?;
             let mut movie = Movie::new(format, frames, 90_000, lengths)?;
             movie.sound = audio;
@@ -334,6 +382,34 @@ mod tests {
         let fresh = &queue.parts[0];
         assert!(fresh.independent && fresh.sound);
         assert_eq!(fresh.sequence, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_view_gets_a_recent_decodable_run_in_one_response() -> Result<()> {
+        let mut q = Queue::default();
+        for (i, sync) in [true, false, true, false, false, false]
+            .into_iter()
+            .enumerate()
+        {
+            q.push(Part {
+                sequence: 0,
+                independent: sync,
+                codec: "avc1".to_owned(),
+                sound: i == 5,
+                bytes: Bytes::from(vec![u8::try_from(i)?]),
+            });
+        }
+        let recent = q
+            .opening(std::time::Instant::now())
+            .ok_or(Fault("missing"))?;
+        assert_eq!(&recent.bytes[..], &[2, 3, 4, 5]);
+        assert_eq!(recent.sequence, 6);
+        assert!(recent.independent && recent.sound);
+        let continuing = q.next(3).ok_or(Fault("missing"))?;
+        assert_eq!(&continuing.bytes[..], &[3]);
+        let stale = std::time::Instant::now() + Duration::from_secs(3);
+        assert!(q.opening(stale).is_none());
         Ok(())
     }
 

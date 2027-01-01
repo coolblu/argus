@@ -287,6 +287,7 @@ mod tests {
         let prior = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
         prior.waiting.end(None, 0);
         assert!(!prior.interrupted);
+        assert_eq!(prior.source_audio, 6720);
         assert_eq!(prior.movie.lengths, [4500; 3]);
         assert_eq!(video.accept(NEXT, 22_500, true, false, &tx)?, Step::Waiting);
         assert_eq!(video.accept(FIRST, 27_000, true, false, &tx)?, Step::Frame);

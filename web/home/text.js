@@ -134,6 +134,7 @@ const messages = {
   duration: ["Recording length","Thời lượng ghi"],
   seconds: ["sec","giây"],
   continuous: ["Until stopped","Đến khi dừng"],
+  ringContinuous: ["For powered cameras. Uses Ring’s cloud. Reconnects can leave gaps. Resumes after restart if still signed in.","Chỉ dành cho camera cắm điện. Dùng đám mây Ring. Khi kết nối lại có thể mất đoạn. Tự ghi tiếp sau khi khởi động lại nếu vẫn đăng nhập."],
   continuousInfo: ["For powered cameras only. Resumes when Argus restarts. Recording stops when storage is full.","Chỉ dành cho camera cắm điện. Tự tiếp tục khi Argus khởi động lại. Dừng ghi khi hết dung lượng."],
   shortInfo: ["Timed sessions limit battery use. Let the camera rest for two minutes after a live view or recording.","Các phiên ngắn giúp tiết kiệm pin. Để camera nghỉ hai phút sau khi xem trực tiếp hoặc ghi hình."],
   view: ["View","Xem"],

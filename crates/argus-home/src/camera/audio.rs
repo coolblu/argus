@@ -37,7 +37,7 @@ pub(super) struct Audio {
     last_mapping: Option<(i64, i64)>,
     video: Option<Anchor>,
     clock: Option<Anchor>,
-    first: Option<i64>,
+    first: Option<(i64, i64)>,
     written: i64,
     queue: VecDeque<Sample>,
     bytes: usize,
@@ -147,7 +147,12 @@ impl Audio {
     pub(super) fn covers(&self, time: i64) -> bool {
         self.position(time)
             .zip(self.queue.back())
-            .is_some_and(|(end, last)| last.at.saturating_add(i64::from(last.ticks)) >= end)
+            .is_some_and(|(estimate, last)| {
+                let end = self.first.map_or(estimate, |(first, origin)| {
+                    estimate.max(origin.saturating_add(at_rate(time.saturating_sub(first))))
+                });
+                last.at.saturating_add(i64::from(last.ticks)) >= end
+            })
     }
 
     pub(super) fn take(&mut self, time: i64, length: u64) -> Result<Option<Sound>> {
@@ -155,15 +160,14 @@ impl Audio {
             return Ok(None);
         };
         self.last_mapping = Some((time, start));
-        let first = *self.first.get_or_insert(time);
-        let elapsed = at_rate(time.checked_sub(first).ok_or(Fault("timing"))?);
+        let (first, origin) = *self.first.get_or_insert((time, start));
         let goal = at_rate(
             time.checked_sub(first)
                 .and_then(|v| v.checked_add(i64::try_from(length).ok()?))
                 .ok_or(Fault("timing"))?,
         );
-        let mut cursor = start.saturating_add(self.written - elapsed);
-        let end = start.saturating_add(goal - elapsed);
+        let mut cursor = origin.saturating_add(self.written);
+        let end = origin.saturating_add(goal);
         self.played_until = Some(end);
         if let Some(shift) = self.correction() {
             self.coverage.skew = self.coverage.skew.max(shift.unsigned_abs());
@@ -395,6 +399,50 @@ mod tests {
         )?;
         let item = audio.take(0, 1800)?.ok_or(Fault("audio"))?;
         assert_eq!(item.packets[0].as_ref(), &[0xf8, 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_reports_cannot_create_silence_in_a_contiguous_recording() -> Result<()> {
+        let mut audio = Audio::default();
+        let now = Instant::now();
+        let mut next = 0_i64;
+        let mut actual = 0_u64;
+        let mut copied = 0_i64;
+        for n in 0_i64..606 {
+            let end = (n + 1) * 96_000;
+            let jump = if n == 0 {
+                0
+            } else {
+                [0, -85, 159, -61, 351, 55, 0][usize::try_from((n + 1) * 2000 / 370 % 7)?] * 48
+            };
+            audio.video(Anchor {
+                time: n * 180_000,
+                arrived: now,
+                sender: Some(n * 96_000 + jump),
+            });
+            while next * 2880 < end {
+                let ticks = next * 2880;
+                let stamp = Anchor {
+                    time: ticks,
+                    arrived: now,
+                    sender: Some(ticks),
+                };
+                audio.packet(stamp, &[0x18, u8::try_from(next % 251)?])?;
+                next += 1;
+            }
+            let part = audio.take(n * 180_000, 180_000)?.ok_or(Fault("no_audio"))?;
+            actual += u64::from(part.ticks());
+            for packet in part.packets {
+                assert_eq!(
+                    packet.as_ref(),
+                    &[0x18, u8::try_from(copied % 251)?],
+                    "packet {copied}"
+                );
+                copied += 1;
+            }
+        }
+        assert_eq!((actual, copied), (58_176_000, 20_200));
         Ok(())
     }
 

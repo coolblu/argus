@@ -493,6 +493,105 @@ async function cameraSample(page,t) {
   return {codec,body}
 }
 
+test("Only direct Ring offers a shared recording until stopped and leaving keeps it running", async () => {
+  const errors = []
+  const page = await open(errors)
+  const cameras = [
+    {id:2,name:"Porch",brand:"ring",method:"ringLive",count:0},
+    {id:3,name:"Relay",brand:"ring",method:"bridge",count:0},
+  ]
+  const jobs = {}
+  const changes = []
+  await page.route(origin + "/api/home", route => route.fulfill({json:{
+    cameras,jobs,storage:{state:"ready",available:5e9,limit:1e10},destination:{choices:1},now:Date.now(),
+  }}))
+  await page.route(origin + "/api/cameras/2/**", route => {
+    const path = new URL(route.request().url()).pathname.split("/").at(-1)
+    const request = route.request().postDataJSON()
+    if (path === "view") return route.fulfill({status:204})
+    changes.push([path,request])
+    if (path === "start") {
+      jobs[2] = {session:7,phase:"recording",watch:false,seconds:0,saved:0,groups:0,live:true}
+      return route.fulfill({json:jobs[2]})
+    }
+    if (path !== "stop") errors.push("Unexpected action " + path)
+    return route.fulfill({status:202})
+  })
+  await page.reload()
+  const button = id => page.locator('[data-do="record"][data-id="'+id+'"]')
+  await button(3).tap()
+  const choice = page.locator("#length")
+  await choice.waitFor()
+  assert.equal(await choice.locator('[value="0"]').count(),0)
+  await page.keyboard.press("Escape")
+  await button(2).tap()
+  await choice.waitFor()
+  assert.equal(await choice.inputValue(),"30")
+  assert.equal(await choice.locator('[value="0"]').count(),1)
+  await choice.selectOption("0")
+  await page.locator("#continuous").waitFor()
+  await page.locator("#start button").tap()
+  await page.locator("#leave").waitFor()
+  const [action,request] = changes[0]
+  assert.equal(action,"start")
+  assert.equal(request.seconds,0)
+  assert.equal(request.watch,false)
+  assert(request.viewer)
+  const leave = page.waitForRequest(origin + "/api/cameras/2/stop")
+  await page.locator("#leave").tap()
+  await leave
+  assert.deepEqual(changes[1],["stop",{session:7,viewer:request.viewer}])
+  const stop = page.waitForRequest(origin + "/api/cameras/2/stop")
+  await page.locator('[data-do="stop"][data-id="2"]').tap()
+  await stop
+  assert.deepEqual(changes.slice(2),[["stop",{session:7}]])
+  assert.deepEqual(errors,[])
+})
+
+test("A warm Ring join plays the start response before the next live part arrives", async t => {
+  const errors = []
+  const page = await open(errors)
+  const sample = await cameraSample(page,t)
+  if (!sample) return
+  const {body,codec} = sample
+  const camera = {id:2,name:"Porch",brand:"ring",method:"ringLive",count:0}
+  const job = {session:6,phase:"recording",watch:false,seconds:0,live:true,groups:10,saved:1}
+  let viewer, starts = 0, after
+  await page.route(origin + "/api/home", route => route.fulfill({json:{
+    cameras:[camera],jobs:{2:job},storage:{state:"ready",available:5e9,limit:1e10},destination:{choices:1},now:Date.now(),
+  }}))
+  await page.route(origin + "/api/cameras/2/**", route => {
+    const req = route.request()
+    const path = new URL(req.url()).pathname.split("/").at(-1)
+    const data = req.postDataJSON()
+    if (path === "start" && data.watch) {
+      starts++
+      viewer = data.viewer
+      if (req.headers().accept !== "video/mp4") return route.fulfill({json:job})
+      return route.fulfill({body,contentType:"video/mp4",headers:{
+        "x-job":JSON.stringify(job),"x-codec":codec,"x-sync":"1","x-part":"44","x-audio":"1","x-talk":"ready",
+      }})
+    }
+    if (!viewer || data.session !== 6 || data.viewer !== viewer) errors.push("Wrong viewer")
+    if (path === "stop") return route.fulfill({status:202})
+    if (path !== "view" || data.output) errors.push("Unexpected fallback")
+    after = data.after
+    return route.fulfill({status:204})
+  })
+  await page.reload()
+  const seen = page.waitForResponse(r => r.url().endsWith("/view") && r.request().method() === "POST")
+  await page.locator(".camera .thumb").tap()
+  await seen
+  assert.equal(after,44,"The first poll must follow the last frame in the start response")
+  await page.waitForFunction(() => document.querySelector("#live")?.currentTime > .1)
+  assert(await page.locator("#live").evaluate(v => v.muted && v.videoWidth === 64))
+  assert.equal(starts,1)
+  const leave = page.waitForRequest(origin + "/api/cameras/2/stop")
+  await page.locator("#leave").tap()
+  await leave
+  assert.deepEqual(errors,[])
+})
+
 test("A tap plays a saved clip with sound when the phone blocks autoplay", async t => {
   const errors = []
   const page = await open(errors)

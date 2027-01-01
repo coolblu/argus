@@ -72,6 +72,7 @@ pub(super) struct Peer {
     remote: Vec<SocketAddr>,
 }
 
+#[derive(Clone)]
 pub(super) struct Packet {
     pub(super) stamp: Anchor,
     pub(super) data: std::sync::Arc<[u8]>,

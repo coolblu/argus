@@ -1,4 +1,5 @@
 mod frames;
+mod handoff;
 mod peer;
 mod provider;
 mod signal;
@@ -470,119 +471,290 @@ impl Connection {
     pub(super) async fn receive(
         &self,
         source: &str,
-        limit: Duration,
+        limit: Option<Duration>,
         mut stop: watch::Receiver<bool>,
         tx: mpsc::Sender<Pending>,
         preview: bool,
         feed: Option<live::Feed>,
     ) -> Result<()> {
         let meter = observe::start("connect");
-        let (mut call, mut linked) = tokio::select! {
+        let (call, mut linked) = tokio::select! {
             biased;
             _=stop.wait_for(|value|*value)=>return Ok(()),
             result=timeout(Duration::from_secs(24),self.open(source,!preview,feed.is_some()))=>meter.result(result.unwrap_or(Err(Fault("timeout"))))?,
         };
-        let mut video = Video::default();
+        let mut input = Input::new(call);
+        let mut output = Output {
+            tx,
+            preview,
+            live: feed.clone().map(live::Stream::new),
+            feed,
+            video: Video::default(),
+            first: Some(observe::start("first_keyframe")),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(18),
+            tail: handoff::Tail::default(),
+        };
         let result = tokio::select! {
             biased;
             _=linked.changed()=>Err(EXPIRED),
-            _=stop.changed()=>video.finish(&tx),
-            ()=tokio::time::sleep(limit)=>video.finish(&tx),
-            result=stream(&mut call,&mut video,&tx,preview,feed)=>result,
+            _=stop.changed()=>Ok(()),
+            ()=tokio::time::sleep(limit.unwrap_or_default()), if limit.is_some()=>Ok(()),
+            result=self.capture(source,&mut input,&mut output,limit.is_none())=>result,
         };
-        drop(tx);
-        let closed = call.close().await;
-        result.and(closed)
+        let flush = if !preview
+            && (result.is_ok() || matches!(result, Err(Fault("timeout" | "ring_ended" | "stream"))))
+        {
+            output.video.finish(&output.tx)
+        } else {
+            Ok(())
+        };
+        drop(output);
+        let closed = input.call.close().await;
+        flush.and(result).and(closed)
+    }
+
+    async fn capture(
+        &self,
+        source: &str,
+        current: &mut Input,
+        output: &mut Output,
+        continuous: bool,
+    ) -> Result<()> {
+        if !continuous {
+            return output.stream(current).await;
+        }
+        let mut retiring: Option<Call> = None;
+        let mut attempt = 0;
+        loop {
+            let start = current.began;
+            let prepare = async {
+                if let Some(mut previous) = retiring.take()
+                    && let Err(error) = previous.close().await
+                {
+                    observe::incident("ring_retire", error.0, None);
+                }
+                let after = match attempt {
+                    0 => 540,
+                    1 => 570,
+                    _ => 598,
+                };
+                tokio::time::sleep_until(start + Duration::from_secs(after)).await;
+                if attempt >= 2 {
+                    return Err(Fault("timeout"));
+                }
+                let meter = observe::start("ring_prepare");
+                let prepare = async {
+                    let (call, _linked) = self.open(source, true, true).await?;
+                    let mut next = Input::new(call);
+                    while !next.buffer.primed() {
+                        next.buffer_one(None).await?;
+                    }
+                    Ok(next)
+                };
+                meter.result(
+                    timeout(Duration::from_secs(24), prepare)
+                        .await
+                        .unwrap_or(Err(Fault("timeout"))),
+                )
+            };
+            let candidate = tokio::select! {
+                biased;
+                result=output.stream(current)=>return result,
+                result=prepare=>result,
+            };
+            let mut next = match candidate {
+                Ok(input) => input,
+                Err(Fault("stream" | "timeout" | "ring_unavailable" | "busy" | "ring_ended"))
+                    if attempt < 2 =>
+                {
+                    attempt += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let meter = observe::start("ring_handoff");
+            let aligned = tokio::select! {
+                biased;
+                result=timeout(Duration::from_millis(350),next.align(&output.tail))=>result.unwrap_or(Err(Fault("unmatched"))),
+                result=current.buffer_while_waiting(output.feed.as_ref())=>return result,
+            };
+            if meter.result(aligned).is_ok() {
+                retiring = Some(std::mem::replace(current, next).call);
+                attempt = 0;
+            } else {
+                retiring = Some(next.call);
+                attempt += 1;
+            }
+        }
     }
 }
 
-async fn stream(
-    call: &mut Call,
-    video: &mut Video,
-    tx: &mpsc::Sender<Pending>,
-    preview: bool,
-    feed: Option<live::Feed>,
-) -> Result<()> {
-    let mut live = feed.clone().map(live::Stream::new);
-    let mut first = Some(observe::start("first_keyframe"));
-    let mut ping = tokio::time::interval(Duration::from_secs(5));
-    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut buf = vec![0u8; 65536];
-    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(18);
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            return Err(Fault("timeout"));
+struct Input {
+    call: Call,
+    began: tokio::time::Instant,
+    ping: tokio::time::Interval,
+    buf: Vec<u8>,
+    buffer: handoff::Window,
+    offset: handoff::Offset,
+}
+
+impl Input {
+    fn new(call: Call) -> Self {
+        let mut ping = tokio::time::interval(Duration::from_secs(5));
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            call,
+            began: tokio::time::Instant::now(),
+            ping,
+            buf: vec![0; 65536],
+            buffer: handoff::Window::default(),
+            offset: handoff::Offset::default(),
         }
-        let next = if let Some(frame) = video.ready(Instant::now()) {
-            peer::Next::Video(frame)
-        } else {
-            let next = call.peer.poll()?;
-            if !preview && let peer::Next::Video(frame) = next {
-                video.hold(frame)?;
-                continue;
+    }
+
+    async fn receive(&mut self, feed: Option<&live::Feed>) -> Result<handoff::Sample> {
+        let call = &mut self.call;
+        loop {
+            match call.peer.poll()? {
+                peer::Next::Wait(wake) => {
+                    let wake = if let Some(feed) = feed {
+                        call.voice(feed, wake).await?
+                    } else {
+                        wake
+                    };
+                    call.advance(wake, &mut self.buf, &mut self.ping).await?;
+                }
+                peer::Next::Send(t) => {
+                    call.udp
+                        .send_to(&t.contents, t.destination)
+                        .await
+                        .map_err(|_| peer::failure("send"))?;
+                }
+                peer::Next::Audio(packet) => {
+                    return Ok(handoff::Sample {
+                        video: false,
+                        packet,
+                    });
+                }
+                peer::Next::Video(packet) => {
+                    return Ok(handoff::Sample {
+                        video: true,
+                        packet,
+                    });
+                }
             }
-            next
+        }
+    }
+
+    async fn buffer_one(&mut self, feed: Option<&live::Feed>) -> Result<()> {
+        let sample = self.receive(feed).await?;
+        self.buffer.push(sample)
+    }
+
+    async fn buffer_while_waiting(&mut self, feed: Option<&live::Feed>) -> Result<()> {
+        loop {
+            self.buffer_one(feed).await?;
+        }
+    }
+
+    async fn align(&mut self, last: &handoff::Tail) -> Result<()> {
+        loop {
+            if let Some(offset) = self.buffer.join(last) {
+                self.offset = offset;
+                return Ok(());
+            }
+            self.buffer_one(None).await?;
+        }
+    }
+
+    async fn next(&mut self, feed: Option<&live::Feed>) -> Result<handoff::Sample> {
+        let mut sample = if let Some(sample) = self.buffer.pop() {
+            sample
+        } else {
+            self.receive(feed).await?
         };
-        match next {
-            peer::Next::Wait(wake) => {
-                let wake = if let Some(feed) = &feed {
-                    call.voice(feed, wake).await?
-                } else {
-                    wake
-                };
-                timeout_at(deadline, call.advance(wake, &mut buf, &mut ping))
+        self.offset.apply(&mut sample)?;
+        Ok(sample)
+    }
+}
+
+struct Output {
+    tx: mpsc::Sender<Pending>,
+    preview: bool,
+    live: Option<live::Stream>,
+    feed: Option<live::Feed>,
+    video: Video,
+    first: Option<observe::Watch>,
+    deadline: tokio::time::Instant,
+    tail: handoff::Tail,
+}
+
+impl Output {
+    fn audio(&mut self, packet: &peer::Packet) {
+        if !self.preview
+            && let Err(error) = self.video.group.audio.packet(packet.stamp, &packet.data)
+        {
+            observe::incident("ring_audio", error.0, None);
+        } else if let Some(output) = &mut self.live
+            && let Err(error) = output.audio.packet(packet.stamp, &packet.data)
+        {
+            observe::incident("live_audio", error.0, None);
+        }
+    }
+
+    async fn stream(&mut self, input: &mut Input) -> Result<()> {
+        loop {
+            if tokio::time::Instant::now() >= self.deadline {
+                return Err(Fault("timeout"));
+            }
+            let frame = if let Some(frame) = self.video.ready(Instant::now()) {
+                frame
+            } else {
+                let sample = timeout_at(self.deadline, input.next(self.feed.as_ref()))
                     .await
                     .map_err(|_| Fault("timeout"))??;
-            }
-            peer::Next::Send(t) => {
-                timeout_at(deadline, call.udp.send_to(&t.contents, t.destination))
-                    .await
-                    .map_err(|_| Fault("timeout"))?
-                    .map_err(|_| peer::failure("send"))?;
-            }
-            peer::Next::Audio(packet) => {
-                if !preview && let Err(error) = video.group.audio.packet(packet.stamp, &packet.data)
-                {
-                    observe::incident("ring_audio", error.0, None);
-                } else if let Some(output) = &mut live
-                    && let Err(error) = output.audio.packet(packet.stamp, &packet.data)
-                {
-                    observe::incident("live_audio", error.0, None);
+                self.tail.remember(&sample);
+                if !sample.video {
+                    self.audio(&sample.packet);
+                    continue;
+                }
+                if !self.preview {
+                    self.video.hold(sample.packet)?;
+                    continue;
+                }
+                sample.packet
+            };
+            let step = self.video.process(&frame, self.preview, &self.tx);
+            if !self.preview && matches!(step, Err(Fault("loss")) | Ok(Step::Recovered)) {
+                observe::incident("ring_peer", "loss", None);
+                if let Some(output) = &mut self.live {
+                    output.reset();
+                }
+                if step.is_err() {
+                    input.call.peer.request_picture();
+                    continue;
                 }
             }
-            peer::Next::Video(frame) => {
-                let step = video.process(&frame, preview, tx);
-                if !preview && matches!(step, Err(Fault("loss")) | Ok(Step::Recovered)) {
-                    observe::incident("ring_peer", "loss", None);
-                    if let Some(output) = &mut live {
-                        output.reset();
-                    }
-                    if step.is_err() {
-                        call.peer.request_picture();
-                        continue;
-                    }
-                }
-                match step? {
-                    Step::Waiting => {}
-                    Step::Frame | Step::Recovered => {
-                        if let Some(output) = &mut live {
-                            output.audio.video(frame.stamp);
-                            let group = &video.group;
-                            if let Err(error) = output.picture(
-                                group.frames.last().ok_or(STREAM)?,
-                                group.format.as_ref().ok_or(STREAM)?,
-                            ) {
-                                observe::incident("live_pack", error.0, None);
-                                output.reset();
-                            }
+            match step? {
+                Step::Waiting => {}
+                Step::Frame | Step::Recovered => {
+                    if let Some(output) = &mut self.live {
+                        output.audio.video(frame.stamp);
+                        let group = &self.video.group;
+                        if let Err(error) = output.picture(
+                            group.frames.last().ok_or(STREAM)?,
+                            group.format.as_ref().ok_or(STREAM)?,
+                        ) {
+                            observe::incident("live_pack", error.0, None);
+                            output.reset();
                         }
-                        if let Some(watch) = first.take() {
-                            watch.end(None, 0);
-                        }
-                        deadline = tokio::time::Instant::now() + Duration::from_secs(12);
                     }
-                    Step::Preview => return Ok(()),
+                    if let Some(watch) = self.first.take() {
+                        watch.end(None, 0);
+                    }
+                    self.deadline = tokio::time::Instant::now() + Duration::from_secs(12);
                 }
+                Step::Preview => return Ok(()),
             }
         }
     }

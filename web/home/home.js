@@ -170,10 +170,11 @@ function showError(e) {
   node.scrollIntoView({ block: "nearest" })
 }
 
-async function request(url, body, method = body === undefined ? "GET" : "POST", signal) {
+async function request(url, body, method = body === undefined ? "GET" : "POST", signal, video = false) {
   const opts = { method, credentials: "omit", cache: "no-store", redirect: "error", signal }
   if (method !== "GET") {
     opts.headers = { "X-Argus": "1", "Content-Type": "application/json" }
+    if (video) opts.headers.Accept = "video/mp4"
     if (body !== undefined) opts.body = JSON.stringify(body)
   }
   if (method === "GET" && AbortSignal.timeout) opts.signal = AbortSignal.timeout(10000)
@@ -186,6 +187,7 @@ async function request(url, body, method = body === undefined ? "GET" : "POST", 
     throw expired()
   }
   if (r.status === 204 || r.status === 202) return
+  if (video && r.ok && r.headers.get("content-type") === "video/mp4") return r
   const result = await r.json()
   if (!r.ok) throw Error(result.error)
   return result
@@ -1648,7 +1650,7 @@ async function check(id) {
 function record(id) {
   if (driveNotice(home.storage)) return locations()
   const c = camera(id)
-  const continuous = ["vivint", "other"].includes(c.brand) || c.mode === "continuous"
+  const continuous = nativeRing(id) || ["vivint", "other"].includes(c.brand) || c.mode === "continuous"
   const rests = !continuous && !nativeRing(id) && ["eufy", "ring"].includes(c.brand)
   const choices = [15, 30, 60, 120]
   if (nativeRing(id)) choices.push(600)
@@ -1657,7 +1659,7 @@ function record(id) {
     <select id="length">${choices.map(s => `<option value="${s}" ${s === 30 ? "selected" : ""}>${s === 600 ? t.tenMinutes : s ? s + " " + t.seconds : t.continuous}</option>`).join("")}</select>
     </label>
     ${nativeRing(id) ? `<p class="aside">${t.recordSound}</p>` : ""}
-    ${continuous ? `<p class="aside" id="continuous" hidden>${t.continuousInfo}</p>` : ""}
+    ${continuous ? `<p class="aside" id="continuous" hidden>${nativeRing(id) ? t.ringContinuous : t.continuousInfo}</p>` : ""}
     ${rests ? `<p>${c.mode === "events" ? t.eventInfo + " " : ""}${t.shortInfo}</p>` : ""}
     <div class="foot"><button class="btn primary">${icon("video")}${t.start}</button></div></form>`)
   if (continuous) $("#length").onchange = () => { $("#continuous").hidden = $("#length").value !== "0" }
@@ -1673,15 +1675,18 @@ const watchTime = id => nativeRing(id) ? 600 : 30
 async function start(id, seconds, watch = false) {
   const revision = dialogRevision
   const handle = watch || nativeRing(id) ? crypto.getRandomValues(new Uint32Array(1))[0] || 1 : undefined
-  const job = await request(endpoint(id) + "/start", { seconds, watch, viewer: handle })
+  const result = await request(endpoint(id) + "/start", { seconds, watch, viewer: handle }, "POST", undefined, watch && nativeRing(id))
+  const initial = result instanceof Response ? result : null
+  const job = initial ? JSON.parse(initial.headers.get("x-job")) : result
   const joined = job.watch || job.live ? handle : undefined
   if (!home || revision !== dialogRevision || document.hidden) {
+    initial?.body?.cancel().catch(() => {})
     if (joined) leaveView(id,job.session,joined)
     if (home && !document.hidden) await refresh()
     return
   }
   home.jobs[id] = job
-  preview(id, joined)
+  preview(id, joined, initial)
   await refresh()
 }
 
@@ -1733,7 +1738,7 @@ function recentClips(id,signal) {
   }).catch(() => {})
 }
 
-function preview(id, handle) {
+function preview(id, handle, initial) {
   const job = home.jobs[id]
   const direct = Boolean(job.live && handle)
   const session = job.session
@@ -1748,7 +1753,7 @@ function preview(id, handle) {
   viewerHeader(id)
   recentClips(id,signal)
   viewer = attachViewer({
-    panel,t,icon,elapsed,url,session,viewer:handle,direct,request,signal,refresh,expired,error,
+    panel,t,icon,elapsed,url,session,viewer:handle,direct,initial,request,signal,refresh,expired,error,
     leave:close,
     save:() => task(async () => {
       const updated = await request(url+"/record",{session,viewer:handle})

@@ -417,9 +417,30 @@ async fn remove(State(s): State<App>, Id(id): Id<i64>) -> Result<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn start(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<Json<camera::State>> {
+async fn start(
+    State(s): State<App>,
+    Id(id): Id<i64>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Response> {
     let cmd: Capture = parse(&body)?;
-    Ok(Json(s.start(id, cmd.seconds, cmd.watch, cmd.viewer)?))
+    let job = s.start(id, cmd.seconds, cmd.watch, cmd.viewer)?;
+    if cmd.watch
+        && let Some(viewer) = cmd.viewer
+        && headers
+            .get(header::ACCEPT)
+            .is_some_and(|h| h == "video/mp4")
+        && let Some((part, talk)) = s.jobs.opening(id, &job, viewer)?
+    {
+        let mut response = live_part(part, talk);
+        let status = serde_json::to_string(&job).map_err(|_| Fault("input"))?;
+        response.headers_mut().insert(
+            "x-job",
+            HeaderValue::from_str(&status).map_err(|_| Fault("input"))?,
+        );
+        return Ok(response);
+    }
+    Ok(Json(job).into_response())
 }
 
 #[derive(Default, Deserialize)]
@@ -463,7 +484,11 @@ async fn view(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<Resp
     let Some((part, talk)) = s.jobs.view(id, cmd.session, cmd.viewer, cmd.after).await? else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    Ok((
+    Ok(live_part(part, talk))
+}
+
+fn live_part(part: camera::Part, talk: &'static str) -> Response {
+    (
         [
             ("content-type", "video/mp4".to_owned()),
             ("x-codec", part.codec),
@@ -474,7 +499,7 @@ async fn view(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<Resp
         ],
         part.bytes,
     )
-        .into_response())
+        .into_response()
 }
 
 async fn talk(
