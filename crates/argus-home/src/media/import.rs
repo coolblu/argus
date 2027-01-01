@@ -462,7 +462,9 @@ fn read(bytes: &Bytes, with_sound: bool) -> Result<Movie> {
     }
     let mut result = result.ok_or(BAD)?;
     if let Some(audio) = sound {
-        if (u64::from(audio.ticks()) * 15).abs_diff(result.duration() * 8) > 15 * 5760 {
+        if (u64::from(audio.ticks()) * 15).abs_diff(result.duration() * 8)
+            > 15 * u64::from(super::sound::MAX_PACKET_TICKS)
+        {
             return Err(TIME);
         }
         result.sound = Some(audio);

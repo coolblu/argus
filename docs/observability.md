@@ -158,6 +158,8 @@ Check skipped slots even when the newest valid one is fresh.
 | `ring_end` | A fixed category for a remote close, a provider error or a WebSocket close. Includes setup and replacement calls. Use the camera's `last_ring_end` for the active stream. The report excludes provider text and identifiers. |
 | `motion` | Time processing the brightness grid after verification. Bytes count grid samples. A missing grid means unknown activity. Capture continues with a valid poster from an older reader. This metric excludes decoding and does not establish delivery of a Ring alert. |
 | `ring_prepare`, `ring_handoff`, `ring_retire` | Establishing an overlapping call, matching its media to the running recording and releasing the previous call. An unmatched attempt leaves the current stream in place. Check `retry` and the camera interruption count to distinguish reconnects. |
+| `archive_audio` | Time to attach audio to a completed group, including any extra wait for late packets. Check source and fill counts separately. |
+| `preserve_parts` | The camera kept recording with the existing files after a timing, size or format error during consolidation. Check the individual files and the `consolidate` error. |
 | `queue_wait` and `decode_wait` | Queued media versus waiting for one of two decode slots. A high peak alone does not establish sustained congestion. |
 | `verify_h264`, `verify_hevc` and `thumbnail` | Native validation of one group, including subprocess and result validation, versus conversion of a checked frame to JPEG. Compare similar clips and frame counts. |
 | `index`, `live_pack`, `pack` and `consolidate` | Preparation for verification, live fragment packaging, MP4 generation and grouping complete segments. |

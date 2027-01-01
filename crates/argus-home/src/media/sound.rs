@@ -3,6 +3,7 @@ use crate::fault::{Fault, Result};
 use axum::body::Bytes;
 
 pub(crate) const RATE: u32 = 48_000;
+pub(crate) const MAX_PACKET_TICKS: u32 = RATE * 120 / 1000;
 pub(super) const CONFIG: &[u8] = &[0, 2, 0, 0, 0, 0, 187, 128, 0, 0, 0];
 
 #[derive(Default, PartialEq, Eq)]
@@ -84,7 +85,7 @@ pub(crate) fn duration(mut p: &[u8]) -> Result<u32> {
         }
     };
     let ticks = frame * u32::from(count);
-    if !(120..=5760).contains(&ticks) {
+    if !(120..=MAX_PACKET_TICKS).contains(&ticks) {
         return Err(TIME);
     }
     if variable {

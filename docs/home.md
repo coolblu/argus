@@ -252,7 +252,11 @@ does not end the recording.
   previous clips. It starts receiving new video once storage is ready.
   If a queue fills, Argus keeps the last complete group for storage and
   reports the interruption. Short attempts and full queues back off from
-  two seconds to one minute. A failed write still stops the recording.
+  two seconds to one minute. When a sound packet is late at a video
+  boundary, the recorder can wait up to 220 ms more for it while Live
+  View continues. If the saved files cannot be combined due to timing,
+  size or a format change, Argus keeps the originals and continues.
+  A failed write still stops the recording.
   Review interruptions and recorded coverage. This mode needs sustained
   internet access and can drain a battery. Recording stops if storage
   fills or access is revoked.

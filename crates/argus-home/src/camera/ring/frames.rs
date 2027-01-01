@@ -178,6 +178,7 @@ impl Video {
     }
 
     fn interrupt(&mut self, preview: bool, tx: &mpsc::Sender<Pending>) -> Result<Step> {
+        self.group.release(tx, None)?;
         if !preview && self.group.frames.len() >= 2 {
             self.publish_tail(tx)?;
         } else if let Some(output) = &mut self.live {
@@ -198,6 +199,9 @@ impl Video {
         preview: bool,
         tx: &mpsc::Sender<Pending>,
     ) -> Result<Step> {
+        if self.group.delayed.is_some() {
+            self.group.release(tx, Some(Instant::now()))?;
+        }
         let started = !self.group.frames.is_empty();
         if !contiguous && started {
             return self.interrupt(preview, tx);
@@ -494,6 +498,65 @@ mod tests {
         let saved = rx.try_recv().map_err(|_| Fault("delayed"))?;
         saved.waiting.end(None, 0);
         assert_eq!(saved.source_audio, 9600);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_audio_at_a_keyframe_can_arrive_during_the_next_video_group() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let now = Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut video = Video::default();
+        video.group.audio.video(stamp(0));
+        let voice = |video: &mut Video, i: u8| {
+            video
+                .group
+                .audio
+                .packet(stamp(i64::from(i) * 2880), &[0x18, i])
+        };
+        video.accept(FIRST, 0, true, false, &tx)?;
+        for n in 0..10 {
+            voice(&mut video, n)?;
+        }
+        video.accept(NEXT, 27000, true, false, &tx)?;
+        video.accept(FIRST, 54000, true, false, &tx)?;
+        let first = rx.try_recv().map_err(|_| Fault("missing"))?;
+        first.waiting.end(None, 0);
+        assert_eq!(first.source_audio, 28800);
+        for n in 10..18 {
+            voice(&mut video, n)?;
+        }
+        video.accept(NEXT, 81000, true, false, &tx)?;
+        video.accept(FIRST, 108_000, true, false, &tx)?;
+        for n in 18..20 {
+            voice(&mut video, n)?;
+        }
+        video.accept(NEXT, 135_000, true, false, &tx)?;
+        let second = rx.try_recv().map_err(|_| Fault("missing"))?;
+        second.waiting.end(None, 0);
+        assert_eq!(
+            second.source_audio, 28800,
+            "saved substitute silence before delayed source arrived"
+        );
+        let track = second.movie.sound.ok_or(Fault("missing"))?;
+        assert_eq!(track.ticks(), 28800);
+        for (n, bytes) in (10..20).zip(track.packets) {
+            assert_eq!(bytes.as_ref(), &[0x18, n]);
+        }
+        for n in 20..28 {
+            voice(&mut video, n)?;
+        }
+        video.accept(FIRST, 162_000, true, false, &tx)?;
+        video.finish(&tx)?;
+        let tail = rx.try_recv().map_err(|_| Fault("missing"))?;
+        tail.waiting.end(None, 0);
+        assert_eq!(tail.source_audio, 23040);
+        assert_eq!(tail.movie.frames.len(), 2);
         Ok(())
     }
 
@@ -1077,6 +1140,56 @@ mod tests {
     }
 
     #[test]
+    fn a_timing_fault_during_compaction_keeps_the_saved_files_and_accepts_the_next_group()
+    -> Result<()> {
+        use crate::{
+            library::{Library, Target},
+            verify::Preview,
+        };
+        use std::fs;
+        let root = std::env::temp_dir().join(super::super::random_id()?);
+        fs::create_dir(&root)?;
+        {
+            let library = Library::open(&root, true)?;
+            let id = library.add("Door", "ring", "ringLive", "ring:fixture", "", None)?;
+            let session = library.session(id, true)?;
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut video = Video::default();
+            let preview = Preview {
+                samples: axum::body::Bytes::new(),
+                poster: b"thumbnail".as_slice().into(),
+                depth: 8,
+            };
+            let mut parts = Vec::new();
+            video.accept(FIRST, 0, true, false, &tx)?;
+            for i in 0..3 {
+                video.accept(NEXT, 180_000 * i + 90_000, true, false, &tx)?;
+                video.accept(FIRST, 180_000 * (i + 1), true, false, &tx)?;
+                let mut group = rx.try_recv().map_err(|_| Fault("no_video"))?;
+                group.waiting.end(None, 0);
+                let mut track = crate::media::sound::Sound::default();
+                for n in 0..[35, 31, 34][usize::try_from(i)?] {
+                    track.push(axum::body::Bytes::from(vec![0x18, n]), 2880)?;
+                }
+                group.movie.sound = Some(track);
+                let archive = preview.archive(&group.movie)?;
+                parts.push(library.store(Target::Capture(id, session), &archive, &[])?);
+                if i == 1 {
+                    assert!(library.consolidate(&parts)?.is_none());
+                    assert!(crate::observe::saw_incident("preserve_parts", "timing"));
+                    assert_eq!(library.list()?.0[0].count, 2);
+                }
+            }
+            for clip in &parts {
+                assert!(library.open_file(clip.id, false).is_ok());
+            }
+        }
+        assert_eq!(Library::open(&root, true)?.list()?.0[0].count, 3);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn stored_fragments_keep_their_sound_after_consolidation_and_restart() -> Result<()> {
         use crate::{
             camera::audio::Anchor,
@@ -1128,7 +1241,7 @@ mod tests {
                 let checked = preview.archive(&group.movie)?;
                 parts.push(library.store(Target::Capture(id, session), &checked, &[])?);
             }
-            merged = library.consolidate(&parts)?.id;
+            merged = library.consolidate(&parts)?.ok_or(Fault("unmerged"))?.id;
             assert_eq!(library.list()?.0[0].count, 1);
         }
         {

@@ -504,7 +504,19 @@ impl Library {
         Ok(())
     }
 
-    pub(super) fn consolidate(&self, parts: &[Clip]) -> Result<Clip> {
+    pub(super) fn consolidate(&self, parts: &[Clip]) -> Result<Option<Clip>> {
+        let result = observe::start("consolidate").result(self.merge(parts));
+        match result {
+            Ok(clip) => Ok(Some(clip)),
+            Err(Fault(code @ ("timing" | "changed_profile" | "size"))) => {
+                observe::incident("preserve_parts", code, parts.first().map(|p| p.camera));
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn merge(&self, parts: &[Clip]) -> Result<Clip> {
         let first = parts.first().ok_or(Fault("missing"))?;
         let mut frames = Vec::new();
         let mut profile = None;

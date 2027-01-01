@@ -265,6 +265,7 @@ struct Pending {
 #[derive(Default)]
 struct Group {
     unsent: Option<Box<Pending>>,
+    delayed: Option<(Instant, i64, Box<Pending>)>,
     blocked: Option<Blocked>,
     interrupted: bool,
     began: Option<Instant>,
@@ -276,7 +277,11 @@ struct Group {
 }
 
 impl Group {
-    async fn drain(self, tx: mpsc::Sender<Pending>) -> Result<()> {
+    async fn drain(mut self, tx: mpsc::Sender<Pending>) -> Result<()> {
+        if let Some((_, _, mut part)) = self.delayed.take() {
+            self.attach_sound(&mut part)?;
+            tx.send(*part).await.map_err(|_| INTERRUPTED)?;
+        }
         if let Some(group) = self.unsent {
             tx.send(*group).await.map_err(|_| INTERRUPTED)?;
         }
@@ -301,6 +306,7 @@ impl Group {
         boundary: Option<i64>,
         keep_ordered_prefix: bool,
     ) -> Result<Option<i64>> {
+        self.release(tx, None)?;
         if self.frames.is_empty() {
             return Ok(None);
         }
@@ -349,7 +355,7 @@ impl Group {
         }
         self.hint = Some(i64::from(typical));
         let start = self.frames[0].time;
-        let mut movie = Movie::new(
+        let movie = Movie::new(
             self.format.take().ok_or(STREAM)?,
             std::mem::take(&mut self.frames),
             90_000,
@@ -364,30 +370,67 @@ impl Group {
         } else {
             None
         };
-        let used = self.audio.coverage.used;
-        movie.sound = self.audio.take(start, movie.duration())?;
         self.bytes = 0;
-        tx.try_send(Pending {
+        let mut part = Pending {
             start,
             blocked: self.blocked.take(),
             interrupted: std::mem::take(&mut self.interrupted),
             began: self.began.take().ok_or(INTERRUPTED)?,
             movie,
-            source_audio: self.audio.coverage.used.saturating_sub(used),
-            waiting: observe::start("queue_wait"),
-        })
-        .map_err(|error| match error {
-            mpsc::error::TrySendError::Full(group) => {
-                self.unsent = Some(Box::new(group));
-                Fault("slow")
-            }
-            mpsc::error::TrySendError::Closed(_) => INTERRUPTED,
-        })?;
+            source_audio: 0,
+            waiting: observe::start("archive_audio"),
+        };
+        if keep_ordered_prefix
+            && gap.is_none()
+            && let Some(end) = boundary
+            && self.audio.awaiting_packet(end)
+        {
+            self.delayed = Some((
+                Instant::now() + Duration::from_millis(audio::MAX_WAIT_MS),
+                end,
+                Box::new(part),
+            ));
+        } else {
+            self.attach_sound(&mut part)?;
+            self.send(tx, part)?;
+        }
         if gap.is_some() {
             self.audio.discontinuity();
             self.interrupted = true;
         }
         Ok(cutoff)
+    }
+
+    fn attach_sound(&mut self, part: &mut Pending) -> Result<()> {
+        let used = self.audio.coverage.used;
+        part.movie.sound = self.audio.take(part.start, part.movie.duration())?;
+        part.source_audio = self.audio.coverage.used.saturating_sub(used);
+        std::mem::replace(&mut part.waiting, observe::start("queue_wait")).end(None, 0);
+        Ok(())
+    }
+
+    fn release(&mut self, tx: &mpsc::Sender<Pending>, now: Option<Instant>) -> Result<()> {
+        if let Some((deadline, end, _)) = &self.delayed
+            && now.is_some_and(|at| at < *deadline)
+            && self.audio.awaiting_packet(*end)
+        {
+            return Ok(());
+        }
+        if let Some((_, _, mut part)) = self.delayed.take() {
+            self.attach_sound(&mut part)?;
+            self.send(tx, *part)?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, tx: &mpsc::Sender<Pending>, part: Pending) -> Result<()> {
+        tx.try_send(part).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(group) => {
+                self.unsent = Some(Box::new(group));
+                Fault("slow")
+            }
+            mpsc::error::TrySendError::Closed(_) => INTERRUPTED,
+        })
     }
 
     fn enough(&self, boundary: i64) -> bool {
@@ -1111,8 +1154,10 @@ impl Service {
         let pieces = std::mem::take(parts);
         let amount = pieces.len();
         let db = self.library.clone();
-        let clip = observe::start("consolidate")
-            .result(tokio::task::spawn_blocking(move || db.consolidate(&pieces)).await?)?;
+        let Some(clip) = tokio::task::spawn_blocking(move || db.consolidate(&pieces)).await??
+        else {
+            return Ok(());
+        };
         let mut jobs = self.jobs.guard()?;
         let job = jobs.get_mut(&id).ok_or(INTERRUPTED)?;
         job.state.saved -= amount - 1;

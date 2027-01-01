@@ -760,6 +760,22 @@ impl Output {
         }
     }
 
+    async fn next_sample(&mut self, input: &mut Input) -> Result<handoff::Sample> {
+        let mut next = std::pin::pin!(timeout_at(self.deadline, input.next(self.feed.as_ref())));
+        if let Some((until, _, _)) = self.video.group.delayed.as_ref() {
+            tokio::select! {
+                sample=&mut next=>sample,
+                ()=tokio::time::sleep_until((*until).into())=>{
+                    self.video.group.release(&self.tx,None)?;
+                    next.await
+                }
+            }
+        } else {
+            next.await
+        }
+        .map_err(|_| Fault("timeout"))?
+    }
+
     async fn stream(&mut self, input: &mut Input) -> Result<()> {
         loop {
             if tokio::time::Instant::now() >= self.deadline {
@@ -768,12 +784,13 @@ impl Output {
             let frame = if let Some(frame) = self.video.ready(Instant::now()) {
                 frame
             } else {
-                let sample = timeout_at(self.deadline, input.next(self.feed.as_ref()))
-                    .await
-                    .map_err(|_| Fault("timeout"))??;
+                let sample = self.next_sample(input).await?;
                 self.tail.remember(&sample);
                 if !sample.video {
                     self.audio(&sample.packet);
+                    if self.video.group.delayed.is_some() {
+                        self.video.group.release(&self.tx, Some(Instant::now()))?;
+                    }
                     continue;
                 }
                 if !self.preview {

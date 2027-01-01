@@ -206,7 +206,12 @@ impl Audio {
                 .and_then(|v| v.checked_add(i64::try_from(length).ok()?))
                 .ok_or(Fault("timing"))?,
         );
-        let mut cursor = origin.saturating_add(self.written);
+        let start_cursor = origin.saturating_add(self.written);
+        let mut cursor = start_cursor;
+        let units = length.checked_mul(8).ok_or(Fault("timing"))?;
+        let tolerance = i64::from(sound::MAX_PACKET_TICKS);
+        let min_ticks = i64::try_from(units.div_ceil(15))? - tolerance;
+        let max_end = start_cursor.saturating_add(i64::try_from(units / 15)? + tolerance);
         let end = origin.saturating_add(goal);
         self.played_until = Some(end);
         if let Some(shift) = self.correction() {
@@ -215,7 +220,10 @@ impl Audio {
         let mut audio = Sound::default();
         while let Some(next) = self.queue.front() {
             let mid = next.at.saturating_add(i64::from(next.ticks / 2));
-            if mid >= end {
+            let presented = next.at.max(cursor);
+            if presented.saturating_add(i64::from(next.ticks / 2)) >= end
+                || presented.saturating_add(i64::from(next.ticks)) > max_end
+            {
                 break;
             }
             let sample = self.pop().ok_or(Fault("timing"))?;
@@ -233,10 +241,13 @@ impl Audio {
         }
         let remaining = end.saturating_sub(cursor);
         let last_packet = audio.lengths.last().copied().unwrap_or_default();
+        let audio_end = end.min(max_end);
         if let Some(next) = self.queue.front() {
-            silence(&mut audio, end.min(next.at).saturating_sub(cursor))?;
-        } else if remaining > i64::from(tail_limit(last_packet)) {
-            silence(&mut audio, remaining)?;
+            silence(&mut audio, audio_end.min(next.at).saturating_sub(cursor))?;
+        } else if remaining > i64::from(tail_limit(last_packet))
+            || cursor.saturating_sub(start_cursor) < min_ticks
+        {
+            silence(&mut audio, audio_end.saturating_sub(cursor))?;
         }
         self.written += i64::from(audio.ticks());
         Ok(Some(audio))
@@ -529,6 +540,80 @@ mod tests {
                     sample.as_ref(),
                     &[0x18, u8::try_from((i64::try_from(index)? + first) % 251)?]
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn late_packet_overlap_must_not_make_the_following_recording_unreadable() -> Result<()> {
+        let now = Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        let mut audio = Audio::default();
+        audio.video(stamp(0));
+        let mut start = 0;
+        let mut sent = 0_i64;
+        let mut kept = Vec::new();
+        let mut skews = Vec::new();
+        for (duration, count) in [(175_509, 31), (178_200, 66), (180_001, 97), (180_000, 133)] {
+            while sent < count {
+                audio.packet(stamp(sent * 2880), &[0x18, u8::try_from(sent)?])?;
+                sent += 1;
+            }
+            let track = audio
+                .take(start, u64::try_from(duration)?)?
+                .ok_or(Fault("missing"))?;
+            skews.push(i64::from(track.ticks()) * 15 - duration * 8);
+            kept.extend(track.packets.iter().filter(|p| p.len() == 2).map(|p| p[1]));
+            start += duration;
+        }
+        assert!(
+            skews.iter().all(|d| d.unsigned_abs() <= 86_400),
+            "{skews:?}"
+        );
+        assert!(kept.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(
+            kept.iter()
+                .filter(|&&i| i >= 32)
+                .copied()
+                .collect::<Vec<_>>(),
+            (32..132).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn long_opus_packets_keep_parts_within_one_packet_of_video() -> Result<()> {
+        let now = Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        for (data, step) in [(&[0x18, 7][..], 2880_i64), (&[0x19, 1, 2][..], 5760)] {
+            let mut a = Audio::default();
+            a.video(stamp(0));
+            let mut next = 0_i64;
+            let mut v = 0_i64;
+            for n in 0..100 {
+                let length = 180_000 + i64::from(n % 9);
+                let goal = (v + length) * 8 / 15;
+                let delay = [0, 8000, 0, 9600, 3600, 0, 0, 4800][usize::try_from(n)? % 8];
+                while next < goal - delay {
+                    a.packet(stamp(next), data)?;
+                    next += step;
+                }
+                let out = a.take(v, u64::try_from(length)?)?.ok_or(Fault("missing"))?;
+                assert!(
+                    (i64::from(out.ticks()) * 15 - length * 8).unsigned_abs() <= 86_400,
+                    "{step} {n} {}",
+                    out.ticks()
+                );
+                v += length;
             }
         }
         Ok(())
