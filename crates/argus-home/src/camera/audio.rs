@@ -3,7 +3,10 @@ use crate::{
     media::sound::{self, Sound},
 };
 use axum::body::Bytes;
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Anchor {
@@ -47,6 +50,10 @@ fn at_rate(time: i64) -> i64 {
     time.saturating_mul(8) / 15
 }
 
+fn tail_limit(ticks: u32) -> u32 {
+    ticks + ticks / 2
+}
+
 fn delta(a: Instant, b: Instant) -> i64 {
     let ticks = |d: std::time::Duration| {
         i64::try_from(d.as_micros().min(60_000_000) * 48 / 1000).unwrap_or(0)
@@ -57,6 +64,21 @@ fn delta(a: Instant, b: Instant) -> i64 {
 impl Audio {
     pub(super) fn video(&mut self, stamp: Anchor) {
         let origin = self.video.get_or_insert(stamp);
+        if self.first.is_none()
+            && let Some(packet) = self.queue.back()
+            && stamp.time > origin.time
+            && stamp.arrived > origin.arrived
+            && let Some(earlier) = stamp.arrived.checked_sub(Duration::from_micros(
+                stamp.time.abs_diff(origin.time).saturating_mul(1_000_000) / 90_000,
+            ))
+            && origin.arrived.saturating_duration_since(earlier)
+                > Duration::from_millis(MAX_WAIT_MS)
+                    + Duration::from_micros(
+                        u64::from(tail_limit(packet.ticks)) * 1_000_000 / 48_000,
+                    )
+        {
+            origin.arrived = earlier;
+        }
         if let Some(sender) = stamp.sender {
             origin.sender = sender.checked_sub(at_rate(stamp.time.saturating_sub(origin.time)));
         }
@@ -144,6 +166,16 @@ impl Audio {
         self.written = 0;
     }
 
+    pub(super) fn awaiting_packet(&self, time: i64) -> bool {
+        let (Some((first, origin)), Some(through)) = (self.first, self.received_until) else {
+            return false;
+        };
+        let target = origin.saturating_add(at_rate(time.saturating_sub(first)));
+        let half = self.queue.back().map_or(0, |p| i64::from(p.ticks / 2));
+        let missing = target.saturating_sub(through);
+        missing > half && missing.unsigned_abs() <= MAX_WAIT_MS * 48
+    }
+
     pub(super) fn covers(&self, time: i64) -> bool {
         self.position(time)
             .zip(self.queue.back())
@@ -200,10 +232,10 @@ impl Audio {
             return Ok(None);
         }
         let remaining = end.saturating_sub(cursor);
-        let last_packet = i64::from(audio.lengths.last().copied().unwrap_or_default());
+        let last_packet = audio.lengths.last().copied().unwrap_or_default();
         if let Some(next) = self.queue.front() {
             silence(&mut audio, end.min(next.at).saturating_sub(cursor))?;
-        } else if remaining > last_packet + last_packet / 2 {
+        } else if remaining > i64::from(tail_limit(last_packet)) {
             silence(&mut audio, remaining)?;
         }
         self.written += i64::from(audio.ticks());
@@ -236,7 +268,6 @@ fn silence(sound: &mut Sound, gap: i64) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn independent_rtp_clocks_keep_gaps_and_discard_pre_roll() -> Result<()> {

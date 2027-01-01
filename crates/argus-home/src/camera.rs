@@ -1462,15 +1462,15 @@ mod tests {
             sender: Some(28_800),
             ..stamp(0)
         });
-        stream.picture(&key(0), &format)?;
+        stream.picture(&key(0), &format, now)?;
         for i in [0, 1, 5, 6, 7] {
             stream.audio.packet(stamp(i * 960), &[0xf8, 5])?;
         }
-        stream.picture(&key(18_000), &format)?;
+        stream.picture(&key(18_000), &format, now)?;
         for i in 8..20 {
             stream.audio.packet(stamp(i * 960), &[0xf8, 5])?;
         }
-        stream.picture(&key(36_000), &format)?;
+        stream.picture(&key(36_000), &format, now)?;
         let sessions = jobs.diagnostics().ok_or(STREAM)?;
         let s = &sessions[0];
         assert_eq!(s["live_audio_ms"], 300);

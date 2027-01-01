@@ -185,7 +185,14 @@ impl Feed {
     }
 }
 
+struct Batch {
+    frames: Vec<Frame>,
+    end: i64,
+    format: Option<Format>,
+}
+
 pub(super) struct Stream {
+    pending: Option<(std::time::Instant, Batch)>,
     feed: Feed,
     pub(super) audio: Audio,
     pub(super) video: super::ring::VideoReport,
@@ -199,6 +206,7 @@ impl Stream {
     pub(super) fn new(feed: Feed) -> Self {
         Self {
             feed,
+            pending: None,
             audio: Audio::default(),
             video: super::ring::VideoReport::default(),
             frames: Vec::new(),
@@ -209,10 +217,16 @@ impl Stream {
     }
 
     pub(super) fn reset(&mut self, end: Option<i64>) {
+        if let Some((_, batch)) = self.pending.take()
+            && end.is_some_and(|limit| batch.end <= limit)
+            && let Err(error) = self.publish(batch)
+        {
+            crate::observe::incident("live_pack", error.0, None);
+        }
         if let Some(end) = end {
             self.frames.retain(|frame| frame.time < end);
             if !self.frames.is_empty()
-                && let Err(error) = self.emit(end)
+                && let Err(error) = self.emit(end, None)
             {
                 crate::observe::incident("live_pack", error.0, None);
             }
@@ -240,8 +254,21 @@ impl Stream {
         });
     }
 
+    pub(super) fn advance(&mut self, now: std::time::Instant) {
+        if self.pending.as_ref().is_some_and(|(arrived, batch)| {
+            now.saturating_duration_since(*arrived)
+                >= Duration::from_millis(super::audio::MAX_WAIT_MS)
+                || !self.audio.awaiting_packet(batch.end)
+        }) && let Err(error) = self.flush_pending()
+        {
+            crate::observe::incident("live_pack", error.0, None);
+            self.reset(None);
+        }
+    }
+
     pub(super) fn sound(&mut self, stamp: super::audio::Anchor, data: &[u8]) -> Result<()> {
         self.audio.packet(stamp, data)?;
+        self.advance(stamp.arrived);
         if let [first, .., last] = self.frames.as_slice()
             && last.time.saturating_sub(first.time) >= PART_TICKS / 2
             && self.audio.covers(last.time.saturating_add(PART_TICKS))
@@ -250,7 +277,7 @@ impl Stream {
             let index = self.frames.partition_point(|frame| frame.time < cut);
             if self.frames.len() - index >= 2 {
                 let rest = self.frames.split_off(index);
-                if let Err(error) = self.emit(rest[0].time) {
+                if let Err(error) = self.emit(rest[0].time, None) {
                     crate::observe::incident("live_pack", error.0, None);
                     self.reset(None);
                 } else {
@@ -261,11 +288,16 @@ impl Stream {
         Ok(())
     }
 
-    pub(super) fn picture(&mut self, frame: &Frame, format: &Format) -> Result<()> {
+    pub(super) fn picture(
+        &mut self,
+        frame: &Frame,
+        format: &Format,
+        arrived: std::time::Instant,
+    ) -> Result<()> {
         if let Some(first) = self.frames.first()
             && (frame.key || frame.time.saturating_sub(first.time) >= PART_TICKS)
         {
-            self.emit(frame.time)?;
+            self.emit(frame.time, Some(arrived))?;
         }
         if frame.key {
             self.format = Some(format.clone());
@@ -276,8 +308,43 @@ impl Stream {
         Ok(())
     }
 
-    fn emit(&mut self, end: i64) -> Result<()> {
+    fn flush_pending(&mut self) -> Result<()> {
+        if let Some((_, batch)) = self.pending.take() {
+            self.publish(batch)?;
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, end: i64, arrived: Option<std::time::Instant>) -> Result<()> {
+        self.flush_pending()?;
         let frames = std::mem::take(&mut self.frames);
+        let format = if frames[0].key {
+            self.format.clone()
+        } else {
+            None
+        };
+        let batch = Batch {
+            frames,
+            end,
+            format,
+        };
+        if let Some(arrived) = arrived
+            && self.audio.awaiting_packet(end)
+        {
+            self.pending = Some((arrived, batch));
+            return Ok(());
+        }
+        self.publish(batch)
+    }
+
+    fn publish(
+        &mut self,
+        Batch {
+            frames,
+            end,
+            format,
+        }: Batch,
+    ) -> Result<()> {
         let start = frames[0].time;
         let independent = frames[0].key;
         let lengths = frames
@@ -304,7 +371,7 @@ impl Stream {
             if self.decode.0 > u32::MAX - 120 * 90_000 || self.decode.1 > u32::MAX - 120 * 48_000 {
                 self.decode = (0, 0);
             }
-            let format = self.format.clone().ok_or(Fault("format"))?;
+            let format = format.ok_or(Fault("format"))?;
             let mut movie = Movie::new(format, frames, 90_000, lengths)?;
             movie.sound = audio;
             self.codec = movie.codecs();
@@ -371,6 +438,7 @@ mod tests {
                     data: Bytes::from_static(&[0, 0, 0, 2, 0x41, 5]),
                 },
                 &format,
+                std::time::Instant::now(),
             )?;
         }
         let first = feed.read(0).await.ok_or(Fault("missing"))?;
@@ -411,7 +479,7 @@ mod tests {
         };
         stream.audio.video(stamp(0));
         for n in 0..4 {
-            stream.picture(&frame(n), &format)?;
+            stream.picture(&frame(n), &format, now)?;
         }
         for n in 0..4_u8 {
             stream.sound(stamp(i64::from(n) * 2880), &[0x18, n])?;
@@ -424,7 +492,7 @@ mod tests {
         assert!(early.independent && early.sound);
         assert_eq!(stream.decode, (9000, 5760));
         for n in 4..=12 {
-            stream.picture(&frame(n), &format)?;
+            stream.picture(&frame(n), &format, now)?;
         }
         let queue = feed.queue.borrow();
         assert_eq!(stream.decode, (54_000, 28_800));
@@ -459,6 +527,57 @@ mod tests {
     }
 
     #[test]
+    fn pending_live_sound_respects_timeout_and_loss_boundary() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let now = std::time::Instant::now();
+        let format = fixture_format()?;
+        let key = |time| Frame {
+            time,
+            key: true,
+            data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 5]),
+        };
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: Some(time),
+        };
+        let boundary = now + Duration::from_millis(400);
+        for limit in [None, Some(18_000), Some(36_000)] {
+            let feed = Feed::default();
+            let mut stream = Stream::new(feed.clone());
+            stream.audio.video(stamp(0));
+            stream.picture(&key(0), &format, now)?;
+            for i in 0..10 {
+                stream.sound(stamp(i * 960), &[0xf8, 7])?;
+            }
+            stream.picture(&key(18_000), &format, now + Duration::from_millis(200))?;
+            for i in 10..15 {
+                stream.sound(stamp(i * 960), &[0xf8, 8])?;
+            }
+            stream.picture(&key(36_000), &format, boundary)?;
+            stream.advance(boundary + Duration::from_millis(219));
+            assert_eq!(feed.queue.borrow().parts.len(), 1);
+            if limit.is_none() {
+                stream.advance(boundary + Duration::from_millis(220));
+            } else {
+                stream.reset(limit);
+            }
+            stream.advance(boundary + Duration::from_secs(1));
+            let queue = feed.queue.borrow();
+            if limit == Some(18_000) {
+                assert_eq!(queue.parts.len(), 1);
+                assert_eq!(queue.ticks, 9600);
+            } else {
+                assert_eq!(queue.parts.len(), 2);
+                assert_eq!(queue.parts[1].end, 36_000);
+                assert_eq!(queue.audio.used, 14_400);
+                assert_eq!(queue.ticks, 19_200);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn the_last_complete_frames_before_loss_stay_playable_with_audio() -> Result<()> {
         let feed = Feed::default();
         let mut stream = Stream::new(feed.clone());
@@ -480,6 +599,7 @@ mod tests {
                     data: Bytes::from_static(&[0, 0, 0, 2, 0x41, 5]),
                 },
                 &format,
+                std::time::Instant::now(),
             )?;
         }
         let first = feed.opening().ok_or(Fault("missing"))?;
@@ -526,6 +646,7 @@ mod tests {
                     data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 5]),
                 },
                 &format,
+                std::time::Instant::now(),
             )?;
         }
         let queue = feed.queue.borrow();
@@ -557,6 +678,7 @@ mod tests {
                     data: Bytes::from_static(&[0, 0, 0, 2, 0x65, 5]),
                 },
                 &format,
+                std::time::Instant::now(),
             )?;
         }
         let queue = feed.queue.borrow();

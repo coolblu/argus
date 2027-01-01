@@ -62,7 +62,19 @@ Check skipped slots even when the newest valid one is fresh.
    determines packet placement. Changing sender reports alone cannot add
    silence or discard sound. A new sequence can start with a fresh offset.
    A short audio tail may arrive in the next group. The live counters
-   restart on a new connection. For saved media, the camera job in
+   restart on a new connection.
+
+   Live playback and recording start their clocks on the first accepted
+   picture. While establishing an audio timeline, Argus can correct a
+   delayed picture's arrival estimate when later pictures show a lead
+   beyond the existing wait and packet allowance. A live part waiting
+   for sound can be held until the next part or the 220 ms deadline from
+   the boundary picture's arrival. Argus checks that deadline as input
+   advances. It holds at most one part and never waits on it to save a
+   recording. A late packet may still play, so compare the change in
+   inserted silence with the change in source audio on both paths.
+
+   For saved media, the camera job in
    `/api/home` reports
    `recorded` in 90 kHz video ticks, `recorded_audio_ticks` for source
    audio and `recorded_fill_ticks` for inserted silence, both at 48 kHz.

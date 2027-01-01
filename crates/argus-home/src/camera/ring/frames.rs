@@ -50,6 +50,9 @@ impl Video {
     }
 
     pub(super) fn ready(&mut self, now: Instant) -> Option<Packet> {
+        if let Some(output) = &mut self.live {
+            output.advance(now);
+        }
         let frame = self.held.front()?;
         if !self.group.frames.is_empty()
             && self.held.len() < 12
@@ -70,7 +73,6 @@ impl Video {
         preview: bool,
         tx: &mpsc::Sender<Pending>,
     ) -> Result<Step> {
-        self.group.audio.video(frame.stamp);
         let time = frame.stamp.time;
         let contiguous = frame.contiguous
             && (preview
@@ -96,6 +98,7 @@ impl Video {
             result?
         };
         if matches!(step, Step::Frame | Step::Recovered) {
+            self.group.audio.video(frame.stamp);
             if self.group.frames.len() == 1 {
                 self.group.began = Some(frame.stamp.arrived);
             }
@@ -104,6 +107,7 @@ impl Video {
                 if let Err(error) = output.picture(
                     self.group.frames.last().ok_or(STREAM)?,
                     self.group.format.as_ref().ok_or(STREAM)?,
+                    frame.stamp.arrived,
                 ) {
                     crate::observe::incident("live_pack", error.0, None);
                     output.reset(None);
@@ -275,6 +279,223 @@ mod tests {
     use super::*;
 
     const NEXT: &[u8] = &[0, 0, 0, 1, 0x41, 0xe1, 0x14, 0xa0];
+
+    #[tokio::test]
+    async fn sender_reports_do_not_lose_live_audio_or_delay_recording() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        use futures::FutureExt;
+        let (tx, mut rx) = mpsc::channel(3);
+        let feed = live::Feed::default();
+        let mut video = Video::new(Some(feed.clone()));
+        let now = Instant::now();
+        let voice = |video: &mut Video, n: u8| -> Result<()> {
+            let time = i64::from(n) * 2880;
+            let stamp = Anchor {
+                time,
+                arrived: now + Duration::from_millis(u64::from(n) * 60),
+                sender: (n >= 7).then_some(time),
+            };
+            let data = [0x18, n];
+            video.group.audio.packet(stamp, &data)?;
+            video.live.as_mut().ok_or(STREAM)?.sound(stamp, &data)
+        };
+        let picture = |video: &mut Video, n: i64| -> Result<()> {
+            let arrived = now + Duration::from_millis(180 + n.unsigned_abs() * 65);
+            video.hold(Packet {
+                stamp: Anchor {
+                    time: n * 9000,
+                    arrived,
+                    sender: (n >= 2).then_some(n * 4800),
+                },
+                data: if n % 4 == 0 { FIRST } else { NEXT }.into(),
+                contiguous: true,
+            })?;
+            let frame = video.ready(arrived).ok_or(Fault("delayed"))?;
+            assert_eq!(video.process(&frame, false, &tx)?, Step::Frame);
+            Ok(())
+        };
+        for n in 0..7 {
+            voice(&mut video, n)?;
+        }
+        for n in 0..=2 {
+            picture(&mut video, n)?;
+        }
+        let first = feed.opening().ok_or(STREAM)?;
+        assert!(first.bytes.ends_with(&[0x18, 3, 0x18, 4, 0x18, 5]));
+        voice(&mut video, 7)?;
+        picture(&mut video, 3)?;
+        picture(&mut video, 4)?;
+        let saved = rx.try_recv().map_err(|_| Fault("delayed"))?;
+        saved.waiting.end(None, 0);
+        assert_eq!(saved.movie.duration(), 36_000);
+        assert_eq!(saved.source_audio, 7 * 2880);
+        voice(&mut video, 8)?;
+        voice(&mut video, 9)?;
+        let middle = feed
+            .read(first.sequence)
+            .now_or_never()
+            .flatten()
+            .ok_or(STREAM)?;
+        assert!(
+            middle
+                .bytes
+                .ends_with(&[0x18, 6, 0x18, 7, 0x18, 8, 0x18, 9])
+        );
+        for n in 10..13 {
+            voice(&mut video, n)?;
+        }
+        picture(&mut video, 5)?;
+        picture(&mut video, 6)?;
+        let (audio, total, _) = feed.coverage();
+        assert_eq!((audio.used, total), (28_800, 28_800));
+        assert_eq!(audio.late, 0);
+        let last = feed
+            .read(middle.sequence)
+            .now_or_never()
+            .flatten()
+            .ok_or(STREAM)?;
+        assert!(last.bytes.ends_with(&[0x18, 10, 0x18, 11, 0x18, 12]));
+        Ok(())
+    }
+
+    #[test]
+    fn late_startup_pictures_cannot_erase_sound_at_each_recording_boundary() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let now = Instant::now();
+        for discarded in [true, false] {
+            let (tx, mut rx) = mpsc::channel(4);
+            let mut video = Video::default();
+            if discarded {
+                let early = Packet {
+                    stamp: Anchor {
+                        time: 41_400,
+                        arrived: now,
+                        sender: None,
+                    },
+                    data: NEXT.into(),
+                    contiguous: true,
+                };
+                assert_eq!(video.process(&early, false, &tx)?, Step::Waiting);
+            }
+            let mut pictures = 0_i64;
+            for ms in (0_u64..=6300).step_by(10) {
+                let at = now + Duration::from_millis(ms);
+                if ms % 60 == 0 {
+                    let voice = Anchor {
+                        time: i64::try_from(ms)? * 48,
+                        arrived: at,
+                        sender: None,
+                    };
+                    video
+                        .group
+                        .audio
+                        .packet(voice, &[0x18, u8::try_from(ms / 60)?])?;
+                }
+                while pictures <= 120
+                    && pictures * 50 <= i64::try_from(ms)?
+                    && (discarded || ms >= 540)
+                {
+                    video.hold(Packet {
+                        stamp: Anchor {
+                            time: 90_000 + pictures * 4500,
+                            arrived: at,
+                            sender: None,
+                        },
+                        data: if pictures % 40 == 0 { FIRST } else { NEXT }.into(),
+                        contiguous: true,
+                    })?;
+                    pictures += 1;
+                }
+                while let Some(frame) = video.ready(at) {
+                    assert_eq!(video.process(&frame, false, &tx)?, Step::Frame);
+                }
+            }
+            let mut heard = Vec::new();
+            for _ in 0..3 {
+                let part = rx.try_recv().map_err(|_| Fault("delayed"))?;
+                part.waiting.end(None, 0);
+                assert_eq!(part.movie.duration(), 180_000);
+                let sound = part.movie.sound.ok_or(STREAM)?;
+                assert_eq!(
+                    part.source_audio,
+                    u64::from(sound.ticks()),
+                    "discarded={discarded}"
+                );
+                for packet in sound.packets {
+                    assert_eq!(packet.len(), 2);
+                    heard.push(packet[1]);
+                }
+            }
+            assert_eq!(heard, (0..100).collect::<Vec<_>>(), "discarded={discarded}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_first_live_part_contains_the_delayed_source_packets() -> Result<()> {
+        use super::super::{Output, handoff};
+        use crate::camera::audio::Anchor;
+        let feed = live::Feed::default();
+        let (tx, mut rx) = mpsc::channel(3);
+        let mut out = Output {
+            tx,
+            preview: false,
+            feed: Some(feed.clone()),
+            video: Video::new(Some(feed.clone())),
+            first: None,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(12),
+            tail: handoff::Tail::default(),
+        };
+        let now = Instant::now();
+        let picture = |i: u8| Packet {
+            stamp: Anchor {
+                time: i64::from(i) * 9000,
+                arrived: now + Duration::from_millis(u64::from(i) * 100),
+                sender: Some(i64::from(i) * 4800),
+            },
+            data: if i == 1 { NEXT } else { FIRST }.into(),
+            contiguous: true,
+        };
+        let enter = |out: &mut Output, ms| -> Result<()> {
+            let frame = out
+                .video
+                .ready(now + Duration::from_millis(ms))
+                .ok_or(STREAM)?;
+            assert_eq!(out.video.process(&frame, false, &out.tx)?, Step::Frame);
+            Ok(())
+        };
+        out.video.hold(picture(0))?;
+        enter(&mut out, 0)?;
+        out.video.hold(picture(1))?;
+        assert!(out.video.ready(now + Duration::from_millis(120)).is_none());
+        for i in 0..10_u8 {
+            if i == 4 {
+                out.video.hold(picture(2))?;
+            }
+            let time = i64::from(i) * 960;
+            out.audio(&Packet {
+                stamp: Anchor {
+                    time,
+                    arrived: now + Duration::from_millis(130 + u64::from(i) * 20),
+                    sender: Some(time),
+                },
+                data: [0xf8, i].as_slice().into(),
+                contiguous: true,
+            });
+            if i == 4 {
+                enter(&mut out, 210)?;
+            }
+        }
+        assert!(feed.opening().is_none());
+        enter(&mut out, 310)?;
+        let first = feed.opening().ok_or(STREAM)?;
+        let expected = (0..10_u8).flat_map(|n| [0xf8, n]).collect::<Vec<_>>();
+        assert!(first.independent && first.sound && first.bytes.ends_with(&expected));
+        let saved = rx.try_recv().map_err(|_| Fault("delayed"))?;
+        saved.waiting.end(None, 0);
+        assert_eq!(saved.source_audio, 9600);
+        Ok(())
+    }
 
     #[test]
     fn delayed_audio_is_kept_without_moving_the_recording_boundary() -> Result<()> {
