@@ -226,8 +226,10 @@ does not end the recording.
   the current stream before switching. Only one call supplies the recording
   and speaker at a time. A failed match keeps the working call and permits
   one more attempt before expiry. Network loss, a camera restart or a
-  rejected renewal can leave gaps. Review interruptions and recorded
-  coverage. This mode needs sustained internet access and can drain a
+  rejected renewal can leave gaps. After at least 30 seconds saved on a
+  direct Ring connection, Argus retries a dropped call immediately. Short or
+  unsuccessful attempts back off from two seconds to one minute. Review
+  interruptions and recorded coverage. This mode needs sustained internet access and can drain a
   battery. Recording stops if storage fills or access is revoked.
 - Four active camera sessions share two verification slots, a single
   import slot and bounded queues. A slow reader or a transport gap is

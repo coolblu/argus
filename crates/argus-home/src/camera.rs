@@ -153,6 +153,14 @@ fn duration(brand: &str, setting: &str, seconds: u64) -> Result<Option<Duration>
     }
 }
 
+fn retry_delay(previous: u64, ring_ticks: u64) -> u64 {
+    if ring_ticks >= 30 * 90_000 {
+        0
+    } else {
+        previous.saturating_mul(2).clamp(2, 60)
+    }
+}
+
 fn stream_error(e: &retina::Error) -> Fault {
     match e.status_code() {
         Some(401 | 403) => Fault("denied"),
@@ -852,7 +860,8 @@ impl Service {
         limit: Option<Duration>,
         mut stop: watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut backoff = 2;
+        let mut backoff = 0;
+        let mut last_recorded = 0;
         loop {
             if *stop.borrow() {
                 return Ok(());
@@ -870,7 +879,16 @@ impl Service {
                 return Err(e);
             }
             observe::incident("retry", e.0, Some(id));
-            if let Some(j) = self.jobs.guard()?.get_mut(&id) {
+            {
+                let mut jobs = self.jobs.guard()?;
+                let j = jobs.get_mut(&id).ok_or(INTERRUPTED)?;
+                let progress = if raw.starts_with("ring:") {
+                    j.state.recorded.saturating_sub(last_recorded)
+                } else {
+                    0
+                };
+                backoff = retry_delay(backoff, progress);
+                last_recorded = j.state.recorded;
                 j.state.phase = "retrying";
                 j.state.interruptions += 1;
                 j.state.error = Some(e.0);
@@ -881,7 +899,7 @@ impl Service {
             }
             tokio::select! {
                 _=stop.changed()=>return Ok(()),
-                ()=sleep(Duration::from_secs(backoff))=>backoff=(backoff*2).min(60),
+                ()=sleep(Duration::from_secs(backoff))=>{},
             }
         }
     }
@@ -1072,6 +1090,22 @@ mod tests {
             feed: Some(live::Feed::default()),
             save_from: None,
         }
+    }
+
+    #[test]
+    fn sustained_recording_clears_the_reconnect_penalty() {
+        let mut delay = 0;
+        for seconds in [720, 720, 720] {
+            delay = retry_delay(delay, seconds * 90_000);
+            assert_eq!(delay, 0);
+        }
+        for expected in [2, 4, 8, 16, 32, 60, 60] {
+            delay = retry_delay(delay, 0);
+            assert_eq!(delay, expected);
+        }
+        assert_eq!(retry_delay(delay, 30 * 90_000 - 1), 60);
+        assert_eq!(retry_delay(delay, 30 * 90_000), 0);
+        assert_eq!(retry_delay(0, 0), 2);
     }
 
     #[test]

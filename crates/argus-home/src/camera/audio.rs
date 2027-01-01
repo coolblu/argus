@@ -160,7 +160,15 @@ impl Audio {
             return Ok(None);
         };
         self.last_mapping = Some((time, start));
-        let (first, origin) = *self.first.get_or_insert((time, start));
+        let (first, origin) = *self.first.get_or_insert_with(|| {
+            let origin = self
+                .queue
+                .iter()
+                .find(|p| p.at.saturating_add(i64::from(p.ticks / 2)) >= start)
+                .filter(|p| p.at.abs_diff(start) <= u64::from(p.ticks / 2))
+                .map_or(start, |p| p.at);
+            (time, origin)
+        });
         let goal = at_rate(
             time.checked_sub(first)
                 .and_then(|v| v.checked_add(i64::try_from(length).ok()?))
@@ -191,8 +199,13 @@ impl Audio {
             self.discontinuity();
             return Ok(None);
         }
-        let until = self.queue.front().map_or(end, |p| end.min(p.at));
-        silence(&mut audio, until.saturating_sub(cursor))?;
+        let remaining = end.saturating_sub(cursor);
+        let last_packet = i64::from(audio.lengths.last().copied().unwrap_or_default());
+        if let Some(next) = self.queue.front() {
+            silence(&mut audio, end.min(next.at).saturating_sub(cursor))?;
+        } else if remaining > last_packet + last_packet / 2 {
+            silence(&mut audio, remaining)?;
+        }
         self.written += i64::from(audio.ticks());
         Ok(Some(audio))
     }
@@ -443,6 +456,50 @@ mod tests {
             }
         }
         assert_eq!((actual, copied), (58_176_000, 20_200));
+        Ok(())
+    }
+
+    #[test]
+    fn late_boundary_packets_are_kept_for_the_next_group() -> Result<()> {
+        let now = Instant::now();
+        for offset in [0, 1080, 2040] {
+            let mut audio = Audio::default();
+            let video_at = now + Duration::from_micros(offset * 1000 / 48);
+            audio.video(Anchor {
+                time: 0,
+                arrived: video_at,
+                sender: None,
+            });
+            let mut sent = 0_i64;
+            let mut received = Vec::new();
+            for group in 1..=30 {
+                let end = group * 96_000;
+                let limit = if group == 30 { end + 2880 } else { end - 960 };
+                while sent * 2880 < limit {
+                    let stamp = Anchor {
+                        time: sent * 2880,
+                        arrived: now,
+                        sender: None,
+                    };
+                    audio.packet(stamp, &[0x18, u8::try_from(sent % 251)?])?;
+                    sent += 1;
+                }
+                let batch = audio
+                    .take((group - 1) * 180_000, 180_000)?
+                    .ok_or(Fault("missing"))?;
+                received.extend(batch.packets);
+            }
+            let first = i64::from(offset > 1440);
+            assert_eq!(audio.coverage.gap, 0);
+            assert_eq!(audio.coverage.used, 60 * 48_000, "offset {offset}");
+            assert_eq!(received.len(), 1000);
+            for (index, sample) in received.iter().enumerate() {
+                assert_eq!(
+                    sample.as_ref(),
+                    &[0x18, u8::try_from((i64::try_from(index)? + first) % 251)?]
+                );
+            }
+        }
         Ok(())
     }
 
