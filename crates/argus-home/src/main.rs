@@ -5,6 +5,7 @@ mod camera;
 mod fault;
 mod library;
 mod media;
+mod motion;
 mod observe;
 mod site;
 mod verify;

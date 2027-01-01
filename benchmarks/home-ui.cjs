@@ -530,6 +530,7 @@ test("Only direct Ring offers a shared recording until stopped and leaving keeps
   assert.equal(await choice.locator('[value="0"]').count(),1)
   await choice.selectOption("0")
   await page.locator("#continuous").waitFor()
+  assert.match(await page.locator("#continuous").innerText(),/Ring motion alerts/)
   await page.locator("#start button").tap()
   await page.locator("#leave").waitFor()
   const [action,request] = changes[0]
@@ -750,5 +751,65 @@ test("Switching cameras keeps the recording and releases only the previous viewe
   await panel.getByRole("button",{name:"End view"}).tap()
   await exited
   assert.deepEqual(left,[{session:11,viewer:started[0].viewer},{session:12,viewer:started[1].viewer}])
+  assert.deepEqual(errors,[])
+})
+
+test("Local motion expires per camera and only marked recordings offer a jump", async t => {
+  const errors = []
+  const page = await open(errors)
+  const sample = await cameraSample(page,t)
+  if (!sample) return
+  const now = Date.UTC(2025,5,3,14)
+  const clips = [1,2].map(id => ({id,camera:id,origin:"capture",saved:now-id*5000,duration:90000,
+    width:64,height:64,depth:8,codec:"h264",bytes:sample.body.length}))
+  clips[0].motion = [[45000,72000]]
+  const cameras = clips.map(latest => ({id:latest.id,brand:"ring",name:"View "+latest.id,
+    method:"ringLive",count:1,latest}))
+  const jobs = {1:{phase:"recording",session:7,last_motion_ms:now-3000},
+    2:{phase:"recording",session:8,last_motion_ms:now-30000}}
+  let clock = now
+  await page.route(origin + "/api/home",r => r.fulfill({json:{cameras,jobs,now:clock,
+    storage:{state:"ready",available:2e9,limit:6e9},destination:{choices:1}}}))
+  await page.route(origin + "/api/clips/**",r => r.fulfill({json:{clips,more:false}}))
+  await page.route(origin + "/api/poster/*",r => r.fulfill({status:204}))
+  await page.route(origin + "/api/media/*",r => {
+    const start = r.request().headers().range?.match(/^bytes=(\d+)-$/)?.[1]
+    const headers = {"Accept-Ranges":"bytes"}
+    const bytes = sample.body
+    if (start) headers["Content-Range"] = `bytes ${start}-${bytes.length-1}/${bytes.length}`
+    return r.fulfill({status:start ? 206 : 200,headers,contentType:"video/mp4",body:bytes.subarray(+start||0)})
+  })
+  await page.reload()
+  await page.locator('[data-card="1"]').waitFor()
+  assert.equal(await page.locator('.camera .motion-tag').count(),1)
+  assert.equal(await page.locator('[data-card="1"] .motion-tag').innerText(),"Motion")
+  clock += 30000
+  await page.locator(".camera .motion-tag").waitFor({state:"detached"})
+  await page.getByRole("link",{name:"Recordings"}).tap()
+  await page.locator(".clip").first().waitFor()
+  assert.equal(await page.locator(".clip .motion-tag").count(),1)
+  for (const width of [320,390,768]) {
+    await page.setViewportSize({width,height:720})
+    const tag = await page.locator(".clip .motion-tag").boundingBox()
+    const play = await page.locator(".clip .play").first().boundingBox()
+    assert(tag.y+tag.height <= play.y || tag.x+tag.width <= play.x)
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth))
+  }
+  await page.locator(".clip").last().tap()
+  await page.locator("#movie").waitFor()
+  assert.equal(await page.locator(".motion-jumps").count(),0)
+  await page.keyboard.press("Escape")
+  await page.setViewportSize({width:320,height:720})
+  await page.locator(".clip").first().tap()
+  await page.waitForFunction(()=>document.querySelector("#movie")?.readyState>=2)
+  const movie = page.locator("#movie")
+  await movie.evaluate(v => {
+    v.pause()
+    v.addEventListener("seeking",()=>{v.dataset.sought=v.currentTime},{once:true})
+  })
+  const jump = page.getByRole("button",{name:"Play motion at 0:00.5"})
+  await jump.tap()
+  await page.waitForFunction(()=>document.querySelector("#movie")?.dataset.sought)
+  assert(await movie.evaluate(v=>Math.abs(Number(v.dataset.sought)-0.5)<0.05 && !v.paused && !v.error))
   assert.deepEqual(errors,[])
 })

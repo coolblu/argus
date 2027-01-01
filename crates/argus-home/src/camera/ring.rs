@@ -605,6 +605,8 @@ impl Connection {
                 result=current.buffer_while_waiting(output.feed.as_ref())=>return result,
             };
             if meter.result(aligned).is_ok() {
+                next.call.note_handoff(&current.call);
+                next.stream_start = current.stream_start;
                 retiring = Some(std::mem::replace(current, next).call);
                 attempt = 0;
             } else {
@@ -623,9 +625,22 @@ fn renewal_delay(attempt: u8) -> Option<Duration> {
     }
 }
 
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct Termination {
+    pub(super) category: &'static str,
+    pub(super) at_ms: u64,
+    pub(super) input_ms: u64,
+    pub(super) stream_ms: u64,
+    pub(super) same_session: Option<bool>,
+    pub(super) talk_negotiated: bool,
+    pub(super) since_ping_ms: Option<u64>,
+    pub(super) since_pong_ms: Option<u64>,
+}
+
 struct Input {
     call: Call,
     began: tokio::time::Instant,
+    stream_start: tokio::time::Instant,
     ping: tokio::time::Interval,
     buf: Vec<u8>,
     buffer: handoff::Window,
@@ -636,9 +651,11 @@ impl Input {
     fn new(call: Call) -> Self {
         let mut ping = tokio::time::interval(Duration::from_secs(5));
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let began = tokio::time::Instant::now();
         Self {
             call,
-            began: tokio::time::Instant::now(),
+            began,
+            stream_start: began,
             ping,
             buf: vec![0; 65536],
             buffer: handoff::Window::default(),
@@ -656,7 +673,15 @@ impl Input {
                     } else {
                         wake
                     };
-                    call.advance(wake, &mut self.buf, &mut self.ping).await?;
+                    if let Err(error) = call.advance(wake, &mut self.buf, &mut self.ping).await {
+                        if let Some(feed) = feed
+                            && let Some(end) =
+                                call.termination(self.began.elapsed(), self.stream_start.elapsed())
+                        {
+                            feed.note_end(end);
+                        }
+                        return Err(error);
+                    }
                 }
                 peer::Next::Send(t) => {
                     call.udp

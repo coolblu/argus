@@ -1,7 +1,7 @@
 use crate::{
     fault::{Fault, Result},
     media::{Format, Movie},
-    observe,
+    motion, observe,
 };
 use axum::body::Bytes;
 use jpeg_encoder::{ColorType, Encoder};
@@ -77,7 +77,7 @@ fn thumbnail(
     Ok(jpeg)
 }
 
-async fn run(exe: &Path, data: Bytes, poster: bool) -> Result<std::process::Output> {
+async fn run(exe: &Path, data: Bytes, poster: bool, sample: bool) -> Result<std::process::Output> {
     let input = tokio::task::spawn_blocking(move || -> Result<File> {
         let mut file = File::from(
             memfd_create("argus-check", MemfdFlags::CLOEXEC).map_err(|_| Fault("storage"))?,
@@ -99,6 +99,9 @@ async fn run(exe: &Path, data: Bytes, poster: bool) -> Result<std::process::Outp
         })
         .arg("/proc/self/fd/0")
         .stdin(Stdio::from(input));
+    if sample {
+        cmd.env("ARGUS_POSTER_GRID", "48x27");
+    }
     let out = timeout(Duration::from_secs(48), cmd.output())
         .await
         .map_err(|_| Fault("timeout"))?
@@ -131,9 +134,11 @@ pub(super) struct Checked {
     pub(super) codec: &'static str,
     pub(super) depth: u8,
     pub(super) frames: usize,
+    pub(super) motion: Option<motion::Events>,
 }
 
 pub(super) struct Preview {
+    pub(super) samples: Bytes,
     pub(super) poster: Bytes,
     pub(super) depth: u8,
 }
@@ -149,12 +154,35 @@ impl Preview {
             codec: movie.format.codec,
             depth: self.depth,
             frames: movie.frames.len(),
+            motion: None,
         })
     }
 }
 
-pub(super) async fn check(exe: &Path, movie: &Movie, mut poster: Option<Bytes>) -> Result<Preview> {
+fn split_samples(data: &mut Bytes, size: usize, count: usize) -> Result<Bytes> {
+    if data.len() == size {
+        return Ok(Bytes::new());
+    }
+    if data
+        .get(size..)
+        .and_then(|tail| tail.strip_prefix(b"AGLUMA01"))
+        .is_none_or(|cells| cells.len() != count * motion::CELLS)
+    {
+        return Err(FAILED);
+    }
+    let mut tail = data.split_off(size);
+    Ok(tail.split_off(8))
+}
+
+pub(super) async fn check(
+    exe: &Path,
+    movie: &Movie,
+    mut poster: Option<Bytes>,
+    capture: bool,
+) -> Result<Preview> {
     let mut depth = None;
+    let mut samples = Bytes::new();
+    let sample = capture && poster.is_none() && movie.groups.len() == 1 && movie.scale == 90_000;
     for group in &movie.groups {
         let data = Bytes::from(observe::start("index").result(movie.indexed(group.clone()))?);
         let weight = data.len() as u64;
@@ -163,20 +191,30 @@ pub(super) async fn check(exe: &Path, movie: &Movie, mut poster: Option<Bytes>) 
         } else {
             "verify_h264"
         });
-        let result = run(exe, data, poster.is_none()).await.and_then(|out| {
-            let ten = summary(&out.stderr, &movie.format, group.len())?;
-            if *depth.get_or_insert(ten) != ten || (poster.is_some() && !out.stdout.is_empty()) {
-                return Err(FAILED);
-            }
-            Ok((out, ten))
-        });
+        let result = run(exe, data, poster.is_none(), sample)
+            .await
+            .and_then(|out| {
+                let ten = summary(&out.stderr, &movie.format, group.len())?;
+                if *depth.get_or_insert(ten) != ten || (poster.is_some() && !out.stdout.is_empty())
+                {
+                    return Err(FAILED);
+                }
+                Ok((out, ten))
+            });
         stage.end(result.as_ref().err().map(|e| e.0), weight);
         let (out, ten) = result?;
         if poster.is_none() {
+            let mut pixels = Bytes::from(out.stdout);
+            if sample {
+                let size = usize::from(movie.format.width) * usize::from(movie.format.height) * 3
+                    / 2
+                    * if ten { 2 } else { 1 };
+                samples = split_samples(&mut pixels, size, group.len())?;
+            }
             poster = Some(
                 observe::start("thumbnail")
                     .result(thumbnail(
-                        &out.stdout,
+                        &pixels,
                         movie.format.width,
                         movie.format.height,
                         ten,
@@ -187,6 +225,7 @@ pub(super) async fn check(exe: &Path, movie: &Movie, mut poster: Option<Bytes>) 
         }
     }
     Ok(Preview {
+        samples,
         poster: poster.ok_or(FAILED)?,
         depth: if depth == Some(true) { 10 } else { 8 },
     })
@@ -195,6 +234,29 @@ pub(super) async fn check(exe: &Path, movie: &Movie, mut poster: Option<Bytes>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poster_trailer_is_optional_but_must_match_the_grid_and_picture_count() -> Result<()> {
+        let mut poster = Bytes::from_static(&[30; 6]);
+        assert!(split_samples(&mut poster, 6, 2)?.is_empty());
+        let mut bytes = vec![30; 6];
+        bytes.extend_from_slice(b"AGLUMA01");
+        bytes.extend_from_slice(&[80; 1296]);
+        bytes.extend_from_slice(&[12; 1296]);
+        let data = Bytes::from(bytes);
+        assert_eq!(split_samples(&mut data.clone(), 6, 1), Err(FAILED));
+        assert_eq!(split_samples(&mut data.clone(), 7, 2), Err(FAILED));
+        assert_eq!(
+            split_samples(&mut data.slice(..data.len() - 1), 6, 2),
+            Err(FAILED)
+        );
+        let mut combined = data;
+        let samples = split_samples(&mut combined, 6, 2)?;
+        assert_eq!(combined, poster);
+        assert_eq!(&samples[..1296], &[80; 1296]);
+        assert_eq!(&samples[1296..], &[12; 1296]);
+        Ok(())
+    }
 
     #[test]
     fn preview_rejects_short_buffers_and_preserves_ten_bit_values() -> Result<()> {

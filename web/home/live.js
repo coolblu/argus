@@ -10,6 +10,7 @@ export function liveScreen(icon,t,direct) {
         <img id="still" hidden alt="${t.lastFrame}" draggable="false">
       </div></div>
       <div id="liveStatus" hidden><span role="status"></span><time></time></div>
+      <div id="liveMotion" class="motion-tag" role="status" hidden>${t.motion}</div>
       <div id="connect"><i></i><span>${t.waitingFeed}</span></div>
       <button id="livePlay" type="button" class="play" hidden aria-label="${t.tapPlay}">${icon("play")}</button>
       <div class="lens-tools">

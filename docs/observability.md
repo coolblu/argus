@@ -86,6 +86,23 @@ Check skipped slots even when the newest valid one is fresh.
      between those groups from their first packet arrivals and the previous
      duration. It includes arrival jitter. These totals span the camera job,
      exclude initial startup and leave unfinished outages unmeasured.
+   - `last_ring_end` is the last close or error indication for the active
+     input in this recording or viewing job. It persists through retries.
+     Check `at_ms` before attributing an interruption to that indication.
+     Compare `stream_ms` since the start of this connected stream, including
+     successful handoffs, with `input_ms` on the most recent peer. Both
+     restart after a full reconnect. `same_session` reports whether the last
+     handoff kept the same provider session identifier. A new identifier
+     can still refer to the same underlying camera stream. No identifier is
+     logged. `talk_negotiated` means both peers agreed to bidirectional
+     audio. It says nothing about microphone use or whether the doorbell
+     applied a specific timeout.
+     `since_ping_ms` and `since_pong_ms` measure the age of each
+     keepalive at close. Null means no matching sample.
+     A close with a timeout code alone does not establish a missed ping.
+     `close_ping_timeout` requires an explicit ping timeout. A normal close
+     does not identify who set a deadline. The field can be absent for
+     transport errors, local stops and older snapshots.
    - `ring_video` describes the current WebRTC peer and resets on replacement.
      `frames` counts frames delivered by WebRTC, including frames that may
      still need a reference. `breaks` counts discontinuities reported by WebRTC.
@@ -95,6 +112,8 @@ Check skipped slots even when the newest valid one is fresh.
    - `rtx` indicates a retransmission payload mapping. The receiver samples
      `packets`, retransmission requests (`nacks`), picture refresh requests
      (`plis`), `jitter_ms` and round-trip time (`rtt_ms`) once per second.
+     `ice_rtt_ms` samples the active connection's ICE round trip separately.
+     The media receiver can lack a round-trip estimate even on an active path.
      Null means unavailable. Requests do not prove that a packet was repaired.
      Counts and times can overlap. Check the saved files for actual coverage.
    A null list indicates a busy lock. An empty list means no active local
@@ -124,6 +143,8 @@ Check skipped slots even when the newest valid one is fresh.
 | `connect`, `first_keyframe`, `capture` or `retry` | Transport establishment, waiting for a decodable group, gaps and reconnects. A frozen or cached preview is not proof of current video. |
 | `ring_peer` with `loss`, `clock_gap` or `clock_order` | WebRTC marked a discontinuity, a group had an outlying forward interval, or two pictures had conflicting or reversed times. Check published coverage on both sides. A gap can be identified when the next independent picture closes the group. An identical adjacent replay is skipped without an incident. |
 | `ring_peer` with `timing` | A continuous Ring call supplied unusable media timing. Argus keeps verified groups and retries the input. A storage or verification error can still stop recording. |
+| `ring_end` | A fixed category for a remote close, a provider error or a WebSocket close. Includes setup and replacement calls. Use the camera's `last_ring_end` for the active stream. The report excludes provider text and identifiers. |
+| `motion` | Time processing the brightness grid after verification. Bytes count grid samples. A missing grid means unknown activity. Capture continues with a valid poster from an older reader. This metric excludes decoding and does not establish delivery of a Ring alert. |
 | `ring_prepare`, `ring_handoff`, `ring_retire` | Establishing an overlapping call, matching its media to the running recording and releasing the previous call. An unmatched attempt leaves the current stream in place. Check `retry` and the camera interruption count to distinguish reconnects. |
 | `queue_wait` and `decode_wait` | Queued media versus waiting for one of two decode slots. A high peak alone does not establish sustained congestion. |
 | `verify_h264`, `verify_hevc` and `thumbnail` | Native validation of one group, including subprocess and result validation, versus conversion of a checked frame to JPEG. Compare similar clips and frame counts. |

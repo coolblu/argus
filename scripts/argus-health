@@ -58,10 +58,32 @@ def check_snapshot(doc, slot):
                 extra += " live_audio_ms live_fill_ms audio_gap_ms audio_late_ms audio_skew_ms"
                 if "ring_video" in row:
                     row = row.copy()
+                    if "last_ring_end" in row:
+                        end = row.pop("last_ring_end")
+                        fields(end, "category at_ms input_ms stream_ms since_ping_ms since_pong_ms same_session talk_negotiated")
+                        if type(end["talk_negotiated"]) is not bool:
+                            raise ValueError("audio direction")
+                        if end["same_session"] is not None and type(end["same_session"]) is not bool:
+                            raise ValueError("session match")
+                        if end["category"] not in (
+                                "close_normal", "close_auth_or_session", "close_ping_timeout", "close_timeout",
+                                "close_other", "close_unspecified", "provider_error", "ws_normal", "ws_going_away",
+                                "ws_policy", "ws_server_error", "ws_restart", "ws_try_later", "ws_other", "ws_unspecified"):
+                            raise ValueError("end category")
+                        for name in ("at_ms", "input_ms", "stream_ms", "since_ping_ms", "since_pong_ms"):
+                            value = end[name]
+                            if value is None and name.startswith("since_"):
+                                continue
+                            if type(value) is not int or value < 0:
+                                raise ValueError("end timing")
+                        if end["stream_ms"] < end["input_ms"]:
+                            raise ValueError("stream timing")
                     peer = row.pop("ring_video")
                     gaps = "video_gap_ms key_wait_ms blocked_frames clock_reversals retries reconnections reconnect_ms"
                     required = "max_frame_packets max_assembly_ms frames breaks"
                     optional = "packets nacks plis jitter_ms rtt_ms"
+                    if isinstance(peer, dict) and "ice_rtt_ms" in peer:
+                        optional += " ice_rtt_ms"
                     fields(peer, "rtx " + required + " " + optional)
                     if type(peer["rtx"]) is not bool:
                         raise ValueError("retransmission")

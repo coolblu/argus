@@ -543,6 +543,7 @@ pub(super) struct State {
     recorded: u64,
     recorded_audio_ticks: u64,
     recorded_fill_ticks: u64,
+    last_motion_ms: Option<u64>,
     last: Option<i64>,
     error: Option<&'static str>,
     retry_after: u64,
@@ -560,6 +561,34 @@ pub(super) struct State {
     queue_peak: usize,
     #[serde(skip)]
     verify_us: u64,
+}
+
+impl State {
+    fn progress(
+        &mut self,
+        movie: &Movie,
+        len: usize,
+        audio_bytes: usize,
+        verify_us: u64,
+        queued: usize,
+        last_motion: Option<u64>,
+    ) {
+        if self.phase != "stopping" {
+            self.phase = if self.watch { "viewing" } else { "recording" };
+        }
+        self.groups += 1;
+        self.last_group_ms = Some(library::now());
+        if last_motion.is_some() {
+            self.last_motion_ms = last_motion;
+        }
+        self.frames += movie.frames.len() as u64;
+        self.received_bytes += len as u64;
+        self.audio = audio_bytes > 0;
+        self.audio_bytes += audio_bytes as u64;
+        self.verify_us = self.verify_us.saturating_add(verify_us);
+        self.queue_peak = self.queue_peak.max(queued);
+        self.duration += movie.duration();
+    }
 }
 
 #[derive(Default)]
@@ -815,6 +844,9 @@ impl Jobs {
                     row["reconnect_ms"] = observe::millis(continuity.reconnect).into();
                     let (sound, total, video) = feed.coverage();
                     row["ring_video"] = serde_json::json!(video);
+                    if let Some(end) = feed.last_end() {
+                        row["last_ring_end"] = serde_json::json!(end);
+                    }
                     row["live_audio_ms"] = (sound.used / 48).into();
                     row["live_fill_ms"] = (total.saturating_sub(sound.used) / 48).into();
                     row["audio_gap_ms"] = (sound.gap / 48).into();
@@ -1103,6 +1135,7 @@ impl Service {
             Box::pin(receive(self, raw, limit, stop, tx, purpose))
         };
         let store = async {
+            let mut detector = crate::motion::Detector::default();
             let mut parts = Vec::new();
             let mut profile = None;
             let (mut size, mut ticks) = (0, 0);
@@ -1141,38 +1174,33 @@ impl Service {
                 size += len + audio_bytes;
                 ticks += movie.duration();
                 let began = std::time::Instant::now();
-                let preview = self.examine(&movie).await?;
+                let preview = self.examine(&movie, true).await?;
                 let verify_us = began.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+                let (motion, last_motion) = detector.group(
+                    &movie,
+                    &preview.samples,
+                    start,
+                    started,
+                    interrupted || blocked.is_some(),
+                );
                 let packet = Bytes::from(observe::start("live_pack").result(movie.stream())?);
                 let codec = movie.codecs();
                 let stored = if let Some(target) = self.jobs.capture_target(id, started)? {
-                    Some(self.publish(target, preview.archive(&movie)?).await?)
+                    let mut checked = preview.archive(&movie)?;
+                    checked.motion = motion;
+                    Some(self.publish(target, checked).await?)
                 } else {
                     None
                 };
                 let mut jobs = self.jobs.guard()?;
                 let job = jobs.get_mut(&id).ok_or(INTERRUPTED)?;
-                if job.state.phase != "stopping" {
-                    job.state.phase = if job.state.watch {
-                        "viewing"
-                    } else {
-                        "recording"
-                    };
-                }
                 if job.state.live {
                     job.continuity
                         .group(start, movie.duration(), started, blocked);
                 }
+                job.state
+                    .progress(&movie, len, audio_bytes, verify_us, queued, last_motion);
                 job.state.interruptions += usize::from(interrupted);
-                job.state.groups += 1;
-                job.state.last_group_ms = Some(library::now());
-                job.state.frames += movie.frames.len() as u64;
-                job.state.received_bytes += len as u64;
-                job.state.audio = audio;
-                job.state.audio_bytes += audio_bytes as u64;
-                job.state.verify_us = job.state.verify_us.saturating_add(verify_us);
-                job.state.queue_peak = job.state.queue_peak.max(queued);
-                job.state.duration += movie.duration();
                 if let Some(clip) = stored {
                     job.state.recorded += movie.duration();
                     let sound = movie.sound.as_ref().map_or(0, |s| u64::from(s.ticks()));
@@ -1359,6 +1387,18 @@ mod tests {
         capture.group(108_000, 9_000, now + Duration::from_millis(400), None);
         capture.group(130_500, 4500, now + Duration::from_millis(520), None);
         capture.group(100, 9000, now + Duration::from_millis(700), None);
+        let feed = job.feed.as_ref().ok_or(STREAM)?;
+        feed.note_end(ring::Termination {
+            category: "close_timeout",
+            at_ms: 812_000,
+            input_ms: 700_000,
+            stream_ms: 700_000,
+            same_session: None,
+            talk_negotiated: true,
+            since_ping_ms: Some(540),
+            since_pong_ms: None,
+        });
+        feed.interrupt();
         capture.retry();
         capture.retry();
         capture.group(900_000_000, 9000, now + Duration::from_millis(2450), None);
@@ -1368,6 +1408,11 @@ mod tests {
         let row = &sessions[0];
         assert_eq!(row["video_gap_ms"], 150);
         assert_eq!(row["reconnect_ms"], 1650);
+        assert_eq!(
+            row["last_ring_end"],
+            serde_json::json!({"category":"close_timeout","at_ms":812_000,"input_ms":700_000,"stream_ms":700_000,
+                "since_ping_ms":540, "since_pong_ms":null,"same_session":null,"talk_negotiated":true})
+        );
         assert_eq!(row["clock_reversals"], 1);
         assert_eq!(row["retries"], 2);
         assert_eq!(row["reconnections"], 1);

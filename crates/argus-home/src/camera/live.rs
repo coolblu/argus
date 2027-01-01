@@ -21,6 +21,7 @@ struct Queue {
     audio: super::audio::Coverage,
     video: super::ring::VideoReport,
     ticks: u64,
+    last_end: Option<super::ring::Termination>,
     closed: bool,
     published: Option<std::time::Instant>,
 }
@@ -120,6 +121,14 @@ impl Feed {
     pub(super) fn coverage(&self) -> (super::audio::Coverage, u64, super::ring::VideoReport) {
         let queue = self.queue.borrow();
         (queue.audio, queue.ticks, queue.video)
+    }
+
+    pub(super) fn note_end(&self, end: super::ring::Termination) {
+        self.queue.send_modify(|q| q.last_end = Some(end));
+    }
+
+    pub(super) fn last_end(&self) -> Option<super::ring::Termination> {
+        self.queue.borrow().last_end
     }
 
     pub(super) fn interrupt(&self) {

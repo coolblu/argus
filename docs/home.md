@@ -90,9 +90,13 @@ media negotiation. Networks that require a relay may fail.
 It does not require a public callback,
 a forwarded port, a local bridge or another process. A saved direct Ring
 camera can send H.264 video and Opus audio on demand. Camera, account
-and browser support vary. Keep the Ring app for doorbell and motion alerts,
-Quick Replies and device controls. Argus does not retrieve cloud recordings
-or extend timed sessions. Use **Other options** for an existing bridge.
+and browser support vary. Ring handles doorbell and motion notifications,
+Quick Replies and device controls. Some cameras may pause Ring motion alerts
+while Live View is active. **Until stopped** keeps Live View in use. For
+Ring alerts, stop that recording, close any viewers and check the Ring app
+with a known event. See the [community report](https://github.com/tsightler/ring-mqtt/wiki/Frequently-Asked-Questions-%28FAQ%29).
+Argus does not change Ring's detection settings, send events to Ring or
+retrieve cloud recordings. Use **Other options** for an existing bridge.
 
 The recorder handles sign-in details in memory and never saves your Ring
 password. One account can be linked at a time. Without **Stay connected**,
@@ -222,8 +226,19 @@ does not end the recording.
   eufy cameras set to Continuous Mode and suitable Vivint or standard RTSP
   feeds. This setting persists across a restart. The selected drive and camera
   must be available, and Ring needs a saved connection to resume.
-  Timed sessions do not imply automatic motion detection. Allow two minutes between successful sessions on Ring bridges and
+  Allow two minutes between successful sessions on Ring bridges and
   non-continuous eufy feeds.
+- **Motion** marks local visual changes on direct Ring and RTSP video.
+  A badge on the camera or viewer indicates recent activity. Open a marked
+  recording and tap a time to play from that point. Times are relative to
+  the clip. Argus groups activity within one second. It checks video after
+  each group has been verified, so the marker may trail Live View.
+  No additional camera session is opened. This works while Argus is
+  receiving video. It does not start a recording, identify people or send
+  push notifications. No marker during a gap means activity is unknown.
+  Lighting, shadows and weather can cause false detections, and brief or
+  distant movement may be missed. Imported clips and older recordings
+  have no markers.
 - For **Until stopped**, Argus starts a replacement Ring call after nine
   minutes. It checks the overlapping video and, when present, audio against
   the current stream before switching. Only one call supplies the recording
@@ -325,7 +340,11 @@ capture and playback checks. Neither has an `FFmpeg` fallback. See
 [offline acceptance and reference tests](ci.md#local-checks).
 
 The home service runs a separate, resource-limited native reader via
-`/usr/bin/prlimit`. Production authorization uses
+`/usr/bin/prlimit`. For camera groups, Home requests a 48 by 27 brightness
+grid for each decoded frame from the same reader. The samples stay in
+memory. Home adds a nullable motion column to the clip catalog and stores
+only detected intervals, in 90 kHz ticks. The video and audio are unchanged.
+Production authorization uses
 `/usr/bin/tailscale whois --json`. The private library belongs to one
 existing Linux account. Anyone controlling that account, the system
 administrator or the disk can access the data. Take appropriate backups.

@@ -177,7 +177,7 @@ pub(super) async fn preview(
     let _setup = s.setup.try_acquire().map_err(|_| Fault("busy"))?;
     s.jobs.permit_preview(&s.library, source)?;
     let (movie, ended) = camera::sample(&s, source).await?;
-    let checked = s.examine(&movie).await?;
+    let checked = s.examine(&movie, false).await?;
     let mut response = preview_body(&movie, checked.poster, cfg.sample)?;
     let headers = response.headers_mut();
     if ended {

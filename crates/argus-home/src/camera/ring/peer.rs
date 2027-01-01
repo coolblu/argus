@@ -74,6 +74,7 @@ pub(in crate::camera) struct VideoReport {
     plis: Option<u64>,
     jitter_ms: Option<u32>,
     rtt_ms: Option<u64>,
+    ice_rtt_ms: Option<u64>,
 }
 
 pub(super) struct Peer {
@@ -275,8 +276,12 @@ impl Peer {
     }
 
     pub(super) fn can_talk(&self) -> bool {
+        self.rtc.is_connected() && self.talk_negotiated()
+    }
+
+    pub(super) fn talk_negotiated(&self) -> bool {
         self.duplex
-            && self.rtc.is_connected()
+            && self.pending.is_none()
             && self
                 .rtc
                 .media(self.audio)
@@ -337,6 +342,12 @@ impl Peer {
                     if t.proto == Protocol::Udp && self.remote.contains(&t.destination) =>
                 {
                     return Ok(Next::Send(t));
+                }
+                Output::Event(Event::PeerStats(stats)) => {
+                    self.video.ice_rtt_ms = stats
+                        .selected_candidate_pair
+                        .and_then(|pair| pair.current_round_trip_time)
+                        .map(observe::millis);
                 }
                 Output::Event(Event::MediaIngressStats(s)) if s.mid == self.mid => {
                     self.video.packets = Some(s.packets);
@@ -707,6 +718,7 @@ mod tests {
         assert_eq!(frames, 3);
         assert!(peer.video.max_frame_packets > 260);
         assert!(peer.video.rtx && peer.video.nacks.is_some_and(|n| n > 0));
+        assert!(peer.video.ice_rtt_ms.is_some());
         assert_eq!(peer.video.breaks, 0);
         Ok(())
     }
@@ -797,7 +809,9 @@ mod tests {
         let (mut peer, offer) = Peer::negotiate(local, None, now, true)?;
         assert_eq!(offer.matches("a=sendrecv").count(), 1);
         assert_eq!(offer.matches("a=recvonly").count(), 1);
+        assert!(!peer.talk_negotiated());
         let mut sender = negotiate(&mut peer, &offer, remote, now, DtlsVersion::Dtls12, false)?;
+        assert!(peer.talk_negotiated());
         let mut sent = 0;
         for step in 0..2000 {
             loop {
@@ -901,6 +915,7 @@ mod tests {
     ) -> Result<()> {
         let on_wire = mapping.unwrap_or(local);
         assert!(!peer.can_talk());
+        assert!(!peer.talk_negotiated());
         let mut outbound = false;
         let mut count = 0_u64;
         let mut received = 0;

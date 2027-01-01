@@ -84,15 +84,58 @@ fn signal_error(code: &'static str) -> Fault {
     STREAM
 }
 
+#[derive(Default)]
+struct Signals {
+    ping: Option<Instant>,
+    pong: Option<Instant>,
+    same_session: Option<bool>,
+    ended: Option<&'static str>,
+}
+
+impl Signals {
+    fn end(&mut self, category: &'static str) -> Fault {
+        self.ended = Some(category);
+        observe::incident("ring_end", category, None);
+        Fault("ring_ended")
+    }
+
+    fn report(
+        &self,
+        peer: &Peer,
+        elapsed: Duration,
+        stream: Duration,
+    ) -> Option<super::Termination> {
+        let age = |t: Instant| observe::millis(t.elapsed());
+        Some(super::Termination {
+            category: self.ended?,
+            at_ms: crate::library::now(),
+            input_ms: observe::millis(elapsed),
+            stream_ms: observe::millis(stream),
+            same_session: self.same_session,
+            talk_negotiated: peer.talk_negotiated(),
+            since_ping_ms: self.ping.map(age),
+            since_pong_ms: self.pong.map(age),
+        })
+    }
+}
+
 struct Dialog {
     id: String,
     camera: u64,
     session: Option<String>,
     answered: bool,
     active: bool,
+    signals: Signals,
 }
 
 impl Dialog {
+    fn matches_session(&self, prior: &Self) -> Option<bool> {
+        if self.camera != prior.camera {
+            return None;
+        }
+        Some(self.session.as_ref()? == prior.session.as_ref()?)
+    }
+
     fn offer(&self, sdp: &str, sound: bool) -> Value {
         json!({"method":"live_view","dialog_id":self.id,"body":{
             "doorbot_id":self.camera,
@@ -117,17 +160,55 @@ impl Dialog {
         json!({"method":method,"dialog_id":self.id,"body":{"doorbot_id":self.camera,"session_id":self.session}})
     }
 
+    fn receive(&mut self, message: Message, peer: &mut Peer) -> Result<Option<Value>> {
+        match message {
+            Message::Text(_) | Message::Binary(_) => {
+                let value: Value = serde_json::from_slice(&message.into_data())
+                    .map_err(|_| signal_error("json"))?;
+                self.handle(&value, peer)
+            }
+            Message::Close(frame) => {
+                let category = match frame.map(|f| u16::from(f.code)) {
+                    Some(1000) => "ws_normal",
+                    Some(1001) => "ws_going_away",
+                    Some(1008) => "ws_policy",
+                    Some(1011) => "ws_server_error",
+                    Some(1012) => "ws_restart",
+                    Some(1013) => "ws_try_later",
+                    Some(_) => "ws_other",
+                    None => "ws_unspecified",
+                };
+                Err(self.signals.end(category))
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn handle(&mut self, message: &Value, peer: &mut Peer) -> Result<Option<Value>> {
         let method = message["method"]
             .as_str()
             .ok_or_else(|| signal_error("method"))?;
-        if matches!(
-            method,
-            "notification" | "camera_started" | "stream_info" | "pong"
-        ) {
+        let body = &message["body"];
+        let same_camera = body.get("doorbot_id").is_none_or(|id| {
+            id == self.camera
+                || id.as_str().and_then(|v| v.parse::<u64>().ok()) == Some(self.camera)
+        });
+        if method == "pong" {
+            if self.active
+                && message.get("dialog_id").is_none_or(|v| v == &self.id)
+                && self
+                    .session
+                    .as_deref()
+                    .is_some_and(|s| body["session_id"] == s)
+                && same_camera
+            {
+                self.signals.pong = Some(Instant::now());
+            }
             return Ok(None);
         }
-        let body = &message["body"];
+        if matches!(method, "notification" | "camera_started" | "stream_info") {
+            return Ok(None);
+        }
         if let Some(id) = message.get("dialog_id")
             && id != &self.id
         {
@@ -137,10 +218,7 @@ impl Dialog {
                 "other_dialog"
             }));
         }
-        if body.get("doorbot_id").is_some_and(|id| {
-            id != self.camera
-                && id.as_str().and_then(|v| v.parse::<u64>().ok()) != Some(self.camera)
-        }) {
+        if !same_camera {
             return Err(signal_error("other_camera"));
         }
         if self
@@ -178,7 +256,19 @@ impl Dialog {
                 }
             }
             "ping" if self.session.is_some() => return Ok(Some(self.command("pong"))),
-            "close" | "error" => return Err(Fault("ring_ended")),
+            "close" => {
+                let reason = &body["reason"];
+                let category = match reason["code"].as_u64() {
+                    Some(0) => "close_normal",
+                    Some(5) => "close_auth_or_session",
+                    Some(6) if reason["text"] == "Timeout waiting for ping" => "close_ping_timeout",
+                    Some(6) => "close_timeout",
+                    Some(_) => "close_other",
+                    None => "close_unspecified",
+                };
+                return Err(self.signals.end(category));
+            }
+            "error" => return Err(self.signals.end("provider_error")),
             _ => {}
         }
         if self.session.is_some() && self.answered && !self.active {
@@ -270,6 +360,7 @@ impl Call {
             session: None,
             answered: false,
             active: false,
+            signals: Signals::default(),
         };
         let mut call = Self {
             dialog,
@@ -298,6 +389,7 @@ impl Call {
     async fn ping(&mut self) -> Result<()> {
         if self.dialog.active {
             self.send(self.dialog.command("ping")).await?;
+            self.dialog.signals.ping = Some(Instant::now());
         }
         Ok(())
     }
@@ -351,23 +443,27 @@ impl Call {
             },
             incoming=self.socket.next()=>incoming.ok_or_else(||signal_error("end"))?.map_err(|_|signal_error("read"))?,
         };
-        match message {
-            Message::Text(_) | Message::Binary(_) => {
-                let value: Value = serde_json::from_slice(&message.into_data())
-                    .map_err(|_| signal_error("json"))?;
-                if let Some(reply) = self.dialog.handle(&value, &mut self.peer)? {
-                    if reply["method"] == "activate_session" {
-                        observe::start("ring_activate").result(self.send(reply).await)?;
-                        self.send(self.dialog.options(self.sound)).await?;
-                    } else {
-                        observe::start("ring_pong").result(self.send(reply).await)?;
-                    }
-                }
+        if let Some(reply) = self.dialog.receive(message, &mut self.peer)? {
+            if reply["method"] == "activate_session" {
+                observe::start("ring_activate").result(self.send(reply).await)?;
+                self.send(self.dialog.options(self.sound)).await?;
+            } else {
+                observe::start("ring_pong").result(self.send(reply).await)?;
             }
-            Message::Close(_) => return Err(Fault("ring_ended")),
-            _ => {}
         }
         Ok(())
+    }
+
+    pub(super) fn termination(
+        &self,
+        elapsed: Duration,
+        stream: Duration,
+    ) -> Option<super::Termination> {
+        self.dialog.signals.report(&self.peer, elapsed, stream)
+    }
+
+    pub(super) fn note_handoff(&mut self, prior: &Self) {
+        self.dialog.signals.same_session = self.dialog.matches_session(&prior.dialog);
     }
 
     pub(super) async fn close(&mut self) -> Result<()> {
@@ -386,6 +482,7 @@ pub(super) fn trickle(peer: &mut Peer, reply: &str) -> Result<()> {
         session: None,
         answered: false,
         active: false,
+        signals: Signals::default(),
     };
     let mut sdp = String::new();
     let mut candidates = Vec::new();
@@ -441,6 +538,7 @@ mod tests {
             session: None,
             answered: true,
             active: false,
+            signals: Signals::default(),
         };
         let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
         let id = random_id()?;
@@ -521,6 +619,7 @@ mod tests {
             session: None,
             answered: true,
             active: false,
+            signals: Signals::default(),
         };
         let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
         let prefix = "a".repeat(800);
@@ -554,6 +653,7 @@ mod tests {
             session: None,
             answered: true,
             active: false,
+            signals: Signals::default(),
         };
         let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
         let mut msg =
@@ -594,6 +694,7 @@ mod tests {
             session: None,
             answered: true,
             active: false,
+            signals: Signals::default(),
         };
         let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
         let mut notice = json!({
@@ -621,6 +722,134 @@ mod tests {
     }
 
     #[test]
+    fn incoming_reasons_survive_retry_classification() -> Result<()> {
+        let mut dialog = Dialog {
+            id: random_id()?,
+            camera: 7,
+            session: Some("chosen".into()),
+            answered: true,
+            active: true,
+            signals: Signals::default(),
+        };
+        let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
+        for (method, code, label) in [
+            ("close", json!(6), "close_timeout"),
+            ("close", json!(5), "close_auth_or_session"),
+            ("close", json!(0), "close_normal"),
+            ("close", json!(111_222), "close_other"),
+            ("close", json!(null), "close_unspecified"),
+            ("error", json!(6), "provider_error"),
+        ] {
+            let body =
+                json!({"session_id":"chosen","reason":{"code":code,"text":"private payload"}});
+            let message = json!({"method":method,"body":body});
+            assert_eq!(dialog.handle(&message, &mut peer), Err(Fault("ring_ended")));
+            assert!(
+                observe::saw_incident("ring_end", label),
+                "missing category {label}"
+            );
+            assert_eq!(dialog.signals.ended, Some(label));
+            dialog.signals.ended = None;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_comparable_handoffs_have_a_session_match() {
+        let dialog = |camera, name: Option<&str>| Dialog {
+            id: String::new(),
+            camera,
+            session: name.map(str::to_owned),
+            answered: true,
+            active: true,
+            signals: Signals::default(),
+        };
+        let initial = dialog(3, Some("first"));
+        assert_eq!(dialog(3, None).matches_session(&initial), None);
+        assert_eq!(dialog(8, Some("first")).matches_session(&initial), None);
+        assert_eq!(
+            dialog(3, Some("first")).matches_session(&initial),
+            Some(true)
+        );
+        assert_eq!(
+            dialog(3, Some("next")).matches_session(&initial),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn active_close_keeps_only_bounded_metadata_across_reconnects() -> Result<()> {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        let mut dialog = Dialog {
+            id: random_id()?,
+            camera: 3,
+            session: Some("selected".into()),
+            answered: true,
+            active: true,
+            signals: Signals::default(),
+        };
+        let (mut peer, _) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
+        let feed = super::super::live::Feed::default();
+        let wrong = json!({"method":"close", "body":{"session_id":"other","reason":{"code":6}}});
+        assert_eq!(
+            dialog.receive(Message::text(wrong.to_string()), &mut peer),
+            Err(STREAM)
+        );
+        assert!(
+            dialog
+                .signals
+                .report(&peer, Duration::ZERO, Duration::ZERO)
+                .is_none()
+        );
+        for (id, camera, expected) in [
+            ("other", "3", false),
+            ("selected", "999999", false),
+            ("selected", "3", true),
+        ] {
+            let pong = json!({"method":"pong", "body":{"session_id":id,"doorbot_id":camera}});
+            assert_eq!(
+                dialog.receive(Message::text(pong.to_string()), &mut peer),
+                Ok(None)
+            );
+            assert_eq!(dialog.signals.pong.is_some(), expected);
+        }
+        dialog.signals.same_session = Some(true);
+        let ping_end = json!({"method":"close","body":{"session_id":"selected","reason":{"code":6,"text":"Timeout waiting for ping"}}});
+        let message = Message::binary(ping_end.to_string().into_bytes());
+        assert_eq!(dialog.receive(message, &mut peer), Err(Fault("ring_ended")));
+        assert_eq!(dialog.signals.ended, Some("close_ping_timeout"));
+        for (raw, expected) in [
+            (Some(1000), "ws_normal"),
+            (Some(1012), "ws_restart"),
+            (None, "ws_unspecified"),
+            (Some(4321), "ws_other"),
+        ] {
+            let message = Message::Close(raw.map(|n: u16| CloseFrame {
+                code: n.into(),
+                reason: "untrusted".into(),
+            }));
+            assert_eq!(dialog.receive(message, &mut peer), Err(Fault("ring_ended")));
+            let record = dialog
+                .signals
+                .report(&peer, Duration::from_secs(177), Duration::from_secs(719))
+                .ok_or(STREAM)?;
+            feed.note_end(record);
+            feed.interrupt();
+            let row = json!(feed.last_end());
+            assert_eq!(row["category"], expected);
+            assert_eq!(row["input_ms"], 177_000);
+            assert_eq!(row["stream_ms"], 719_000);
+            assert_eq!(row["same_session"], true);
+            assert_eq!(row["talk_negotiated"], false);
+            assert!(!row.to_string().contains("selected"));
+            assert!(row["since_ping_ms"].is_null());
+            assert!(row["since_pong_ms"].is_u64());
+            assert!(!row.to_string().contains("untrusted"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn live_view_requests_both_camera_tracks() -> Result<()> {
         let dialog = Dialog {
             id: random_id()?,
@@ -628,6 +857,7 @@ mod tests {
             session: None,
             answered: false,
             active: false,
+            signals: Signals::default(),
         };
         let (_, sdp) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
         assert_eq!(
@@ -645,6 +875,7 @@ mod tests {
             session: None,
             answered: true,
             active: false,
+            signals: Signals::default(),
         };
         let (mut peer, sdp) = Peer::offer(([192, 0, 2, 1], 51000).into(), None, Instant::now())?;
         let offer = dialog.offer(&sdp, false);

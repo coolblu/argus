@@ -3,7 +3,7 @@ pub(super) mod storage;
 use crate::{
     fault::{Fault, Result},
     media::{self, Movie},
-    observe,
+    motion, observe,
     verify::Checked,
 };
 use axum::body::Bytes;
@@ -81,6 +81,8 @@ pub(super) struct Clip {
     pub(super) depth: u8,
     pub(super) bytes: u64,
     pub(super) sequence: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) motion: Option<motion::Events>,
     #[serde(skip)]
     path: String,
     #[serde(skip)]
@@ -94,12 +96,23 @@ pub(super) struct Clip {
 }
 
 fn clip(row: &Row<'_>) -> rusqlite::Result<Clip> {
+    let duration = row.get("duration")?;
+    let motion = row
+        .get::<_, Option<String>>("motion")?
+        .and_then(|value| serde_json::from_str::<motion::Events>(&value).ok())
+        .filter(|events| {
+            events
+                .iter()
+                .all(|&[start, end]| start < end && end <= duration)
+                && events.windows(2).all(|w| w[0][1] <= w[1][0])
+        });
     Ok(Clip {
+        motion,
         id: row.get("id")?,
         camera: row.get("camera")?,
         saved: row.get("saved")?,
         origin: row.get("origin")?,
-        duration: row.get("duration")?,
+        duration,
         frames: row.get("frames")?,
         width: row.get("width")?,
         height: row.get("height")?,
@@ -211,6 +224,13 @@ impl Library {
             tx.commit()?;
         }
         db.execute_batch(SCHEMA)?;
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='motion')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute_batch("ALTER TABLE clips ADD COLUMN motion TEXT")?;
+        }
         drives.activate(&db)?;
         let library = Self {
             drives,
@@ -491,6 +511,7 @@ impl Library {
         let mut sound: Option<media::sound::Sound> = None;
         let mut ticks = 0_i64;
         let mut lengths = Vec::new();
+        let mut events = None;
         for item in parts {
             if item.camera != first.camera
                 || item.sequence != first.sequence
@@ -526,6 +547,13 @@ impl Library {
             for frame in &mut parsed.frames {
                 frame.time = frame.time - origin + ticks;
             }
+            if let Some(found) = &item.motion {
+                let offset = u64::try_from(ticks)?;
+                let merged = events.get_or_insert_with(Vec::new);
+                for &[start, end] in found {
+                    motion::mark(merged, offset + start, offset + end);
+                }
+            }
             ticks += i64::try_from(item.duration)?;
             frames.extend(parsed.frames);
             lengths.extend(parsed.lengths);
@@ -550,6 +578,7 @@ impl Library {
         }
         let poster = self.poster(first.id)?;
         let checked = Checked {
+            motion: events,
             video: data,
             poster,
             width: first.width,
@@ -643,9 +672,13 @@ impl Library {
         } else {
             "upload"
         };
+        let markers = checked
+            .motion
+            .as_ref()
+            .and_then(|values| serde_json::to_string(values).ok());
         let item=tx.query_row(
-            "INSERT INTO clips(camera,saved,origin,session,duration,frames,width,height,codec,depth,bytes,preview,hash,poster_hash,name,location) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *",
-            params![id,now(),origin,session,checked.duration,checked.frames,checked.width,checked.height,checked.codec,checked.depth,checked.video.len(),checked.poster.len(),fingerprint.as_slice(),poster_hash.as_slice(),name,location],
+            "INSERT INTO clips(camera,saved,origin,session,duration,frames,width,height,codec,depth,bytes,preview,hash,poster_hash,name,location,motion) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *",
+            params![id,now(),origin,session,checked.duration,checked.frames,checked.width,checked.height,checked.codec,checked.depth,checked.video.len(),checked.poster.len(),fingerprint.as_slice(),poster_hash.as_slice(),name,location,markers],
             clip).map_err(unique)?;
         let files = observe::start("file_sync");
         let result = (|| -> Result<()> {

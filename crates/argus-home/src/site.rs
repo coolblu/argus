@@ -178,10 +178,14 @@ impl Service {
         Ok(())
     }
 
-    pub(super) async fn examine(&self, movie: &media::Movie) -> Result<verify::Preview> {
+    pub(super) async fn examine(
+        &self,
+        movie: &media::Movie,
+        capture: bool,
+    ) -> Result<verify::Preview> {
         let _permit = observe::start("decode_wait")
             .result(self.decode.acquire().await.map_err(|_| Fault("busy")))?;
-        verify::check(&self.reader, movie, None).await
+        verify::check(&self.reader, movie, None, capture).await
     }
 
     pub(super) async fn publish(&self, target: Target, checked: verify::Checked) -> Result<Clip> {
@@ -680,7 +684,7 @@ async fn import(s: App, target: Target, req: Request) -> Result<Json<Clip>> {
         return Err(Fault("size"));
     }
     let movie = observe::start("parse").result(media::parse(&body))?;
-    let preview = s.examine(&movie).await?;
+    let preview = s.examine(&movie, false).await?;
     Ok(Json(s.publish(target, preview.archive(&movie)?).await?))
 }
 
@@ -697,7 +701,11 @@ async fn recheck(State(s): State<App>, Id(id): Id<i64>) -> Result<StatusCode> {
         })
         .await?,
     )?;
-    if verify::check(&s.reader, &movie, Some(poster)).await?.depth != depth {
+    if verify::check(&s.reader, &movie, Some(poster), false)
+        .await?
+        .depth
+        != depth
+    {
         return Err(Fault("changed"));
     }
     Ok(StatusCode::NO_CONTENT)

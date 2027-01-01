@@ -403,6 +403,15 @@ function ringAction(c, job) {
   return btn("record", t.record, "record", "btn", c.id)
 }
 
+function recentMotion(job) {
+  const age = home.now - job?.last_motion_ms
+  return job?.last_motion_ms > 0 && age >= 0 && age < 10000 && ["recording","viewing"].includes(job.phase)
+}
+
+function motionTag() {
+  return `<span class="motion-tag" title="${t.argusMotion}"><span>${t.motion}</span></span>`
+}
+
 function cameraCard(c) {
   const ready = c.linked && c.live && c.state !== "unavailable"
   const job = home.jobs[c.id]
@@ -432,6 +441,7 @@ function cameraCard(c) {
         : `<div class="actions">${captureActions(c, job)}</div>`}`
   return `<article class="camera" data-card="${c.id}">
     ${cover}
+    ${recentMotion(job) ? motionTag() : ""}
     <div class="camhead"><div><h2${direct ? ` id="camera-${c.id}"` : ""}>${h(c.name)}</h2>
       <small>${c.latest ? t.saved + " " + stamp(c.latest.saved) : brandName(c.brand) + " · " + method}</small></div>
       <div class="camera-tools">
@@ -1510,6 +1520,7 @@ content.addEventListener("error", e => {
 function clipCard(c) {
   return `<button class="clip" data-do="play" data-id="${c.id}">
     <span class="thumb"><img src="/api/poster/${c.id}" loading="lazy" alt="">
+      ${c.motion?.length ? motionTag() : ""}
       <span class="play">${icon("play")}</span><time>${elapsed(c.duration)}</time>
     </span>
     <span class="meta"><strong>${h(camera(c.camera)?.name || t.other)}</strong>
@@ -1588,6 +1599,18 @@ function play(id) {
   playClip(c)
 }
 
+function motionJumps(clip) {
+  if (!clip.motion?.length) return ""
+  const buttons = clip.motion.map(([ticks]) => {
+    const seconds = Math.floor(ticks / 9000) / 10
+    const stamp = Math.floor(seconds / 60) + ":" + (seconds % 60).toFixed(1).padStart(4, "0").replace(/\.0$/, "")
+    return `<button type="button" disabled aria-label="${t.playMotion} ${stamp}">${icon("play")}${stamp}</button>`
+  })
+  return `<div class="motion-jumps" role="group" aria-label="${t.argusMotion}">
+    <strong>${t.motion}</strong><div>${buttons.join("")}</div>
+  </div>`
+}
+
 function playClip(c) {
   const id = c.id
   const name = camera(c.camera)?.name || t.other
@@ -1596,6 +1619,7 @@ function playClip(c) {
   dialog(name, `<div class="screen">
       <video id="movie" controls playsinline preload="metadata" poster="/api/poster/${c.id}"></video>
     </div><p id="format" class="warning" hidden>${t.unsupported}</p>
+    ${motionJumps(c)}
     <h3>${t.saved} ${stamp(c.saved)}</h3><small>${quality} · ${elapsed(c.duration)}</small>
     <div class="foot spread">
       ${square("delete", t.delete, "trash", c.id)}
@@ -1603,8 +1627,20 @@ function playClip(c) {
       <a class="btn primary" download="argus-${c.id}.mp4" href="${url}">${icon("download")}${t.download}</a>
     </div>`, { wide: true })
   const video = $("#movie")
+  const jumps = panel.querySelector(".motion-jumps")
+  if (jumps) video.onloadedmetadata = () => {
+    jumps.querySelectorAll("button").forEach((button,i) => {
+      const start = c.motion[i][0] / 90000
+      button.disabled = start >= video.duration
+      button.onclick = () => {
+        video.currentTime = start
+        video.play().catch(() => {})
+      }
+    })
+  }
   video.onerror = async () => {
     if (!video.isConnected) return
+    if (jumps) jumps.hidden = true
     let status
     try {
       const response = await fetch(url, {
@@ -1724,9 +1760,10 @@ function recentClips(id,signal) {
       const day = localDate(clip.saved) === localDate(Date.now()) ? "" :
         new Date(clip.saved).toLocaleDateString(language,{month:"short",day:"numeric"}) + " · "
       button.innerHTML = `<span class="thumb"><img alt="" loading="lazy" src="/api/poster/${clip.id}">
+          ${clip.motion?.length ? motionTag() : ""}
           <span class="play">${icon("play")}</span><time>${elapsed(clip.duration)}</time></span>
         <span>${day}${time}</span>`
-      button.setAttribute("aria-label", t.play + " · " + stamp(clip.saved))
+      button.setAttribute("aria-label", [t.play,stamp(clip.saved),clip.motion?.length ? t.motion : ""].filter(Boolean).join(" · "))
       button.onclick = () => { if (!locked) playClip(clip) }
       return button
     }))
@@ -1773,6 +1810,7 @@ function liveStatus() {
   if (!liveCamera) return
   const job = home.jobs[liveCamera]
   if (job?.session !== liveSession) return close()
+  $("#liveMotion").hidden = !recentMotion(job)
   viewer.update(job)
 }
 
@@ -1832,7 +1870,7 @@ function render(force) {
   disposePage = null
   const changedPage = displayed !== where
   displayed = where
-  const ready = Object.values(home.jobs).map(j => j.retry_after > home.now)
+  const ready = Object.values(home.jobs).map(j => [j.retry_after > home.now, recentMotion(j)])
   const key = JSON.stringify([page(), language, admin, shared, linkIssue, home.linked, home.cameras, home.jobs, home.storage.limit, home.storage.reserve, home.storage.bytes, home.storage.pending, home.storage.state, home.destination, home.drive_setup, where === "storage" && home.storage_task, where === "storage" ? Math.floor(home.storage.free / 1048576) : storageAlert(), home.lab, ready])
   if (!force && key === previous) return
   previous = key

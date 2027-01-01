@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS clips (
     name TEXT NOT NULL UNIQUE,
     location TEXT NOT NULL DEFAULT '',
     hash BLOB NOT NULL,
-    poster_hash BLOB NOT NULL
+    poster_hash BLOB NOT NULL,
+    motion TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS camera_history ON clips(camera,id);
 CREATE UNIQUE INDEX IF NOT EXISTS unique_upload ON clips(camera,hash) WHERE origin='upload';

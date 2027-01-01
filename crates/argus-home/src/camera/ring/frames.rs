@@ -900,6 +900,7 @@ mod tests {
                 let group = rx.try_recv().map_err(|_| Fault("no_video"))?;
                 group.waiting.end(None, 0);
                 let preview = Preview {
+                    samples: axum::body::Bytes::new(),
                     poster: b"thumbnail".as_slice().into(),
                     depth: 8,
                 };
