@@ -141,6 +141,17 @@ impl Video {
         Ok(picture)
     }
 
+    fn interrupt(&mut self, preview: bool, tx: &mpsc::Sender<Pending>) -> Result<Step> {
+        if !preview && self.group.frames.len() >= 2 {
+            self.group.publish(tx, None, true)?;
+        }
+        let mut audio = std::mem::take(&mut self.group.audio);
+        audio.discontinuity();
+        let lost = self.group.loss();
+        self.group.audio = audio;
+        Err(lost)
+    }
+
     pub(super) fn accept(
         &mut self,
         data: &[u8],
@@ -151,14 +162,7 @@ impl Video {
     ) -> Result<Step> {
         let started = !self.group.frames.is_empty();
         if !contiguous && started {
-            if !preview && self.group.frames.len() >= 2 {
-                self.group.finish(tx, None)?;
-            }
-            let mut audio = std::mem::take(&mut self.group.audio);
-            audio.discontinuity();
-            let lost = self.group.loss();
-            self.group.audio = audio;
-            return Err(lost);
+            return self.interrupt(preview, tx);
         }
         let picture = self.picture(data)?;
         if picture.changed && started && picture.key != Some(true) {
@@ -170,16 +174,32 @@ impl Video {
         if !started && !key {
             return Ok(Step::Waiting);
         }
+        if !preview
+            && let Some(last) = self.group.frames.last()
+            && time <= last.time
+        {
+            if time == last.time
+                && !picture.changed
+                && last.key == key
+                && last.data.as_ref() == picture.sample.as_slice()
+            {
+                return Ok(Step::Waiting);
+            }
+            return self.interrupt(false, tx);
+        }
         if preview && started && (key || self.group.enough(time)) {
             self.group.finish(tx, Some(time))?;
             return Ok(Step::Preview);
         }
+        let mut step = Step::Frame;
         if key {
-            self.group.finish(tx, Some(time))?;
+            if self.group.publish(tx, Some(time), !preview)? {
+                step = Step::Recovered;
+            }
             self.group.format = Some(Format::h264(&self.sps, &self.pps)?);
         }
         self.group.push(time, key, picture.sample.into())?;
-        Ok(Step::Frame)
+        Ok(step)
     }
 
     pub(super) fn finish(&mut self, tx: &mpsc::Sender<Pending>) -> Result<()> {
@@ -187,7 +207,10 @@ impl Video {
             self.held_bytes -= frame.data.len();
             self.process(&frame, false, tx)?;
         }
-        self.group.finish(tx, None)
+        if self.group.publish(tx, None, true)? {
+            return Err(Fault("loss"));
+        }
+        Ok(())
     }
 }
 
@@ -311,6 +334,192 @@ mod tests {
             [15, 16, 17, 18, 19]
         );
         assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_picture_with_the_same_timestamp_is_used_once() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut video = Video::default();
+        assert_eq!(video.accept(FIRST, 0, true, false, &tx)?, Step::Frame);
+        assert_eq!(video.accept(FIRST, 0, true, false, &tx)?, Step::Waiting);
+        assert_eq!(video.accept(NEXT, 4500, true, false, &tx)?, Step::Frame);
+        assert_eq!(video.accept(NEXT, 4500, true, false, &tx)?, Step::Waiting);
+        assert_eq!(video.accept(FIRST, 9000, true, false, &tx)?, Step::Frame);
+        let part = rx.try_recv().map_err(|_| Fault("missing"))?;
+        part.waiting.end(None, 0);
+        assert_eq!(part.movie.lengths, [4500, 4500]);
+        assert!(!part.interrupted);
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_backward_timestamp_preserves_the_valid_prefix() -> Result<()> {
+        for time in [4500, 11250] {
+            for picture in [FIRST, NEXT] {
+                let mut video = Video::default();
+                let (tx, mut rx) = mpsc::channel(2);
+                assert_eq!(video.accept(FIRST, 0, true, false, &tx)?, Step::Frame);
+                for at in [4500, 9000, 13500] {
+                    assert_eq!(video.accept(NEXT, at, true, false, &tx)?, Step::Frame);
+                }
+                assert_eq!(
+                    video.accept(picture, time, true, false, &tx),
+                    Err(Fault("loss"))
+                );
+                let prefix = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
+                prefix.waiting.end(None, 0);
+                assert_eq!(prefix.movie.lengths, [4500; 4]);
+                assert!(!prefix.interrupted);
+                assert_eq!(video.accept(NEXT, 22_500, true, false, &tx)?, Step::Waiting);
+                assert_eq!(video.accept(FIRST, 27_000, true, false, &tx)?, Step::Frame);
+                assert_eq!(video.accept(NEXT, 31_500, true, false, &tx)?, Step::Frame);
+                video.finish(&tx)?;
+                let part = rx.try_recv().map_err(|_| Fault("missing"))?;
+                part.waiting.end(None, 0);
+                assert!(part.interrupted);
+                assert_eq!(part.movie.lengths, [4500; 2]);
+                assert!(rx.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_conflicting_timestamp_needs_an_independent_picture() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut video = Video::default();
+        assert_eq!(video.accept(FIRST, 0, true, false, &tx)?, Step::Frame);
+        assert_eq!(video.accept(NEXT, 4500, true, false, &tx)?, Step::Frame);
+        let mut conflicting = NEXT.to_vec();
+        conflicting.push(1);
+        assert_eq!(
+            video.accept(&conflicting, 4500, true, false, &tx),
+            Err(Fault("loss"))
+        );
+        assert_eq!(video.accept(NEXT, 9000, true, false, &tx)?, Step::Waiting);
+        let prefix = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
+        prefix.waiting.end(None, 0);
+        assert_eq!(prefix.movie.lengths, [4500, 4500]);
+        assert_eq!(video.accept(FIRST, 13_500, true, false, &tx)?, Step::Frame);
+        assert_eq!(video.accept(NEXT, 18_000, true, false, &tx)?, Step::Frame);
+        video.finish(&tx)?;
+        let part = rx.try_recv().map_err(|_| Fault("missing"))?;
+        part.waiting.end(None, 0);
+        assert!(part.interrupted);
+        assert_eq!(part.movie.lengths, [4500, 4500]);
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sustained_rate_change_keeps_every_frame_at_its_original_time() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut video = Video::default();
+        let mut times = vec![0, 4500, 9000, 13_500, 18_000, 22_500];
+        times.extend((2..=8).map(|n| n * 22_500));
+        for &time in &times {
+            let data = if time == 0 || time == 180_000 {
+                FIRST
+            } else {
+                NEXT
+            };
+            assert_eq!(
+                video.process(
+                    &Packet {
+                        data: data.into(),
+                        stamp: crate::camera::audio::Anchor {
+                            time,
+                            arrived: Instant::now(),
+                            sender: None
+                        },
+                        contiguous: true,
+                    },
+                    false,
+                    &tx
+                )?,
+                Step::Frame
+            );
+        }
+        let part = rx.try_recv().map_err(|_| Fault("missing"))?;
+        part.waiting.end(None, 0);
+        assert!(!part.interrupted);
+        assert_eq!(part.movie.frames.len(), 12);
+        assert_eq!(part.movie.duration(), 180_000);
+        assert_eq!(
+            part.movie.lengths,
+            [
+                4500, 4500, 4500, 4500, 4500, 22_500, 22_500, 22_500, 22_500, 22_500, 22_500,
+                22_500
+            ]
+        );
+        assert!(rx.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_outlying_interval_keeps_the_prefix_and_the_next_independent_picture() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(2);
+        for next in [FIRST, NEXT] {
+            for delta in [18_000, 22_500] {
+                let mut video = Video::default();
+                let push = |video: &mut Video, time, data: &'static [u8]| {
+                    video.process(
+                        &Packet {
+                            stamp: crate::camera::audio::Anchor {
+                                time,
+                                arrived: Instant::now(),
+                                sender: None,
+                            },
+                            data: data.into(),
+                            contiguous: true,
+                        },
+                        false,
+                        &tx,
+                    )
+                };
+                assert_eq!(push(&mut video, 0, FIRST)?, Step::Frame);
+                for time in [4500, 9000, 13_500] {
+                    assert_eq!(push(&mut video, time, NEXT)?, Step::Frame);
+                }
+                let at = 13_500 + delta;
+                let result = push(&mut video, at, next);
+                if delta == 18_000 {
+                    assert_eq!(result?, Step::Frame);
+                    if next == NEXT {
+                        video.finish(&tx)?;
+                    }
+                    let part = rx.try_recv().map_err(|_| Fault("missing"))?;
+                    part.waiting.end(None, 0);
+                    assert_eq!(part.movie.lengths[3], u32::try_from(delta)?);
+                    assert!(!part.interrupted);
+                    continue;
+                }
+                let key_time = if next == FIRST {
+                    assert_eq!(result?, Step::Recovered);
+                    at
+                } else {
+                    assert_eq!(result?, Step::Frame);
+                    assert_eq!(push(&mut video, at + 4500, NEXT)?, Step::Frame);
+                    assert!(rx.is_empty());
+                    assert_eq!(push(&mut video, at + 9000, FIRST)?, Step::Recovered);
+                    at + 9000
+                };
+                let first = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
+                first.waiting.end(None, 0);
+                assert_eq!(first.movie.lengths, [4500; 4]);
+                assert!(!first.interrupted);
+                assert_eq!(video.group.frames[0].time, key_time);
+                assert_eq!(push(&mut video, key_time + 4500, NEXT)?, Step::Frame);
+                video.finish(&tx)?;
+                let last = rx.try_recv().map_err(|_| Fault("missing"))?;
+                last.waiting.end(None, 0);
+                assert!(last.interrupted);
+                assert_eq!(last.movie.lengths, [4500; 2]);
+                assert!(rx.is_empty());
+            }
+        }
         Ok(())
     }
 

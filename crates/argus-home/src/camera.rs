@@ -233,8 +233,17 @@ impl Group {
     }
 
     fn finish(&mut self, tx: &mpsc::Sender<Pending>, boundary: Option<i64>) -> Result<()> {
+        self.publish(tx, boundary, false).map(|_| ())
+    }
+
+    fn publish(
+        &mut self,
+        tx: &mpsc::Sender<Pending>,
+        boundary: Option<i64>,
+        keep_ordered_prefix: bool,
+    ) -> Result<bool> {
         if self.frames.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut times = self.frames.iter().map(|f| f.time).collect::<Vec<_>>();
         times.sort_unstable();
@@ -260,13 +269,23 @@ impl Group {
         } else {
             *sorted.select_nth_unstable(mid).1
         };
-        if lengths
+        let gap = lengths
             .iter()
-            .any(|&d| d > 90_000 || d > typical.saturating_mul(4))
-        {
-            return Err(self.loss());
+            .position(|&d| d > 90_000 || d > typical.saturating_mul(4));
+        if let Some(index) = gap {
+            if !keep_ordered_prefix
+                || typical > 90_000
+                || !self
+                    .frames
+                    .windows(2)
+                    .all(|pair| pair[0].time < pair[1].time)
+            {
+                return Err(self.loss());
+            }
+            self.frames.truncate(index + 1);
+            lengths.truncate(index);
         }
-        if boundary.is_none() {
+        if boundary.is_none() || gap.is_some() {
             lengths.push(typical);
         }
         self.hint = Some(i64::from(typical));
@@ -287,7 +306,12 @@ impl Group {
             source_audio: self.audio.coverage.used.saturating_sub(used),
             waiting: observe::start("queue_wait"),
         })
-        .map_err(|_| Fault("slow"))
+        .map_err(|_| Fault("slow"))?;
+        if gap.is_some() {
+            self.audio.discontinuity();
+            self.interrupted = true;
+        }
+        Ok(gap.is_some())
     }
 
     fn enough(&self, boundary: i64) -> bool {

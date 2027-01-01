@@ -60,8 +60,10 @@ Check skipped slots even when the newest valid one is fresh.
    corrections beyond the 220 ms buffer. The buffer adjusts its estimate
    by at most 1 ms per second. Once audio starts, the source sample clock
    determines packet placement. Changing sender reports alone cannot add
-   silence or discard sound. A new sequence can start with a fresh offset. These counters describe live
-   delivery. For saved media, the camera job in `/api/home` reports
+   silence or discard sound. A new sequence can start with a fresh offset.
+   A short audio tail may arrive in the next group. The live counters
+   restart on a new connection. For saved media, the camera job in
+   `/api/home` reports
    `recorded` in 90 kHz video ticks, `recorded_audio_ticks` for source
    audio and `recorded_fill_ticks` for inserted silence, both at 48 kHz.
    Only published groups count. Missing audio can leave both audio
@@ -92,6 +94,8 @@ Check skipped slots even when the newest valid one is fresh.
 | Signal | What to distinguish |
 | --- | --- |
 | `connect`, `first_keyframe`, `capture` or `retry` | Transport establishment, waiting for a decodable group, gaps and reconnects. A frozen or cached preview is not proof of current video. |
+| `ring_peer` with `loss`, `clock_gap` or `clock_order` | WebRTC marked a discontinuity, a group had an outlying forward interval, or two pictures had conflicting or reversed times. Check published coverage on both sides. A gap can be identified when the next independent picture closes the group. An identical adjacent replay is skipped without an incident. |
+| `ring_peer` with `timing` | A continuous Ring call supplied unusable media timing. Argus keeps verified groups and retries the input. A storage or verification error can still stop recording. |
 | `ring_prepare`, `ring_handoff`, `ring_retire` | Establishing an overlapping call, matching its media to the running recording and releasing the previous call. An unmatched attempt leaves the current stream in place. Check `retry` and the camera interruption count to distinguish reconnects. |
 | `queue_wait` and `decode_wait` | Queued media versus waiting for one of two decode slots. A high peak alone does not establish sustained congestion. |
 | `verify_h264`, `verify_hevc` and `thumbnail` | Native validation of one group, including subprocess and result validation, versus conversion of a checked frame to JPEG. Compare similar clips and frame counts. |

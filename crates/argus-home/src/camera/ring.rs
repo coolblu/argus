@@ -510,7 +510,12 @@ impl Connection {
         };
         drop(output);
         let closed = input.call.close().await;
-        flush.and(result).and(closed)
+        let outcome = flush.and(result).and(closed);
+        if !preview && limit.is_none() && outcome == Err(Fault("timing")) {
+            observe::incident("ring_peer", "timing", None);
+            return Err(Fault("loss"));
+        }
+        outcome
     }
 
     async fn capture(
@@ -724,9 +729,17 @@ impl Output {
                 }
                 sample.packet
             };
+            let previous = self.video.group.frames.last().map(|f| f.time);
             let step = self.video.process(&frame, self.preview, &self.tx);
             if !self.preview && matches!(step, Err(Fault("loss")) | Ok(Step::Recovered)) {
-                observe::incident("ring_peer", "loss", None);
+                let code = if !frame.contiguous {
+                    "loss"
+                } else if previous.is_some_and(|t| frame.stamp.time <= t) {
+                    "clock_order"
+                } else {
+                    "clock_gap"
+                };
+                observe::incident("ring_peer", code, None);
                 if let Some(output) = &mut self.live {
                     output.reset();
                 }
