@@ -42,7 +42,13 @@ let the viewer mute and resume at the next key frame. The test reports a skip if
 lacks the codecs. The Rust tests simulate the provider and a WebRTC
 sender locally. A delayed Opus packet must return in order. A lost one
 must let later packets reach the player before the video buffer expires.
-No real account or camera belongs in CI.
+A synthetic large H.264 picture exercises actual WebRTC retransmission.
+Live tests check that a delayed picture and a disconnect preserve complete
+video and audio in order. A simulated storage failure must stop publication
+while a replacement connection is starting. A full queue must be reported
+and retried with backoff for continuous Ring recordings. The health
+reader must accept both older and current session reports and reject
+malformed counters. No real account or camera belongs in CI.
 Playwright (Apache-2.0) and Node are optional test tools. Neither is
 needed to build or run Home.
 

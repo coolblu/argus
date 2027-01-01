@@ -169,6 +169,9 @@ download it. Check permissions and inform people who may be recorded.
 - The live player holds a short buffer for late packets. A gap in incoming
   sound keeps the picture playing. The Sound button stays responsive
   during gaps and applies your choice as soon as camera audio returns.
+  When a large video frame arrives late, Argus can send earlier complete
+  frames with their sound first. Existing viewers can finish the valid
+  part before a break. New viewers wait for fresh, decodable video.
   After missing video, the player resumes at a complete key frame. A
   recording keeps verified footage on each side as separate clips.
   It tries short fragments first. If the browser cannot play
@@ -230,10 +233,14 @@ does not end the recording.
   the source ends or the stream stalls. Ring can end the camera stream
   across overlapping calls. Network loss and reconnects can leave gaps.
   After at least 30 seconds saved on a direct Ring connection, Argus
-  retries a dropped call immediately. Short or unsuccessful attempts
-  back off from two seconds to one minute. Review interruptions and
-  recorded coverage. This mode needs sustained internet access and can
-  drain a battery. Recording stops if storage fills or access is revoked.
+  retries a dropped call immediately. It can connect while it combines the
+  previous clips. It starts receiving new video once storage is ready.
+  If a queue fills, Argus keeps the last complete group for storage and
+  reports the interruption. Short attempts and full queues back off from
+  two seconds to one minute. A failed write still stops the recording.
+  Review interruptions and recorded coverage. This mode needs sustained
+  internet access and can drain a battery. Recording stops if storage
+  fills or access is revoked.
 - Four active camera sessions share two verification slots, a single
   import slot and bounded queues. A slow reader or a transport gap is
   reported. Complete verified groups can survive a disconnect. Compatible

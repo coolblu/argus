@@ -62,8 +62,23 @@ fn transport(error: &RtcError) -> Fault {
     })
 }
 
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub(in crate::camera) struct VideoReport {
+    rtx: bool,
+    max_frame_packets: u64,
+    max_assembly_ms: u64,
+    frames: u64,
+    breaks: u64,
+    packets: Option<u64>,
+    nacks: Option<u64>,
+    plis: Option<u64>,
+    jitter_ms: Option<u32>,
+    rtt_ms: Option<u64>,
+}
+
 pub(super) struct Peer {
     rtc: Box<Rtc>,
+    pub(super) video: VideoReport,
     local: SocketAddr,
     mid: Mid,
     audio: Mid,
@@ -123,6 +138,7 @@ fn system_tls() -> RtcConfig {
 fn connection(local: SocketAddr, now: Instant, config: RtcConfig) -> Result<Rtc> {
     let mut rtc = config
         .set_fingerprint_verification(true)
+        .set_stats_interval(Some(std::time::Duration::from_secs(1)))
         .clear_codecs()
         .set_reordering_timeout_audio(Some(std::time::Duration::from_millis(90)))
         .enable_opus(true, false)
@@ -181,6 +197,7 @@ impl Peer {
         Ok((
             Self {
                 rtc: Box::new(rtc),
+                video: VideoReport::default(),
                 mid,
                 audio,
                 duplex,
@@ -321,10 +338,27 @@ impl Peer {
                 {
                     return Ok(Next::Send(t));
                 }
+                Output::Event(Event::MediaIngressStats(s)) if s.mid == self.mid => {
+                    self.video.packets = Some(s.packets);
+                    self.video.nacks = Some(s.nacks);
+                    self.video.plis = Some(s.plis);
+                    self.video.jitter_ms = Some(s.jitter / 90);
+                    self.video.rtt_ms = s.rtt.map(observe::millis);
+                }
                 Output::Event(Event::MediaData(data))
                     if data.mid == self.mid || data.mid == self.audio =>
                 {
                     let video = data.mid == self.mid;
+                    if video {
+                        let span = **data.seq_range.end() - **data.seq_range.start() + 1;
+                        let elapsed = observe::millis(data.network_time.elapsed());
+                        let report = &mut self.video;
+                        report.rtx = data.params.resend().is_some();
+                        report.max_frame_packets = report.max_frame_packets.max(span);
+                        report.max_assembly_ms = report.max_assembly_ms.max(elapsed);
+                        report.frames += 1;
+                        report.breaks += u64::from(!data.contiguous);
+                    }
                     let rate = if video { 90_000 } else { 48_000 };
                     if data.time.denom() != rate {
                         return Err(Fault("timing"));
@@ -602,6 +636,79 @@ mod tests {
                 },
             ))
             .map_err(|_| STREAM)
+    }
+
+    #[test]
+    fn a_large_picture_recovers_a_missing_packet_and_reports_the_feedback() -> Result<()> {
+        let local = SocketAddr::from(([192, 168, 2, 7], 5000));
+        let remote = SocketAddr::from(([1, 1, 1, 1], 51000));
+        let mut now = Instant::now();
+        let (mut peer, offer) = Peer::offer(local, None, now)?;
+        let mut sender = negotiate(&mut peer, &offer, remote, now, DtlsVersion::Dtls12, false)?;
+        let mut picture = FIRST.to_vec();
+        picture.resize(360_000, 0x56);
+        let mut sent = 0;
+        let mut packets = 0;
+        let mut frames = 0;
+        for step in 0..2000 {
+            loop {
+                match peer.poll()? {
+                    Next::Wait(_) => break,
+                    Next::Send(t) => transmit(&mut sender, now, local, &t)?,
+                    Next::Video(p) => {
+                        assert!(p.contiguous);
+                        assert_eq!(p.stamp.time, frames * 4500);
+                        if frames == 1 {
+                            assert!(p.data.as_ref() == picture);
+                        }
+                        frames += 1;
+                    }
+                    Next::Audio(_) => return Err(STREAM),
+                }
+            }
+            loop {
+                match sender.poll_output().map_err(|_| STREAM)? {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(t) => {
+                        if sent == 2
+                            && t.contents[0] >> 6 == 2
+                            && !(192..=223).contains(&t.contents[1])
+                        {
+                            packets += 1;
+                            if packets == 260 {
+                                continue;
+                            }
+                        }
+                        peer.packet(now, remote, &t.contents)?;
+                    }
+                    Output::Event(_) => {}
+                }
+            }
+            if sender.is_connected() && sent < 3 && step % 50 == 0 {
+                let writer = sender.writer(peer.mid).ok_or(STREAM)?;
+                let pt = writer.payload_params().next().ok_or(STREAM)?.pt();
+                let data = if sent == 1 {
+                    picture.clone()
+                } else {
+                    FIRST.to_vec()
+                };
+                writer
+                    .write(pt, now, MediaTime::from_90khz(4500 * sent), data)
+                    .map_err(|_| STREAM)?;
+                sent += 1;
+            }
+            now += Duration::from_millis(1);
+            peer.tick(now)?;
+            sender
+                .handle_input(Input::Timeout(now))
+                .map_err(|_| STREAM)?;
+        }
+        assert!(packets > 260);
+        assert_eq!(frames, 3);
+        assert!(peer.video.max_frame_packets > 260);
+        assert!(peer.video.rtx && peer.video.nacks.is_some_and(|n| n > 0));
+        assert_eq!(peer.video.breaks, 0);
+        Ok(())
     }
 
     #[test]

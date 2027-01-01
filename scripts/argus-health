@@ -51,11 +51,30 @@ def check_snapshot(doc, slot):
         if not isinstance(pipe["camera_sessions"], list):
             raise ValueError("sessions")
         for row in pipe["camera_sessions"]:
-            audio = " audio_bytes" if "audio_bytes" in row else ""
-            if "live_audio_ms" in row and audio:
-                audio += " live_audio_ms live_fill_ms audio_gap_ms audio_late_ms audio_skew_ms"
+            if not isinstance(row, dict):
+                raise ValueError("session")
+            extra = " audio_bytes" if "audio_bytes" in row else ""
+            if "live_audio_ms" in row and extra:
+                extra += " live_audio_ms live_fill_ms audio_gap_ms audio_late_ms audio_skew_ms"
+                if "ring_video" in row:
+                    row = row.copy()
+                    peer = row.pop("ring_video")
+                    gaps = "video_gap_ms key_wait_ms blocked_frames clock_reversals retries reconnections reconnect_ms"
+                    required = "max_frame_packets max_assembly_ms frames breaks"
+                    optional = "packets nacks plis jitter_ms rtt_ms"
+                    fields(peer, "rtx " + required + " " + optional)
+                    if type(peer["rtx"]) is not bool:
+                        raise ValueError("retransmission")
+                    for obj, names in [(row, gaps), (peer, required), (peer, optional)]:
+                        for name in names.split():
+                            value = obj[name]
+                            if value is None and names == optional:
+                                continue
+                            if type(value) is not int or value < 0:
+                                raise ValueError("video counter")
+                    extra += " " + gaps
             numbers(row, "camera state session started_ms last_group_ms frames video_bytes queue_peak groups "
-                         "interruptions error verification_us watch viewers" + audio, ("error", "state"))
+                         "interruptions error verification_us watch viewers" + extra, ("error", "state"))
     if not isinstance(doc["incidents"], list) or len(doc["incidents"]) > 32 or not isinstance(doc["stages"], dict):
         raise ValueError("records")
     for row in doc["incidents"]:

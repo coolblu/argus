@@ -1,9 +1,12 @@
 use super::{Bytes, Duration, Fault, Format, Frame, Movie, Result, audio::Audio, watch};
 use std::collections::VecDeque;
 
+const PART_TICKS: i64 = 16_200;
+
 #[derive(Clone)]
 pub(crate) struct Part {
     pub(crate) sequence: u64,
+    end: i64,
     pub(crate) independent: bool,
     pub(crate) codec: String,
     pub(crate) bytes: Bytes,
@@ -16,6 +19,7 @@ struct Queue {
     bytes: usize,
     parts: VecDeque<Part>,
     audio: super::audio::Coverage,
+    video: super::ring::VideoReport,
     ticks: u64,
     closed: bool,
     published: Option<std::time::Instant>,
@@ -48,7 +52,10 @@ impl Queue {
         let mut start = None;
         for (n, part) in self.parts.iter().rev().enumerate() {
             size += part.bytes.len();
-            if part.codec != last.codec || size > 2 * 1024 * 1024 {
+            if part.sequence + n as u64 != self.sequence
+                || part.codec != last.codec
+                || size > 2 * 1024 * 1024
+            {
                 break;
             }
             if part.independent {
@@ -79,6 +86,9 @@ impl Queue {
         {
             return Some(part.clone());
         }
+        if self.parts.back()?.sequence != self.sequence {
+            return None;
+        }
         self.parts
             .iter()
             .rev()
@@ -107,9 +117,9 @@ impl Feed {
         self.speaker.lock().map_err(|_| Fault("interrupted"))
     }
 
-    pub(super) fn audio(&self) -> (super::audio::Coverage, u64) {
+    pub(super) fn coverage(&self) -> (super::audio::Coverage, u64, super::ring::VideoReport) {
         let queue = self.queue.borrow();
-        (queue.audio, queue.ticks)
+        (queue.audio, queue.ticks, queue.video)
     }
 
     pub(super) fn interrupt(&self) {
@@ -117,18 +127,26 @@ impl Feed {
             speaker.enable(false);
         }
         self.queue.send_modify(|q| {
-            q.sequence += 1;
-            q.parts.clear();
+            if q.parts
+                .back()
+                .is_some_and(|part| part.sequence == q.sequence)
+            {
+                q.sequence += 1;
+            }
             q.published = None;
-            q.bytes = 0;
             q.ticks = 0;
             q.audio = super::audio::Coverage::default();
+            q.video = super::ring::VideoReport::default();
         });
     }
 
     pub(super) fn close(&self) {
         self.interrupt();
-        self.queue.send_modify(|q| q.closed = true);
+        self.queue.send_modify(|q| {
+            q.closed = true;
+            q.bytes = 0;
+            q.parts.clear();
+        });
     }
 
     pub(super) fn opening(&self) -> Option<Part> {
@@ -161,6 +179,7 @@ impl Feed {
 pub(super) struct Stream {
     feed: Feed,
     pub(super) audio: Audio,
+    pub(super) video: super::ring::VideoReport,
     frames: Vec<Frame>,
     format: Option<Format>,
     codec: String,
@@ -172,6 +191,7 @@ impl Stream {
         Self {
             feed,
             audio: Audio::default(),
+            video: super::ring::VideoReport::default(),
             frames: Vec::new(),
             format: None,
             codec: String::new(),
@@ -179,21 +199,62 @@ impl Stream {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(super) fn reset(&mut self, end: Option<i64>) {
+        if let Some(end) = end {
+            self.frames.retain(|frame| frame.time < end);
+            if !self.frames.is_empty()
+                && let Err(error) = self.emit(end)
+            {
+                crate::observe::incident("live_pack", error.0, None);
+            }
+        }
         self.frames.clear();
         self.decode = (0, 0);
         self.format = None;
         self.audio.discontinuity();
         self.feed.queue.send_modify(|q| {
-            q.parts.clear();
-            q.bytes = 0;
+            if let Some(end) = end {
+                let mut sequence = q.sequence;
+                while let Some(part) = q.parts.back()
+                    && part.sequence == sequence
+                    && part.end > end
+                {
+                    q.bytes -= part.bytes.len();
+                    q.parts.pop_back();
+                    sequence -= 1;
+                }
+            } else {
+                q.parts.clear();
+                q.bytes = 0;
+            }
             q.sequence += 1;
         });
     }
 
+    pub(super) fn sound(&mut self, stamp: super::audio::Anchor, data: &[u8]) -> Result<()> {
+        self.audio.packet(stamp, data)?;
+        if let [first, .., last] = self.frames.as_slice()
+            && last.time.saturating_sub(first.time) >= PART_TICKS / 2
+            && self.audio.covers(last.time.saturating_add(PART_TICKS))
+        {
+            let cut = first.time.saturating_add(PART_TICKS / 2);
+            let index = self.frames.partition_point(|frame| frame.time < cut);
+            if self.frames.len() - index >= 2 {
+                let rest = self.frames.split_off(index);
+                if let Err(error) = self.emit(rest[0].time) {
+                    crate::observe::incident("live_pack", error.0, None);
+                    self.reset(None);
+                } else {
+                    self.frames = rest;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn picture(&mut self, frame: &Frame, format: &Format) -> Result<()> {
         if let Some(first) = self.frames.first()
-            && (frame.key || frame.time.saturating_sub(first.time) >= 16_200)
+            && (frame.key || frame.time.saturating_sub(first.time) >= PART_TICKS)
         {
             self.emit(frame.time)?;
         }
@@ -246,6 +307,7 @@ impl Stream {
         self.decode.1 = self.decode.1.checked_add(ticks).ok_or(Fault("timing"))?;
         let part = Part {
             sequence: 0,
+            end,
             independent,
             codec: self.codec.clone(),
             bytes: bytes.into(),
@@ -253,6 +315,7 @@ impl Stream {
         };
         self.feed.queue.send_modify(|q| {
             q.audio = self.audio.coverage;
+            q.video = self.video;
             q.ticks += u64::from(ticks);
             q.push(part);
         });
@@ -264,17 +327,21 @@ impl Stream {
 mod tests {
     use super::*;
 
+    fn fixture_format() -> Result<Format> {
+        Format::h264(
+            &[
+                0x67, 0x42, 0xc0, 0x0a, 0xa6, 0x9e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0x52, 0x10,
+            ],
+            &[0x68, 0xce, 0x3c, 0x80],
+        )
+    }
+
     #[tokio::test]
     async fn partial_groups_have_continuous_decode_times_before_the_next_key() -> Result<()> {
         use crate::camera::audio::Anchor;
         let feed = Feed::default();
         let mut stream = Stream::new(feed.clone());
-        let format = Format::h264(
-            &[
-                0x67, 0x42, 0xc0, 0x0a, 0xa6, 0x9e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0x52, 0x10,
-            ],
-            &[0x68, 0xce, 0x3c, 0x80],
-        )?;
+        let format = fixture_format()?;
         let now = std::time::Instant::now();
         let stamp = |time| Anchor {
             time,
@@ -314,16 +381,122 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_keyframe_releases_ready_video_and_audio_once() -> Result<()> {
+        use super::super::audio::Anchor;
+        let feed = Feed::default();
+        let mut stream = Stream::new(feed.clone());
+        let format = fixture_format()?;
+        let now = std::time::Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        let frame = |n: u8| {
+            let key = n == 0 || n == 4;
+            Frame {
+                time: i64::from(n) * 4500,
+                key,
+                data: Bytes::from(vec![0, 0, 0, 2, if key { 0x65 } else { 0x41 }, n]),
+            }
+        };
+        stream.audio.video(stamp(0));
+        for n in 0..4 {
+            stream.picture(&frame(n), &format)?;
+        }
+        for n in 0..4_u8 {
+            stream.sound(stamp(i64::from(n) * 2880), &[0x18, n])?;
+        }
+        assert!(feed.opening().is_none());
+        for n in 4..10_u8 {
+            stream.sound(stamp(i64::from(n) * 2880), &[0x18, n])?;
+        }
+        let early = feed.opening().ok_or(Fault("stalled"))?;
+        assert!(early.independent && early.sound);
+        assert_eq!(stream.decode, (9000, 5760));
+        for n in 4..=12 {
+            stream.picture(&frame(n), &format)?;
+        }
+        let queue = feed.queue.borrow();
+        assert_eq!(stream.decode, (54_000, 28_800));
+        assert_eq!(queue.audio.used, queue.ticks);
+        assert_eq!(queue.ticks, 28_800);
+        assert_eq!(queue.parts.len(), 4);
+        let mut video = Vec::new();
+        let mut audio = Vec::new();
+        for part in &queue.parts {
+            assert!(part.sound);
+            let data_start = part
+                .bytes
+                .windows(4)
+                .position(|v| v == b"mdat")
+                .ok_or(Fault("missing"))?
+                + 4;
+            let payload = &part.bytes[data_start..];
+            for data in payload.windows(6) {
+                if data[..4] == [0, 0, 0, 2] && matches!(data[4], 0x41 | 0x65) {
+                    video.push(data[5]);
+                }
+            }
+            for data in payload.windows(2) {
+                if data[0] == 0x18 && data[1] < 10 {
+                    audio.push(data[1]);
+                }
+            }
+        }
+        assert_eq!(video, (0..12).collect::<Vec<_>>());
+        assert_eq!(audio, (0..10).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_complete_frames_before_loss_stay_playable_with_audio() -> Result<()> {
+        let feed = Feed::default();
+        let mut stream = Stream::new(feed.clone());
+        let format = fixture_format()?;
+        let stamp = |time| super::super::audio::Anchor {
+            time,
+            arrived: std::time::Instant::now(),
+            sender: Some(0),
+        };
+        stream.audio.video(stamp(0));
+        for i in 0..15 {
+            stream.audio.packet(stamp(i * 960), &[0xf8, 5])?;
+        }
+        for n in 0..6 {
+            stream.picture(
+                &Frame {
+                    time: n * 4500,
+                    key: n == 0,
+                    data: Bytes::from_static(&[0, 0, 0, 2, 0x41, 5]),
+                },
+                &format,
+            )?;
+        }
+        let first = feed.opening().ok_or(Fault("missing"))?;
+        assert_eq!(first.sequence, 1);
+        stream.reset(Some(27_000));
+        let queue = feed.queue.borrow();
+        let tail = queue.next(first.sequence).ok_or(Fault("lost_tail"))?;
+        assert!(!tail.independent && tail.sound);
+        assert_eq!(tail.sequence, 2);
+        assert_eq!(queue.audio.used, 14_400);
+        assert_eq!(queue.ticks, 14_400);
+        assert!(queue.next(tail.sequence).is_none());
+        assert!(queue.opening(std::time::Instant::now()).is_none());
+        drop(queue);
+        feed.interrupt();
+        assert!(feed.queue.borrow().next(first.sequence).is_some());
+        assert!(feed.opening().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn live_track_survives_a_gap_at_a_key_frame() -> Result<()> {
         use crate::camera::audio::Anchor;
         let feed = Feed::default();
         let mut stream = Stream::new(feed.clone());
-        let format = Format::h264(
-            &[
-                0x67, 0x42, 0xc0, 0x0a, 0xa6, 0x9e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0x52, 0x10,
-            ],
-            &[0x68, 0xce, 0x3c, 0x80],
-        )?;
+        let format = fixture_format()?;
         let now = std::time::Instant::now();
         let stamp = |time| Anchor {
             time,
@@ -365,7 +538,7 @@ mod tests {
         for i in 0..10 {
             stream.audio.packet(stamp((40 + i) * 960), &[0xf8, 7])?;
         }
-        stream.reset();
+        stream.reset(None);
         stream.audio.video(stamp(72_000));
         for time in [72_000, 90_000] {
             stream.picture(
@@ -386,6 +559,34 @@ mod tests {
     }
 
     #[test]
+    fn waiting_viewers_can_drain_before_a_break_without_replaying_it_on_join() -> Result<()> {
+        let mut q = Queue::default();
+        let part = |byte, independent| Part {
+            sequence: 0,
+            end: 0,
+            independent,
+            codec: "avc1".to_owned(),
+            bytes: Bytes::from(vec![byte]),
+            sound: false,
+        };
+        q.push(part(1, true));
+        q.push(part(2, false));
+        q.sequence += 1;
+        assert_eq!(q.next(1).ok_or(Fault("missing"))?.bytes.as_ref(), [2]);
+        assert!(q.next(0).is_none());
+        assert!(q.opening(std::time::Instant::now()).is_none());
+        q.push(part(4, true));
+        q.push(part(5, false));
+        let opening = q
+            .opening(std::time::Instant::now())
+            .ok_or(Fault("missing"))?;
+        assert_eq!(opening.bytes.as_ref(), [4, 5]);
+        assert_eq!(q.next(1).ok_or(Fault("missing"))?.sequence, 2);
+        assert_eq!(q.next(2).ok_or(Fault("missing"))?.sequence, 4);
+        Ok(())
+    }
+
+    #[test]
     fn a_new_view_gets_a_recent_decodable_run_in_one_response() -> Result<()> {
         let mut q = Queue::default();
         for (i, sync) in [true, false, true, false, false, false]
@@ -394,6 +595,7 @@ mod tests {
         {
             q.push(Part {
                 sequence: 0,
+                end: 0,
                 independent: sync,
                 codec: "avc1".to_owned(),
                 sound: i == 5,
@@ -421,6 +623,7 @@ mod tests {
             feed.queue.send_modify(|q| {
                 q.push(Part {
                     sequence: 0,
+                    end: 0,
                     independent: flag,
                     codec: "avc1".to_owned(),
                     sound: false,

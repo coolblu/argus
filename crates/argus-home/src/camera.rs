@@ -27,7 +27,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{sleep, timeout};
 use url::Url;
 
@@ -153,6 +153,49 @@ fn duration(brand: &str, setting: &str, seconds: u64) -> Result<Option<Duration>
     }
 }
 
+enum Purpose {
+    Preview,
+    Capture {
+        ready: Arc<Notify>,
+        feed: Option<live::Feed>,
+    },
+}
+
+impl Purpose {
+    async fn begin(self) -> Option<live::Feed> {
+        match self {
+            Self::Preview => None,
+            Self::Capture { ready, feed } => {
+                ready.notified().await;
+                feed
+            }
+        }
+    }
+}
+
+async fn run_attempt<R: Future<Output = Result<()>>>(
+    read: impl FnOnce(Arc<Notify>) -> R,
+    finish: impl Future<Output = Result<()>>,
+    store: impl Future<Output = Result<Vec<library::Clip>>>,
+) -> Result<(Result<()>, Vec<library::Clip>)> {
+    let ready = Arc::new(Notify::new());
+    let source = read(ready.clone());
+    tokio::try_join!(async { Ok(source.await) }, async {
+        finish.await?;
+        ready.notify_one();
+        store.await
+    })
+}
+
+fn retry_after(error: Fault, ring: bool, previous: u64, progress: u64) -> Option<u64> {
+    match error.0 {
+        "stream" | "timeout" | "loss" => Some(retry_delay(previous, progress)),
+        "ring_ended" | "ring_unavailable" if ring => Some(retry_delay(previous, progress)),
+        "slow" if ring => Some(retry_delay(previous, 0)),
+        _ => None,
+    }
+}
+
 fn retry_delay(previous: u64, ring_ticks: u64) -> u64 {
     if ring_ticks >= 30 * 90_000 {
         0
@@ -204,7 +247,14 @@ async fn connect(
         .map_err(|e| stream_error(&e))
 }
 
+struct Blocked {
+    first: i64,
+    frames: u64,
+}
+
 struct Pending {
+    start: i64,
+    blocked: Option<Blocked>,
     interrupted: bool,
     began: Instant,
     movie: Movie,
@@ -214,6 +264,8 @@ struct Pending {
 
 #[derive(Default)]
 struct Group {
+    unsent: Option<Box<Pending>>,
+    blocked: Option<Blocked>,
     interrupted: bool,
     began: Option<Instant>,
     audio: audio::Audio,
@@ -224,6 +276,13 @@ struct Group {
 }
 
 impl Group {
+    async fn drain(self, tx: mpsc::Sender<Pending>) -> Result<()> {
+        if let Some(group) = self.unsent {
+            tx.send(*group).await.map_err(|_| INTERRUPTED)?;
+        }
+        Ok(())
+    }
+
     fn loss(&mut self) -> Fault {
         *self = Self {
             interrupted: true,
@@ -241,9 +300,9 @@ impl Group {
         tx: &mpsc::Sender<Pending>,
         boundary: Option<i64>,
         keep_ordered_prefix: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<i64>> {
         if self.frames.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut times = self.frames.iter().map(|f| f.time).collect::<Vec<_>>();
         times.sort_unstable();
@@ -296,22 +355,39 @@ impl Group {
             90_000,
             lengths,
         )?;
+        let cutoff = if gap.is_some() {
+            Some(
+                start
+                    .checked_add(i64::try_from(movie.duration())?)
+                    .ok_or(Fault("timing"))?,
+            )
+        } else {
+            None
+        };
         let used = self.audio.coverage.used;
         movie.sound = self.audio.take(start, movie.duration())?;
         self.bytes = 0;
         tx.try_send(Pending {
+            start,
+            blocked: self.blocked.take(),
             interrupted: std::mem::take(&mut self.interrupted),
             began: self.began.take().ok_or(INTERRUPTED)?,
             movie,
             source_audio: self.audio.coverage.used.saturating_sub(used),
             waiting: observe::start("queue_wait"),
         })
-        .map_err(|_| Fault("slow"))?;
+        .map_err(|error| match error {
+            mpsc::error::TrySendError::Full(group) => {
+                self.unsent = Some(Box::new(group));
+                Fault("slow")
+            }
+            mpsc::error::TrySendError::Closed(_) => INTERRUPTED,
+        })?;
         if gap.is_some() {
             self.audio.discontinuity();
             self.interrupted = true;
         }
-        Ok(gap.is_some())
+        Ok(cutoff)
     }
 
     fn enough(&self, boundary: i64) -> bool {
@@ -364,14 +440,16 @@ async fn receive(
     limit: Option<Duration>,
     mut stop: watch::Receiver<bool>,
     tx: mpsc::Sender<Pending>,
-    preview: bool,
-    feed: Option<live::Feed>,
+    purpose: Purpose,
 ) -> Result<()> {
     if raw.starts_with("ring:") {
-        return Box::pin(service.ring.receive(raw, limit, stop, tx, preview, feed)).await;
+        return Box::pin(service.ring.receive(raw, limit, stop, tx, purpose)).await;
     }
+    let preview = matches!(purpose, Purpose::Preview);
+    drop(purpose.begin().await);
     let (url, creds) = endpoint(raw, service.access.laboratory())?;
     let group = Arc::new(SessionGroup::default());
+    let mut pending = Group::default();
     let capture = async {
         let opening = observe::start("connect");
         let mut media = tokio::select! {
@@ -379,7 +457,6 @@ async fn receive(
             result=timeout(Duration::from_secs(14),connect(url,creds,group.clone()))=>opening.result(result.unwrap_or(Err(Fault("timeout"))))?,
         };
         let mut first = Some(observe::start("first_keyframe"));
-        let mut pending = Group::default();
         let timer = sleep(limit.unwrap_or(Duration::from_hours(24)));
         tokio::pin!(timer);
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(18);
@@ -419,7 +496,7 @@ async fn receive(
         pending.finish(&tx, None)
     };
     let result = capture.await;
-    drop(tx);
+    pending.drain(tx).await?;
     if !matches!(
         timeout(Duration::from_secs(3), group.await_teardown()).await,
         Ok(Ok(()))
@@ -439,8 +516,7 @@ pub(super) async fn sample(service: &Service, raw: &str) -> Result<(Movie, bool)
         Some(Duration::from_secs(18)),
         stop,
         tx,
-        true,
-        None,
+        Purpose::Preview,
     )
     .await
     {
@@ -486,8 +562,49 @@ pub(super) struct State {
     verify_us: u64,
 }
 
+#[derive(Default)]
+struct Continuity {
+    video_end: Option<i64>,
+    arrival_end: Option<Instant>,
+    gap_ticks: u64,
+    key_wait_ticks: u64,
+    blocked_frames: u64,
+    clock_reversals: u64,
+    retries: u64,
+    reconnections: u64,
+    reconnect: Duration,
+}
+
+impl Continuity {
+    fn retry(&mut self) {
+        self.retries += 1;
+        self.video_end = None;
+    }
+
+    fn group(&mut self, start: i64, ticks: u64, arrived: Instant, blocked: Option<Blocked>) {
+        if let Some(end) = self.video_end {
+            if start < end {
+                self.clock_reversals += 1;
+            } else {
+                self.gap_ticks = self.gap_ticks.saturating_add(start.abs_diff(end));
+                if let Some(wait) = blocked {
+                    self.blocked_frames += wait.frames;
+                    let ticks = start.abs_diff(wait.first.clamp(end, start));
+                    self.key_wait_ticks = self.key_wait_ticks.saturating_add(ticks);
+                }
+            }
+        } else if let Some(end) = self.arrival_end {
+            self.reconnections += 1;
+            self.reconnect += arrived.saturating_duration_since(end);
+        }
+        self.video_end = start.checked_add_unsigned(ticks);
+        self.arrival_end = arrived.checked_add(Duration::from_micros(ticks * 100 / 9));
+    }
+}
+
 struct Job {
     state: State,
+    continuity: Continuity,
     cancel: Option<watch::Sender<bool>>,
     recent: Option<Segment>,
     viewers: HashMap<u64, Instant>,
@@ -688,7 +805,16 @@ impl Jobs {
                     "viewers": job.viewers.len()
                 });
                 if let Some(feed) = &job.feed {
-                    let (sound, total) = feed.audio();
+                    let continuity = &job.continuity;
+                    row["video_gap_ms"] = (continuity.gap_ticks / 90).into();
+                    row["key_wait_ms"] = (continuity.key_wait_ticks / 90).into();
+                    row["blocked_frames"] = continuity.blocked_frames.into();
+                    row["clock_reversals"] = continuity.clock_reversals.into();
+                    row["retries"] = continuity.retries.into();
+                    row["reconnections"] = continuity.reconnections.into();
+                    row["reconnect_ms"] = observe::millis(continuity.reconnect).into();
+                    let (sound, total, video) = feed.coverage();
+                    row["ring_video"] = serde_json::json!(video);
                     row["live_audio_ms"] = (sound.used / 48).into();
                     row["live_fill_ms"] = (total.saturating_sub(sound.used) / 48).into();
                     row["audio_gap_ms"] = (sound.gap / 48).into();
@@ -830,6 +956,7 @@ impl Service {
                 recent: None,
                 viewers: viewer.into_iter().map(|v| (v, Instant::now())).collect(),
                 feed: live.then(live::Feed::default),
+                continuity: Continuity::default(),
                 save_from: None,
             },
         );
@@ -886,33 +1013,45 @@ impl Service {
     ) -> Result<()> {
         let mut backoff = 0;
         let mut last_recorded = 0;
-        loop {
+        let mut pending = Vec::new();
+        let result = loop {
             if *stop.borrow() {
-                return Ok(());
+                break Ok(());
             }
-            let result = self.attempt(id, raw, limit, stop.clone()).await;
-            let Err(e) = result else { return Ok(()) };
+            let (source, completed) = self.attempt(id, raw, limit, stop.clone(), pending).await?;
+            pending = completed;
+            let Err(e) = source else { break Ok(()) };
             if *stop.borrow() && matches!(e.0, "stream" | "timeout") {
-                return Ok(());
+                break Ok(());
             }
-            if limit.is_some()
-                || !(matches!(e.0, "stream" | "timeout" | "loss")
-                    || (raw.starts_with("ring:")
-                        && matches!(e.0, "ring_ended" | "ring_unavailable")))
-            {
-                return Err(e);
+            if limit.is_some() {
+                break Err(e);
+            }
+            let ring = raw.starts_with("ring:");
+            let progress = if ring {
+                let jobs = self.jobs.guard()?;
+                let recorded = jobs.get(&id).ok_or(INTERRUPTED)?.state.recorded;
+                let progress = recorded.saturating_sub(last_recorded);
+                last_recorded = recorded;
+                progress
+            } else {
+                0
+            };
+            let Some(delay) = retry_after(e, ring, backoff, progress) else {
+                break Err(e);
+            };
+            backoff = delay;
+            if backoff > 0 {
+                self.finish_clip(id, &mut pending).await?;
+            }
+            if *stop.borrow() {
+                break Ok(());
             }
             observe::incident("retry", e.0, Some(id));
             {
                 let mut jobs = self.jobs.guard()?;
                 let j = jobs.get_mut(&id).ok_or(INTERRUPTED)?;
-                let progress = if raw.starts_with("ring:") {
-                    j.state.recorded.saturating_sub(last_recorded)
-                } else {
-                    0
-                };
-                backoff = retry_delay(backoff, progress);
-                last_recorded = j.state.recorded;
+                j.continuity.retry();
                 j.state.phase = "retrying";
                 j.state.interruptions += 1;
                 j.state.error = Some(e.0);
@@ -921,11 +1060,15 @@ impl Service {
                     feed.interrupt();
                 }
             }
-            tokio::select! {
-                _=stop.changed()=>return Ok(()),
-                ()=sleep(Duration::from_secs(backoff))=>{},
+            if backoff > 0 {
+                tokio::select! {
+                    _=stop.changed()=>return Ok(()),
+                    ()=sleep(Duration::from_secs(backoff))=>{},
+                }
             }
-        }
+        };
+        self.finish_clip(id, &mut pending).await?;
+        result
     }
 
     async fn finish_clip(&self, id: i64, parts: &mut Vec<library::Clip>) -> Result<()> {
@@ -951,15 +1094,21 @@ impl Service {
         raw: &str,
         limit: Option<Duration>,
         stop: watch::Receiver<bool>,
-    ) -> Result<()> {
+        mut previous: Vec<library::Clip>,
+    ) -> Result<(Result<()>, Vec<library::Clip>)> {
         let (tx, mut rx) = mpsc::channel(3);
         let feed = self.jobs.guard()?.get(&id).ok_or(INTERRUPTED)?.feed.clone();
-        let read = receive(self, raw, limit, stop, tx, false, feed);
+        let read = |ready| {
+            let purpose = Purpose::Capture { ready, feed };
+            Box::pin(receive(self, raw, limit, stop, tx, purpose))
+        };
         let store = async {
             let mut parts = Vec::new();
             let mut profile = None;
             let (mut size, mut ticks) = (0, 0);
             while let Some(Pending {
+                start,
+                blocked,
                 interrupted,
                 movie,
                 source_audio,
@@ -1010,6 +1159,10 @@ impl Service {
                         "recording"
                     };
                 }
+                if job.state.live {
+                    job.continuity
+                        .group(start, movie.duration(), started, blocked);
+                }
                 job.state.interruptions += usize::from(interrupted);
                 job.state.groups += 1;
                 job.state.last_group_ms = Some(library::now());
@@ -1037,10 +1190,9 @@ impl Service {
                     poster: preview.poster,
                 });
             }
-            self.finish_clip(id, &mut parts).await
+            Ok(parts)
         };
-        let (result, ()) = tokio::try_join!(async { Ok(read.await) }, store)?;
-        result
+        run_attempt(read, self.finish_clip(id, &mut previous), store).await
     }
 
     pub(super) fn stop(&self, id: i64, expected: i64, viewer: Option<u64>) -> Result<()> {
@@ -1099,7 +1251,7 @@ impl Service {
 mod tests {
     use super::*;
 
-    fn shared_view() -> Job {
+    pub(super) fn shared_view() -> Job {
         Job {
             state: State {
                 session: 42,
@@ -1112,8 +1264,114 @@ mod tests {
             recent: None,
             viewers: HashMap::from([(10, Instant::now())]),
             feed: Some(live::Feed::default()),
+            continuity: Continuity::default(),
             save_from: None,
         }
+    }
+
+    #[tokio::test]
+    async fn slow_consolidation_cannot_overflow_the_next_capture() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(3);
+        let gate = tokio::sync::Notify::new();
+        let mut attempt = std::pin::pin!(run_attempt(
+            |ready| async move {
+                let purpose = Purpose::Capture { ready, feed: None };
+                assert!(purpose.begin().await.is_none());
+                for i in 0..4 {
+                    tx.try_send(i).map_err(|_| Fault("slow"))?;
+                    tokio::task::yield_now().await;
+                }
+                Ok(())
+            },
+            async {
+                gate.notified().await;
+                Ok(())
+            },
+            async {
+                let mut groups = Vec::new();
+                while let Some(group) = rx.recv().await {
+                    groups.push(group);
+                }
+                assert_eq!(groups, [0, 1, 2, 3]);
+                Ok(Vec::new())
+            },
+        ));
+        for _ in 0..6 {
+            assert!(futures::poll!(&mut attempt).is_pending());
+        }
+        gate.notify_one();
+        let (source, _) = attempt.await?;
+        source
+    }
+
+    #[tokio::test]
+    async fn reconnect_overlaps_consolidation_but_publication_waits() -> Result<()> {
+        use std::cell::Cell;
+        let connected = Cell::new(false);
+        let published = Cell::new(false);
+        let gate = tokio::sync::Notify::new();
+        let mut attempt = std::pin::pin!(run_attempt(
+            |_| async {
+                connected.set(true);
+                Err(Fault("ring_ended"))
+            },
+            async {
+                gate.notified().await;
+                Ok(())
+            },
+            async {
+                published.set(true);
+                Ok(Vec::new())
+            },
+        ));
+        assert!(futures::poll!(&mut attempt).is_pending());
+        assert!(connected.get());
+        assert!(!published.get());
+        gate.notify_one();
+        let (source, parts) = attempt.await?;
+        assert_eq!(source, Err(Fault("ring_ended")));
+        assert!(published.get() && parts.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_consolidation_cancels_reception_and_cannot_be_retried_as_a_stream_error() {
+        let published = std::cell::Cell::new(false);
+        let attempt = run_attempt(
+            |_| std::future::pending(),
+            async { Err(Fault("storage")) },
+            async {
+                published.set(true);
+                Ok(Vec::new())
+            },
+        );
+        assert!(matches!(attempt.await, Err(Fault("storage"))));
+        assert!(!published.get());
+    }
+
+    #[test]
+    fn diagnostics_separate_missing_video_from_reconnects_and_clock_resets() -> Result<()> {
+        let jobs = Jobs::default();
+        let mut job = shared_view();
+        let now = Instant::now();
+        let capture = &mut job.continuity;
+        capture.group(90_000, 18_000, now, None);
+        capture.group(108_000, 9_000, now + Duration::from_millis(400), None);
+        capture.group(130_500, 4500, now + Duration::from_millis(520), None);
+        capture.group(100, 9000, now + Duration::from_millis(700), None);
+        capture.retry();
+        capture.retry();
+        capture.group(900_000_000, 9000, now + Duration::from_millis(2450), None);
+        capture.group(900_009_000, 9000, now + Duration::from_millis(2700), None);
+        jobs.guard()?.insert(7, job);
+        let sessions = jobs.diagnostics().ok_or(STREAM)?;
+        let row = &sessions[0];
+        assert_eq!(row["video_gap_ms"], 150);
+        assert_eq!(row["reconnect_ms"], 1650);
+        assert_eq!(row["clock_reversals"], 1);
+        assert_eq!(row["retries"], 2);
+        assert_eq!(row["reconnections"], 1);
+        Ok(())
     }
 
     #[test]

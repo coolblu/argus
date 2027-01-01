@@ -7,6 +7,7 @@ mod vault;
 
 use super::{Fault, Result};
 use crate::access::Viewer;
+pub(super) use peer::VideoReport;
 use provider::{Api, Authorization, Devices, Grant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -447,11 +448,25 @@ impl Connection {
     }
 }
 
-use super::{Pending, STREAM, live, mpsc};
+use super::{Pending, Purpose, live, mpsc};
 use crate::observe;
 use frames::{Step, Video};
 use signal::Call;
 use tokio::time::{timeout, timeout_at};
+
+async fn admission(
+    purpose: Purpose,
+    stop: &mut watch::Receiver<bool>,
+    linked: &mut watch::Receiver<Status>,
+    until: tokio::time::Instant,
+) -> Result<Option<live::Feed>> {
+    tokio::select! {
+        biased;
+        _=linked.changed()=>Err(EXPIRED),
+        _=stop.wait_for(|value|*value)=>Err(super::INTERRUPTED),
+        result=timeout_at(until,purpose.begin())=>result.map_err(|_|Fault("slow")),
+    }
+}
 
 impl Connection {
     async fn open(
@@ -474,22 +489,34 @@ impl Connection {
         limit: Option<Duration>,
         mut stop: watch::Receiver<bool>,
         tx: mpsc::Sender<Pending>,
-        preview: bool,
-        feed: Option<live::Feed>,
+        purpose: Purpose,
     ) -> Result<()> {
+        let preview = matches!(purpose, Purpose::Preview);
+        let duplex = matches!(purpose, Purpose::Capture { feed: Some(_), .. });
         let meter = observe::start("connect");
-        let (call, mut linked) = tokio::select! {
+        let until = tokio::time::Instant::now() + Duration::from_secs(24);
+        let (mut call, mut linked) = tokio::select! {
             biased;
             _=stop.wait_for(|value|*value)=>return Ok(()),
-            result=timeout(Duration::from_secs(24),self.open(source,!preview,feed.is_some()))=>meter.result(result.unwrap_or(Err(Fault("timeout"))))?,
+            result=timeout_at(until,self.open(source,!preview,duplex))=>meter.result(result.unwrap_or(Err(Fault("timeout"))))?,
+        };
+        let feed = match admission(purpose, &mut stop, &mut linked, until).await {
+            Ok(feed) => feed,
+            Err(e) => {
+                let result = if e == super::INTERRUPTED {
+                    Ok(())
+                } else {
+                    Err(e)
+                };
+                return result.and(call.close().await);
+            }
         };
         let mut input = Input::new(call);
         let mut output = Output {
             tx,
             preview,
-            live: feed.clone().map(live::Stream::new),
+            video: Video::new(feed.clone()),
             feed,
-            video: Video::default(),
             first: Some(observe::start("first_keyframe")),
             deadline: tokio::time::Instant::now() + Duration::from_secs(18),
             tail: handoff::Tail::default(),
@@ -508,8 +535,9 @@ impl Connection {
         } else {
             Ok(())
         };
-        drop(output);
-        let closed = input.call.close().await;
+        let (drained, closed) =
+            tokio::join!(output.video.group.drain(output.tx), input.call.close());
+        drained?;
         let outcome = flush.and(result).and(closed);
         if !preview && limit.is_none() && outcome == Err(Fault("timing")) {
             observe::incident("ring_peer", "timing", None);
@@ -687,7 +715,6 @@ impl Input {
 struct Output {
     tx: mpsc::Sender<Pending>,
     preview: bool,
-    live: Option<live::Stream>,
     feed: Option<live::Feed>,
     video: Video,
     first: Option<observe::Watch>,
@@ -701,8 +728,8 @@ impl Output {
             && let Err(error) = self.video.group.audio.packet(packet.stamp, &packet.data)
         {
             observe::incident("ring_audio", error.0, None);
-        } else if let Some(output) = &mut self.live
-            && let Err(error) = output.audio.packet(packet.stamp, &packet.data)
+        } else if let Some(output) = &mut self.video.live
+            && let Err(error) = output.sound(packet.stamp, &packet.data)
         {
             observe::incident("live_audio", error.0, None);
         }
@@ -731,6 +758,9 @@ impl Output {
                 sample.packet
             };
             let previous = self.video.group.frames.last().map(|f| f.time);
+            if let Some(output) = &mut self.video.live {
+                output.video = input.call.peer.video;
+            }
             let step = self.video.process(&frame, self.preview, &self.tx);
             if !self.preview && matches!(step, Err(Fault("loss")) | Ok(Step::Recovered)) {
                 let code = if !frame.contiguous {
@@ -741,9 +771,6 @@ impl Output {
                     "clock_gap"
                 };
                 observe::incident("ring_peer", code, None);
-                if let Some(output) = &mut self.live {
-                    output.reset();
-                }
                 if step.is_err() {
                     input.call.peer.request_picture();
                     continue;
@@ -752,17 +779,6 @@ impl Output {
             match step? {
                 Step::Waiting => {}
                 Step::Frame | Step::Recovered => {
-                    if let Some(output) = &mut self.live {
-                        output.audio.video(frame.stamp);
-                        let group = &self.video.group;
-                        if let Err(error) = output.picture(
-                            group.frames.last().ok_or(STREAM)?,
-                            group.format.as_ref().ok_or(STREAM)?,
-                        ) {
-                            observe::incident("live_pack", error.0, None);
-                            output.reset();
-                        }
-                    }
                     if let Some(watch) = self.first.take() {
                         watch.end(None, 0);
                     }
@@ -777,6 +793,137 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn storage_admission_respects_cancellation_expiry_and_the_connect_deadline() {
+        use futures::FutureExt;
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let purpose = || Purpose::Capture {
+            ready: ready.clone(),
+            feed: Some(live::Feed::default()),
+        };
+        let (cancel, mut stop) = watch::channel(false);
+        let (account, mut linked) = watch::channel(Status {
+            revision: "one".to_owned(),
+            remembered: true,
+            phase: Phase::Ready,
+        });
+        let until = tokio::time::Instant::now() + Duration::from_secs(24);
+        assert!(
+            admission(purpose(), &mut stop, &mut linked, until)
+                .now_or_never()
+                .is_none()
+        );
+        assert!(cancel.send(true).is_ok());
+        assert!(matches!(
+            admission(purpose(), &mut stop, &mut linked, until).now_or_never(),
+            Some(Err(super::super::INTERRUPTED))
+        ));
+        assert!(cancel.send(false).is_ok());
+        account.send_modify(|s| s.phase = Phase::Expired);
+        assert!(matches!(
+            admission(purpose(), &mut stop, &mut linked, until).now_or_never(),
+            Some(Err(EXPIRED))
+        ));
+        let deadline = tokio::time::Instant::now();
+        assert!(matches!(
+            admission(purpose(), &mut stop, &mut linked, deadline).await,
+            Err(Fault("slow"))
+        ));
+        ready.notify_one();
+        assert!(matches!(
+            admission(purpose(), &mut stop, &mut linked, until).now_or_never(),
+            Some(Ok(Some(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn queue_saturation_backs_off_but_a_storage_error_still_stops() -> Result<()> {
+        use super::super::retry_after;
+        let mut video = Video::default();
+        let (tx, mut rx) = mpsc::channel(3);
+        for i in 0..=3 {
+            assert_eq!(
+                video.accept(frames::FIRST, 4500 * i, true, false, &tx)?,
+                Step::Frame
+            );
+        }
+        let busy = video
+            .accept(frames::FIRST, 18_000, true, false, &tx)
+            .err()
+            .ok_or(Fault("missing"))?;
+        assert_eq!(busy, Fault("slow"));
+        let mut drained = std::pin::pin!(video.group.drain(tx));
+        assert!(futures::poll!(&mut drained).is_pending());
+        for i in 0..3 {
+            let good = rx.try_recv().map_err(|_| Fault("missing"))?;
+            good.waiting.end(None, 0);
+            assert_eq!(good.start, i * 4500);
+        }
+        drained.await?;
+        let final_group = rx.try_recv().map_err(|_| Fault("lost_group"))?;
+        final_group.waiting.end(None, 0);
+        assert_eq!(final_group.start, 13_500);
+        assert_eq!(final_group.movie.lengths, [4500]);
+        assert!(rx.is_empty());
+        assert_eq!(retry_after(busy, true, 0, 60 * 90_000), Some(2));
+        assert_eq!(retry_after(busy, true, 2, 0), Some(4));
+        assert_eq!(retry_after(busy, false, 0, 0), None);
+        assert_eq!(retry_after(Fault("storage"), true, 0, 0), None);
+        assert_eq!(
+            retry_after(Fault("ring_ended"), true, 0, 60 * 90_000),
+            Some(0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_reference_is_distinct_from_the_later_frames_it_blocks() -> Result<()> {
+        use super::super::{Jobs, audio::Anchor, tests::shared_view};
+        let jobs = Jobs::default();
+        let mut job = shared_view();
+        let (tx, mut rx) = mpsc::channel(3);
+        let mut video = Video::default();
+        for i in [0, 1, 2, 4, 5, 6, 7, 8, 9, 10] {
+            let packet = peer::Packet {
+                data: if matches!(i, 0 | 8 | 10) {
+                    frames::FIRST
+                } else {
+                    &[0, 0, 0, 1, 0x41, 0xe1, 0x14, 0xa0]
+                }
+                .into(),
+                stamp: Anchor {
+                    time: i * 4500,
+                    arrived: Instant::now(),
+                    sender: None,
+                },
+                contiguous: i != 4,
+            };
+            let expected = match i {
+                4 => Err(Fault("loss")),
+                5..=7 => Ok(Step::Waiting),
+                _ => Ok(Step::Frame),
+            };
+            assert_eq!(video.process(&packet, false, &tx), expected);
+        }
+        for start in [0, 36_000] {
+            let group = rx.try_recv().map_err(|_| Fault("missing"))?;
+            group.waiting.end(None, 0);
+            assert_eq!(group.start, start);
+            job.continuity.group(
+                group.start,
+                group.movie.duration(),
+                group.began,
+                group.blocked,
+            );
+        }
+        jobs.guard()?.insert(1, job);
+        let sessions = jobs.diagnostics().ok_or(Fault("missing"))?;
+        assert_eq!(sessions[0]["video_gap_ms"], 250);
+        assert_eq!(sessions[0]["key_wait_ms"], 200);
+        assert_eq!(sessions[0]["blocked_frames"], 4);
+        Ok(())
+    }
 
     #[test]
     fn two_failed_replacements_leave_no_deadline_on_the_working_stream() {

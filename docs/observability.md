@@ -69,6 +69,34 @@ Check skipped slots even when the newest valid one is fresh.
    Only published groups count. Missing audio can leave both audio
    counters at zero. Compare durations and inspect interruptions and
    the actual saved sample tables before drawing conclusions.
+
+   To investigate a direct Ring session, compare these fields over the
+   same interval. A retry count alone cannot measure missing footage.
+
+   - `video_gap_ms` sums positive differences between the end of a verified
+     group and the start of the next on the same media clock. It includes
+     jumps in that clock. `clock_reversals` counts backwards boundaries.
+     Within those forward gaps, `blocked_frames` counts dependent pictures
+     received while waiting for a new key frame. `key_wait_ms` is the part
+     of `video_gap_ms` from the first such picture until usable video returns.
+     The rest of a gap can include a missing picture or a clock jump.
+     Neither counter measures network packet loss.
+   - `retries` counts attempts to recover. `reconnections` counts recoveries
+     with verified groups on both sides. `reconnect_ms` estimates the time
+     between those groups from their first packet arrivals and the previous
+     duration. It includes arrival jitter. These totals span the camera job,
+     exclude initial startup and leave unfinished outages unmeasured.
+   - `ring_video` describes the current WebRTC peer and resets on replacement.
+     `frames` counts frames delivered by WebRTC, including frames that may
+     still need a reference. `breaks` counts discontinuities reported by WebRTC.
+     `max_frame_packets` is the largest packet sequence span of a delivered
+     frame. `max_assembly_ms` measures the longest delay from its first packet
+     to delivery, including any reordering and retransmission wait.
+   - `rtx` indicates a retransmission payload mapping. The receiver samples
+     `packets`, retransmission requests (`nacks`), picture refresh requests
+     (`plis`), `jitter_ms` and round-trip time (`rtt_ms`) once per second.
+     Null means unavailable. Requests do not prove that a packet was repaired.
+     Counts and times can overlap. Check the saved files for actual coverage.
    A null list indicates a busy lock. An empty list means no active local
    jobs. `viewers` counts registered on-demand viewers. Watching a recording
    does not register a separate capture job. In the loopback lab, `linked_free` reports spare

@@ -351,12 +351,22 @@ def agent_reports(app):
                   verification_us=0, watch=True, viewers=1)
     live = dict(camera, audio_bytes=2400, live_audio_ms=300, live_fill_ms=100,
                 audio_gap_ms=60, audio_late_ms=40, audio_skew_ms=600)
-    for row in [camera, dict(camera, audio_bytes=2400), live]:
+    peer = dict(rtx=True, max_frame_packets=262, max_assembly_ms=192, frames=24, breaks=1,
+                packets=320, nacks=2, plis=1, jitter_ms=3, rtt_ms=60)
+    ring = dict(live, video_gap_ms=1400, key_wait_ms=1100, blocked_frames=22, clock_reversals=1,
+                retries=2, reconnections=1, reconnect_ms=1840, ring_video=peer)
+    early = dict(peer, packets=None, nacks=None, plis=None, jitter_ms=None, rtt_ms=None)
+    healthy = dict(ring, ring_video=early, video_gap_ms=0, key_wait_ms=0, blocked_frames=0)
+    for row in [camera, dict(camera, audio_bytes=2400), live, ring, healthy]:
         current = write({**sample, "pipeline": {**sample["pipeline"], "camera_sessions": [row]}})
         assert run(["--full"], 0)["report"]["pipeline"]["camera_sessions"] == [row]
         current.unlink()
     for invalid in [{"audio_bytes": "unpublished"}, {"audio_bytes": -1}, {"audio_samples": 1},
-                    {"live_fill_ms": 5}, {**live, "audio_late_ms": -1}]:
+                    {"live_fill_ms": 5}, {**live, "audio_late_ms": -1}, {"video_gap_ms": 0},
+                    dict(ring, retries=-1), dict(ring, ring_video=None), dict(ring, blocked_frames=-1),
+                    dict(ring, ring_video=dict(peer, rtx=1)), dict(ring, ring_video=dict(peer, breaks=-1)),
+                    dict(ring, ring_video=dict(peer, rtt_ms="unpublished")),
+                    dict(ring, ring_video=dict(peer, extra="unpublished"))]:
         row = {**camera, **invalid}
         bad = write({**sample, "pipeline": {**sample["pipeline"], "camera_sessions": [row]}})
         assert run(["--full"], 2)["error"] == "no_readable_snapshot"

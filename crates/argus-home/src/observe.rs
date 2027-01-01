@@ -21,7 +21,7 @@ const HISTORY: usize = 360;
 const MAX_RECORD: usize = 64 * 1024;
 const SCHEMA: &str = "argus.health.v1";
 
-fn millis(d: Duration) -> u64 {
+pub(crate) fn millis(d: Duration) -> u64 {
     d.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
