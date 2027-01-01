@@ -224,13 +224,16 @@ does not end the recording.
 - For **Until stopped**, Argus starts a replacement Ring call after nine
   minutes. It checks the overlapping video and, when present, audio against
   the current stream before switching. Only one call supplies the recording
-  and speaker at a time. A failed match keeps the working call and permits
-  one more attempt before expiry. Network loss, a camera restart or a
-  rejected renewal can leave gaps. After at least 30 seconds saved on a
-  direct Ring connection, Argus retries a dropped call immediately. Short or
-  unsuccessful attempts back off from two seconds to one minute. Review
-  interruptions and recorded coverage. This mode needs sustained internet access and can drain a
-  battery. Recording stops if storage fills or access is revoked.
+  and speaker at a time. If the first replacement is unavailable or does
+  not match, Argus tries again at nine minutes and 30 seconds. If both
+  attempts fail, it keeps receiving the working call until you stop it,
+  the source ends or the stream stalls. Ring can end the camera stream
+  across overlapping calls. Network loss and reconnects can leave gaps.
+  After at least 30 seconds saved on a direct Ring connection, Argus
+  retries a dropped call immediately. Short or unsuccessful attempts
+  back off from two seconds to one minute. Review interruptions and
+  recorded coverage. This mode needs sustained internet access and can
+  drain a battery. Recording stops if storage fills or access is revoked.
 - Four active camera sessions share two verification slots, a single
   import slot and bounded queues. A slow reader or a transport gap is
   reported. Complete verified groups can survive a disconnect. Compatible

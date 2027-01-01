@@ -538,15 +538,10 @@ impl Connection {
                 {
                     observe::incident("ring_retire", error.0, None);
                 }
-                let after = match attempt {
-                    0 => 540,
-                    1 => 570,
-                    _ => 598,
+                let Some(after) = renewal_delay(attempt) else {
+                    return std::future::pending().await;
                 };
-                tokio::time::sleep_until(start + Duration::from_secs(after)).await;
-                if attempt >= 2 {
-                    return Err(Fault("timeout"));
-                }
+                tokio::time::sleep_until(start + after).await;
                 let meter = observe::start("ring_prepare");
                 let prepare = async {
                     let (call, _linked) = self.open(source, true, true).await?;
@@ -569,9 +564,7 @@ impl Connection {
             };
             let mut next = match candidate {
                 Ok(input) => input,
-                Err(Fault("stream" | "timeout" | "ring_unavailable" | "busy" | "ring_ended"))
-                    if attempt < 2 =>
-                {
+                Err(Fault("stream" | "timeout" | "ring_unavailable" | "busy" | "ring_ended")) => {
                     attempt += 1;
                     continue;
                 }
@@ -591,6 +584,14 @@ impl Connection {
                 attempt += 1;
             }
         }
+    }
+}
+
+fn renewal_delay(attempt: u8) -> Option<Duration> {
+    match attempt {
+        0 => Some(Duration::from_secs(540)),
+        1 => Some(Duration::from_secs(570)),
+        _ => None,
     }
 }
 
@@ -776,6 +777,13 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_failed_replacements_leave_no_deadline_on_the_working_stream() {
+        assert_eq!(renewal_delay(0), Some(Duration::from_mins(9)));
+        assert_eq!(renewal_delay(1), Some(Duration::from_secs(9 * 60 + 30)));
+        assert_eq!(renewal_delay(2), None);
+    }
 
     fn sample_devices() -> Result<Vec<Choice>> {
         let devices=serde_json::from_value(json!({
