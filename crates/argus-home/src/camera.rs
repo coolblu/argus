@@ -35,6 +35,7 @@ const LINK: Fault = Fault("link");
 const STREAM: Fault = Fault("stream");
 const INTERRUPTED: Fault = Fault("interrupted");
 const ACTIVE: usize = 4;
+const EVENT_CLIP: u64 = 60;
 
 pub(super) fn name(value: &str) -> Result<&str> {
     let v = value.trim();
@@ -127,9 +128,35 @@ pub(super) fn validate(brand: &str, method: &str, source: &str, lab: bool) -> Re
 }
 
 pub(super) fn mode(brand: &str, method: &str, setting: &str) -> Result<()> {
-    match (brand, method, setting) {
-        (_, _, "") | ("eufy", "direct", "events" | "continuous") => Ok(()),
-        _ => Err(Fault("limit")),
+    let ok = match setting {
+        "" => true,
+        "events" => matches!(brand, "eufy" | "vivint" | "nest" | "ring" | "other"),
+        "continuous" => brand == "eufy" && method == "direct",
+        _ => false,
+    };
+    if ok { Ok(()) } else { Err(Fault("limit")) }
+}
+
+/// What an incoming event should do for a camera, decided from its arming
+/// mode and any capture already in progress. Kept pure so the decision can
+/// be exercised without a live stream.
+#[derive(Debug, PartialEq, Eq)]
+enum Armed {
+    Record(u64),
+    Busy,
+    Cooling,
+    Disarmed,
+}
+
+fn armed(mode: &str, active: bool, retry_after: u64, now: u64, seconds: u64) -> Armed {
+    if mode != "events" {
+        Armed::Disarmed
+    } else if active {
+        Armed::Busy
+    } else if retry_after > now {
+        Armed::Cooling
+    } else {
+        Armed::Record(seconds)
     }
 }
 
@@ -1397,6 +1424,37 @@ impl Service {
         Ok(parts)
     }
 
+    pub(super) fn trigger(
+        self: &Arc<Self>,
+        id: i64,
+        reason: &'static str,
+    ) -> Result<serde_json::Value> {
+        let (brand, _method, _source, setting) = self.library.source(id)?;
+        let (active, retry_after) = {
+            let jobs = self.jobs.guard()?;
+            jobs.get(&id)
+                .map_or((false, 0), |j| (j.cancel.is_some(), j.state.retry_after))
+        };
+        Ok(
+            match armed(&setting, active, retry_after, library::now(), EVENT_CLIP) {
+                Armed::Record(seconds) => {
+                    observe::incident("trigger", reason, Some(id));
+                    let state = self.start(id, seconds, false, None)?;
+                    serde_json::json!({"recorded": true, "event": reason, "brand": brand, "job": state})
+                }
+                Armed::Disarmed => {
+                    serde_json::json!({"recorded": false, "event": reason, "skip": "disarmed"})
+                }
+                Armed::Busy => {
+                    serde_json::json!({"recorded": false, "event": reason, "skip": "recording"})
+                }
+                Armed::Cooling => {
+                    serde_json::json!({"recorded": false, "event": reason, "skip": "debounce"})
+                }
+            },
+        )
+    }
+
     pub(super) fn stop(&self, id: i64, expected: i64, viewer: Option<u64>) -> Result<()> {
         let mut jobs = self.jobs.guard()?;
         let job = jobs
@@ -1469,6 +1527,21 @@ mod tests {
             continuity: Continuity::default(),
             save_from: None,
         }
+    }
+
+    #[test]
+    fn an_event_records_only_when_armed_idle_and_past_its_debounce() {
+        // Disarmed cameras never auto-record on an event.
+        assert_eq!(armed("", false, 0, 100, 60), Armed::Disarmed);
+        assert_eq!(armed("continuous", false, 0, 100, 60), Armed::Disarmed);
+        // Armed and idle: record a clip of the requested length.
+        assert_eq!(armed("events", false, 0, 100, 60), Armed::Record(60));
+        // Already capturing: the running clip covers this event.
+        assert_eq!(armed("events", true, 0, 100, 60), Armed::Busy);
+        // Within the post-clip debounce window: skip.
+        assert_eq!(armed("events", false, 150, 100, 60), Armed::Cooling);
+        // Debounce boundary is inclusive of "now": eligible again.
+        assert_eq!(armed("events", false, 100, 100, 60), Armed::Record(60));
     }
 
     #[test]
@@ -1812,6 +1885,10 @@ mod tests {
         assert!(mode("eufy", "direct", "continuous").is_ok());
         assert!(mode("eufy", "bridge", "continuous").is_err());
         assert!(mode("ring", "bridge", "continuous").is_err());
+        assert!(mode("ring", "ringLive", "events").is_ok());
+        assert!(mode("vivint", "direct", "events").is_ok());
+        assert!(mode("nest", "bridge", "events").is_ok());
+        assert!(mode("other", "direct", "events").is_ok());
         assert!(duration("ring", "continuous", 0).is_err());
     }
 }
