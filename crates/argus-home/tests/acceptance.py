@@ -1123,9 +1123,11 @@ def private_account_setup(app):
                 result = app.request("/api/" + brand, "POST", {"action": command, "revision": "test"}, 403)
                 assert json.loads(result) == refused
             config = {"brand": brand, "method": brand + "Live", "source": f"test/{brand}:unknown"}
-            result = app.request("/api/setup/preview", "POST", config, 403)
-            assert json.loads(result) == refused
-            app.request("/api/cameras", "POST", {**config, "name": "Fixture"}, 403)
+            # A eufy account only lists cameras, so it offers no video to refuse.
+            status, answer = (422, {"error": "link"}) if brand == "eufy" else (403, refused)
+            result = app.request("/api/setup/preview", "POST", config, status)
+            assert json.loads(result) == answer
+            app.request("/api/cameras", "POST", {**config, "name": "Fixture"}, status)
             app.request("/api/cameras", "POST", {**config, "name": "Fixture", "brand": "other"}, 422)
             assert app.home()["cameras"] == []
             assert not (app.root / (brand + "-access.v1.json")).exists()
