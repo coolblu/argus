@@ -172,7 +172,9 @@ export function playSequence(video,spans,first,offset,failed) {
       const r = await fetch(`/api/media/${clip.id}?replay=${at}`,{signal,credentials:"omit",cache:"no-store",redirect:"error"})
       const type = streamType(Source,r.headers.get("x-codec") || "")
       const skipped = Number(r.headers.get("x-start"))/90000
-      if (!r.ok || !r.body || !type || !(0<=skipped && skipped<=at/90000)) throw Error("unsupported")
+      const duration = Number(r.headers.get("x-duration"))
+      if (!r.ok || !r.body || !type || !(0<=skipped && skipped<=at/90000) ||
+          !Number.isSafeInteger(duration) || duration<=0) throw Error("unsupported")
       if (!buffer) {
         buffer = source.addSourceBuffer(type)
         seek = offset-skipped
@@ -199,7 +201,7 @@ export function playSequence(video,spans,first,offset,failed) {
           seek = 0
         }
       }
-      base += clip.duration/90000-skipped
+      base += duration/90000
     }
     if (source.readyState==="open") source.endOfStream()
   }

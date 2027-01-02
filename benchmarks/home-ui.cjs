@@ -1010,7 +1010,7 @@ test("A busy or oversized replay falls back to the original file, and changing t
     requests.push([id,stream])
     if(stream&&refusal)return r.fulfill({status:refusal})
     const codec=stream&&id===2&&requests.filter(([n])=>n===2).length===1?"avc1.42E01E":"avc1.42E01E,opus"
-    return r.fulfill({contentType:"video/mp4",body:sample.body,headers:{"x-codec":codec,"x-start":"0"}})
+    return r.fulfill({contentType:"video/mp4",body:sample.body,headers:{"x-codec":codec,"x-start":"0","x-duration":"90000"}})
   })
   await page.goto(origin+"/#recordings")
   await page.reload()
@@ -1055,7 +1055,7 @@ test("The day player keeps a single decoder across short recordings with rolling
     progress.push(id)
     if(id>1)await new Promise(done=>setTimeout(done,130))
     return r.fulfill({contentType:"video/mp4",body:sample.body,
-      headers:{"x-codec":"avc1.42E01E,opus","x-start":"0"}})
+      headers:{"x-codec":"avc1.42E01E,opus","x-start":"0","x-duration":id===1?"90225":"90000"}})
   })
   await page.goto(origin+"/#recordings")
   await page.reload()
@@ -1063,6 +1063,12 @@ test("The day player keeps a single decoder across short recordings with rolling
   await card.waitFor()
   await page.evaluate(()=>{
     window.events=[]
+    window.offsets=[]
+    const descriptor=Object.getOwnPropertyDescriptor(SourceBuffer.prototype,"timestampOffset")
+    Object.defineProperty(SourceBuffer.prototype,"timestampOffset",{...descriptor,set(value){
+      window.offsets.push(value)
+      descriptor.set.call(this,value)
+    }})
     for(const name of ["waiting","playing","loadstart","error"])document.addEventListener(name,e=>{
       if(e.target.id==="movie")window.events.push(name)
     },true)
@@ -1071,6 +1077,7 @@ test("The day player keeps a single decoder across short recordings with rolling
   await page.waitForFunction(()=>Number(document.querySelector("#timelineSeek")?.value)>3000,null,{timeout:8500})
   assert.deepEqual(plain,[])
   assert.deepEqual(progress.slice(0,4),[1,2,3,4])
+  assert.deepEqual(await page.evaluate(()=>window.offsets.slice(0,3)),[0,1.0025,2.0025])
   assert(progress.length<12)
   const trace=await page.evaluate(()=>window.events)
   assert.equal(trace.filter(n=>n==="loadstart").length,1)

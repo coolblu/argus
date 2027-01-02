@@ -1,6 +1,6 @@
 use crate::{
     fault::{Fault, Result},
-    media::sound::{self, Sound},
+    media::sound::{self, Sound, silence},
 };
 use axum::body::Bytes;
 use std::{
@@ -311,22 +311,6 @@ pub(super) fn quiet(length: u32) -> Result<Sound> {
     let mut sound = Sound::default();
     silence(&mut sound, at_rate(i64::from(length)).max(120))?;
     Ok(sound)
-}
-
-fn silence(sound: &mut Sound, gap: i64) -> Result<i64> {
-    let mut filled = 0;
-    for (ticks, bytes) in [
-        (960, &[0xf8u8, 0xff, 0xfe]),
-        (480, &[0xf0, 0xff, 0xfe]),
-        (240, &[0xe8, 0xff, 0xfe]),
-        (120, &[0xe0, 0xff, 0xfe]),
-    ] {
-        while gap - filled >= i64::from(ticks) {
-            sound.push(Bytes::from_static(bytes), ticks)?;
-            filled += i64::from(ticks);
-        }
-    }
-    Ok(filled)
 }
 
 #[cfg(test)]

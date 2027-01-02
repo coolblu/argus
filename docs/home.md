@@ -239,10 +239,13 @@ does not end the recording.
   The time between sessions is an estimate from the last saved group
   and the first group of the next session. It is shown separately from
   gaps on the same camera clock. Clock labels use the recorder's arrival
-  times. Seeking and playback use the original media durations.
+  times. Seeking and the timeline use the original media durations.
   Supported browsers read ahead across files using the same decoder. Argus
   remuxes verified groups in memory without re-encoding or writing a second
-  copy. Two replay readers can run at once. Other viewers, incompatible
+  copy. To join video and Opus tracks after a seek, playback holds the last
+  picture or supplies silence to the next shared 2.5 ms boundary. It keeps
+  every remaining sample. Saved files and coverage figures stay unchanged.
+  Two replay readers can run at once. Other viewers, incompatible
   browsers and large files can use ordinary playback with a brief pause
   between files.
   A direct Ring camera shows **Saving delayed** if no new group has

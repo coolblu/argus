@@ -91,11 +91,15 @@ struct Fragment {
 struct Replay {
     movie: crate::media::Movie,
     start: u32,
+    duration: u32,
     fragments: std::collections::VecDeque<Fragment>,
     _permit: tokio::sync::SemaphorePermit<'static>,
 }
 
 impl Replay {
+    const OPUS_STEP: u32 = 120;
+    const VIDEO_STEP: u32 = 225;
+
     fn new(
         movie: crate::media::Movie,
         at: u64,
@@ -137,10 +141,22 @@ impl Replay {
             }
             video = end;
         }
-        let start = base.ok_or(Fault("range"))?.0;
+        let (start, skip) = base.ok_or(Fault("range"))?;
+        let remaining = video - start;
+        let duration = if movie.sound.is_some() {
+            let blocks = remaining
+                .div_ceil(Self::VIDEO_STEP)
+                .max((audio - skip) / Self::OPUS_STEP);
+            blocks
+                .checked_mul(Self::VIDEO_STEP)
+                .ok_or(Fault("timing"))?
+        } else {
+            remaining
+        };
         Ok(Self {
             movie,
             start,
+            duration,
             fragments,
             _permit: permit,
         })
@@ -148,17 +164,30 @@ impl Replay {
 
     fn next(&mut self) -> Result<Vec<u8>> {
         let fragment = self.fragments.pop_front().ok_or(Fault("range"))?;
+        let last = self.fragments.is_empty();
+        let mut lengths = self.movie.lengths[fragment.frames.clone()].to_vec();
+        if last {
+            let remaining = u32::try_from(self.movie.duration())? - self.start;
+            *lengths.last_mut().ok_or(Fault("range"))? += self.duration - remaining;
+        }
         let mut part = crate::media::Movie::new(
             self.movie.format.clone(),
-            self.movie.frames[fragment.frames.clone()].to_vec(),
+            self.movie.frames[fragment.frames].to_vec(),
             self.movie.scale,
-            self.movie.lengths[fragment.frames].to_vec(),
+            lengths,
         )?;
         if let Some(sound) = &self.movie.sound {
-            part.sound = Some(crate::media::sound::Sound {
+            let mut track = crate::media::sound::Sound {
                 lengths: sound.lengths[fragment.packets.clone()].to_vec(),
                 packets: sound.packets[fragment.packets].to_vec(),
-            });
+            };
+            if last {
+                let missing = self.duration / Self::VIDEO_STEP * Self::OPUS_STEP
+                    - fragment.decode.1
+                    - track.ticks();
+                crate::media::sound::silence(&mut track, i64::from(missing))?;
+            }
+            part.sound = Some(track);
         }
         part.stream_at(fragment.decode)
     }
@@ -175,7 +204,8 @@ async fn replay(s: App, id: i64, at: u64) -> Result<Response> {
     let builder = Response::builder()
         .header(header::CONTENT_TYPE, "video/mp4")
         .header("x-codec", saved.movie.codecs())
-        .header("x-start", saved.start);
+        .header("x-start", saved.start)
+        .header("x-duration", saved.duration);
     let chunks = futures::stream::try_unfold(saved, |mut reader| async move {
         if reader.fragments.is_empty() {
             return Ok::<_, std::io::Error>(None);
@@ -301,6 +331,98 @@ mod tests {
         assert!(TEST.try_acquire().is_err());
         drop(replay);
         assert!(TEST.try_acquire().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_aligns_both_tracks_after_a_seek_without_replacing_source_packets() -> super::Result<()>
+    {
+        use crate::media::{Format, Frame, Movie, sound::Sound};
+        use axum::body::Bytes;
+        static TEST: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let format = Format::h264(
+            &[
+                0x67, 0x42, 0xc0, 0x0a, 0xa6, 0x9e, 0x84, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0x52, 0x10,
+            ],
+            &[0x68, 0xce, 0x3c, 0x80],
+        )?;
+        for (count, video, audio) in [
+            (181u8, 621_225, 331_320),
+            (183, 626_400, 334_080),
+            (0, 621_004, 0),
+        ] {
+            let frames = (0u8..218)
+                .map(|n| Frame {
+                    time: i64::from(n) * 4500 + if n >= 80 { 39 } else { 0 },
+                    key: n == 0 || n == 80,
+                    data: Bytes::from(vec![
+                        0,
+                        0,
+                        0,
+                        2,
+                        if n == 0 || n == 80 { 0x65 } else { 0x41 },
+                        n,
+                    ]),
+                })
+                .collect();
+            let mut lengths = vec![4500; 218];
+            lengths[79] += 39;
+            lengths[217] += 4;
+            let mut movie = Movie::new(format.clone(), frames, 90000, lengths)?;
+            if count != 0 {
+                let mut sound = Sound::default();
+                for n in 0..count {
+                    sound.push(Bytes::from(vec![0x18, 0xda, 0xff, n]), 2880)?;
+                }
+                movie.sound = Some(sound);
+            }
+            let mut replay = super::Replay::new(
+                movie,
+                370_000,
+                TEST.try_acquire().map_err(|_| super::Fault("busy"))?,
+            )?;
+            assert_eq!(replay.start, 360_039);
+            assert_eq!(replay.duration, video);
+            let bytes = replay.next()?;
+            assert!(replay.fragments.is_empty());
+            let ids = bytes
+                .windows(4)
+                .filter(|w| w[..3] == [0x18, 0xda, 0xff])
+                .map(|w| w[3])
+                .collect::<Vec<_>>();
+            assert_eq!(ids, (67..count).collect::<Vec<_>>());
+            let pictures = bytes
+                .windows(6)
+                .filter(|w| w[..4] == [0, 0, 0, 2] && matches!(w[4], 0x65 | 0x41))
+                .map(|w| w[5])
+                .collect::<Vec<_>>();
+            assert_eq!(pictures, (80..218).collect::<Vec<_>>());
+            let read = |at: usize| {
+                u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+            };
+            let runs = bytes
+                .windows(4)
+                .enumerate()
+                .filter(|(_, name)| *name == b"trun")
+                .map(|(at, _)| {
+                    let samples = read(at + 8) as usize;
+                    let size = read(at - 4) as usize;
+                    let flags = read(at + 4);
+                    assert_ne!(flags & 0x100, 0);
+                    let start =
+                        12 + 4 * usize::from(flags & 1 != 0) + 4 * usize::from(flags & 4 != 0);
+                    let stride = (size - 4 - start) / samples;
+                    (0..samples)
+                        .map(|i| read(at + start + i * stride))
+                        .sum::<u32>()
+                })
+                .collect::<Vec<_>>();
+            if count == 0 {
+                assert_eq!(runs, [video]);
+            } else {
+                assert_eq!(runs, [video, audio]);
+            }
+        }
         Ok(())
     }
 
