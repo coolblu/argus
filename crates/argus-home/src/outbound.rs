@@ -6,6 +6,8 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName},
 };
 
+pub(super) const USER_AGENT: &str = concat!("Argus-Home/", env!("CARGO_PKG_VERSION"), " (Linux)");
+
 pub(super) fn endpoint(address: SocketAddr) -> bool {
     let SocketAddr::V4(addr) = address else {
         return false;

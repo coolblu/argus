@@ -40,6 +40,7 @@ pub(super) struct Service {
     pub(super) library: Arc<Library>,
     pub(super) jobs: Jobs,
     pub(super) ring: camera::ring::Connection,
+    pub(super) vivint: Arc<camera::vivint::Connection>,
     pub(super) monitor: observe::Monitor,
     pub(super) alerts: crate::push::Alerts,
     reader: PathBuf,
@@ -71,6 +72,9 @@ impl Service {
     ) -> Result<&'s str> {
         if brand == "ring" && method == "ringLive" {
             return self.ring.selection(viewer, source);
+        }
+        if brand == "vivint" && method == "vivintLive" {
+            return self.vivint.selection(viewer, source);
         }
         camera::validate(brand, method, source, self.access.laboratory())?;
         Ok(source)
@@ -109,6 +113,7 @@ impl Service {
         Ok(Self {
             link: linked::Connection::new(root, &access),
             ring: camera::ring::Connection::new(root, access.laboratory()),
+            vivint: camera::vivint::Connection::new(root, access.laboratory()),
             library: Arc::new(
                 Library::open(root, access.laboratory()).map_err(|e| io::Error::other(e.0))?,
             ),
@@ -218,7 +223,7 @@ async fn guard(
                     || path.ends_with("/record")))
             || matches!(
                 path,
-                "/api/alerts" | "/api/ring" | "/api/setup/preview" | "/api/cameras"
+                "/api/alerts" | "/api/ring" | "/api/vivint" | "/api/setup/preview" | "/api/cameras"
             )))
         || (req.method() == axum::http::Method::PATCH && path.starts_with("/api/cameras/"));
     let Some(viewer) = s
@@ -238,6 +243,7 @@ async fn guard(
     let route = match req.uri().path() {
         "/api/home" => "home",
         "/api/ring" => "ring_setup",
+        "/api/vivint" => "vivint_setup",
         "/api/setup/preview" => "preview",
         "/api/setup/streams" => "bridge",
         "/api/setup/discover" => "discovery",
@@ -322,7 +328,7 @@ async fn overview(
 ) -> Result<Json<Value>> {
     let (cameras, storage, destination) = s.library.list()?;
     Ok(Json(
-        json!({"cameras":cameras,"ring":s.ring.overview(viewer),"storage":storage,"destination":destination,"storage_task":s.storage_task()?,"drive_setup":s.library.drive_setup(viewer),"jobs":s.jobs.states()?,"now":library::now(),"lab":s.access.laboratory(),"linked":s.link.present(),"all_serve_users":s.access.allow_all_serve_users}),
+        json!({"cameras":cameras,"ring":s.ring.overview(viewer),"vivint":s.vivint.overview(viewer),"storage":storage,"destination":destination,"storage_task":s.storage_task()?,"drive_setup":s.library.drive_setup(viewer),"jobs":s.jobs.states()?,"now":library::now(),"lab":s.access.laboratory(),"linked":s.link.present(),"all_serve_users":s.access.allow_all_serve_users}),
     ))
 }
 
@@ -387,6 +393,17 @@ async fn ring(
         return Err(Fault("ring_owner"));
     }
     Ok(Json(s.ring.manage(viewer, parse(&body)?).await?))
+}
+
+async fn vivint(
+    State(s): State<App>,
+    Extension(viewer): Extension<Viewer>,
+    body: Bytes,
+) -> Result<Json<Value>> {
+    if viewer != Viewer::Owner || s.access.laboratory() {
+        return Err(Fault("vivint_owner"));
+    }
+    Ok(Json(s.vivint.manage(viewer, parse(&body)?).await?))
 }
 
 async fn add(
@@ -798,6 +815,10 @@ pub(super) fn routes(service: App) -> Router {
             post(notifications::control).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/ring", post(ring).layer(DefaultBodyLimit::max(8192)))
+        .route(
+            "/api/vivint",
+            post(vivint).layer(DefaultBodyLimit::max(8192)),
+        )
         .route("/api/connections", get(linked::list))
         .route(
             "/api/connections/view",

@@ -9,7 +9,6 @@ use std::time::Duration;
 use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
 
-pub(super) const USER_AGENT: &str = concat!("Argus-Home/", env!("CARGO_PKG_VERSION"), " (Linux)");
 const OAUTH: &str = "oauth.ring.com";
 const API: &str = "api.ring.com";
 const SIGNAL: &str = "prd-api-us.prd.rings.solutions";
@@ -17,7 +16,7 @@ const CLIENT: &str = "ring_official_android";
 const MAX: usize = 2 * 1024 * 1024;
 const SLOW: Duration = Duration::from_secs(1);
 
-pub(super) use crate::outbound::Channel;
+pub(super) use crate::outbound::{Channel, USER_AGENT};
 
 pub(super) async fn tls(host: &'static str, choice: usize) -> Result<Channel> {
     crate::outbound::tls(host, choice).await.ok_or(UNAVAILABLE)
