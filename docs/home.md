@@ -45,7 +45,7 @@ an RTSP feed exists. The brand guides offer these options.
 | Device | First check |
 | --- | --- |
 | eufy | Check the label and lens. On a supported model use [NAS (RTSP)](https://service.eufy.com/article-description/Device-NAS-RTSP-Configuration-Guide) only if already published. T8170 / `SoloCam S340` has a separate bridge path. Solar power alone cannot establish continuous operation. |
-| Vivint | Choose a camera, Smart Hub, door or window, glass break or motion sensor. Keep monitoring and panel settings intact. An IP address cannot establish video access or playback rights. |
+| Vivint | Try the [optional Vivint connection](#connect-vivint) for cameras. Smart Hub and sensor entries are details only. Keep monitoring and panel settings intact. An IP address cannot establish video access or playback rights. |
 | Google Nest | Confirm Google Home shows a current picture, and check power. An existing bridge must renew [Google’s stream sessions](https://developers.google.com/nest/device-access/traits/device/camera-live-stream). |
 | Ring | Try the [optional Ring connection](#connect-ring) for Live View. Check live video independently of saved events. With [ring-mqtt](https://github.com/tsightler/ring-mqtt/wiki/Video-Streaming), use `_live`. The `_event` feed plays an earlier recording. |
 
@@ -122,6 +122,38 @@ Center. When the recorder is idle, a Linux administrator can stop Home,
 move only its own regular, single-link access file into a private
 quarantine outside the data directory, then restart Home and reconnect.
 Leave unexpected ownership or links for an administrator to investigate.
+
+### Connect Vivint
+
+On a private HTTPS recorder, the owner can open **Cameras → Vivint →
+Connect Vivint**. Sign in, enter the verification code if Vivint asks for
+one, then choose a camera by the name it has in the Vivint app. Check the
+preview before saving. Everyone with Argus access can then watch and
+record that camera.
+
+This experimental community connection follows the public
+[vivintpy client](https://github.com/natekspencer/vivintpy/tree/8fd29929e25597a6ed4778577c681c249efb4ca4).
+Vivint can change or decline it. Tests use synthetic replies. No Vivint
+camera, firmware or panel has been certified.
+
+Argus asks Vivint which cameras exist and where their video is, then opens
+RTSP inside the home network. It tries the camera itself when Vivint
+reports direct access, then the stream the Smart Hub shares. Both need the
+recorder to reach that private address. A camera that Vivint offers only
+through its cloud is declined. RTSP on the home network is not encrypted.
+
+Apart from signing in, the connection only reads. It has no code to arm,
+disarm, provision or change a panel, sensor or camera. The access Vivint
+grants is broader than that, so protect it like a house key. Vivint
+passwords are never saved. Without **Stay connected**, restart requires
+sign-in again. With it, renewable access is stored in
+`data/vivint-access.v1.json` with mode `0600` and the same limits as the
+Ring file above. Camera addresses and their passwords stay in memory.
+
+Once a camera has been found, recording continues at its last address if
+Vivint is unreachable or the sign-in expires. After Argus restarts it needs
+Vivint again to find the camera. **Vivint → Disconnect Vivint** stops linked
+video and removes the saved access. Previous clips remain.
 
 ### Already have a bridge?
 

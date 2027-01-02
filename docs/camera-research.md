@@ -14,7 +14,7 @@ that sends motion alerts may expose neither a live stream nor a recording.
 | Source | What Argus can do | What to check |
 | --- | --- | --- |
 | [IP camera](#standards-based-ip-cameras) | Accept MPEG-TS, complete H.264 or HEVC pictures, or ordered H.264 RTP from a local producer. | Codec, timestamps, keyframes and stream access. |
-| [Vivint](#vivint) | The experimental RTSP reader can select a direct endpoint from a supported camera record. | Direct access, panel permissions and concurrent recording. |
+| [Vivint](#vivint) | The [account connection](home.md#connect-vivint) lists cameras and selects a direct or panel RTSP address. The experimental RTSP reader accepts a supported camera record. | Direct access, panel permissions and concurrent recording. |
 | [eufy](#eufy) | The experimental reader can open a short session on a supported, already published endpoint. | Camera or station ownership, power use and clip availability. |
 | [Ring](#ring) | Home also accepts clips and bridged feeds. Native Ring setup requests video on demand. | Account eligibility, webhook delivery, WebRTC sessions and clip rights. |
 | [Google Nest](#google-nest) | Home accepts clips and bridged feeds. The optional connector supports requesting the Nest WebRTC data channel. | Device Access, stream traits, Pub/Sub events and session expiry. |

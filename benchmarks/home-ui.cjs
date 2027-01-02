@@ -19,7 +19,7 @@ test.before(async () => {
 test.afterEach(async () => { await Promise.all(browser.contexts().map(context => context.close())) })
 test.after(async () => { await browser?.close() })
 
-async function open(errors, init, ring = null) {
+async function open(errors, init, ring = null, vivint = null) {
   const page = await browser.newPage({
     viewport: { width: 360, height: 800 }, colorScheme: "light", locale: "en-US",
     reducedMotion: "reduce", serviceWorkers: "block", isMobile: true, hasTouch: true,
@@ -34,7 +34,7 @@ async function open(errors, init, ring = null) {
     if (url.origin === origin && request.method() === "GET") {
       if (name === "/") return route.fulfill({ contentType: "text/html", body: pageHtml })
       if (name === "/api/home") return route.fulfill({ json: {
-        ring, cameras: [], jobs: {}, storage: { state: "paused" }, destination: { choices: 0 },
+        ring, vivint, cameras: [], jobs: {}, storage: { state: "paused" }, destination: { choices: 0 },
       } })
       if (name.startsWith("/api/clips/")) {
         return route.fulfill({ json: { clips: [], more: false } })
@@ -223,6 +223,70 @@ test("Only a selected, previewed Ring camera is added to the household", async (
   await dialog.getByRole("button",{name:"Disconnect",exact:true}).click()
   await dialog.getByRole("button",{name:/Connect Ring/}).waitFor()
   assert.equal(actions.at(-1),"disconnect")
+  assert.deepEqual(errors,[])
+})
+
+test("A Vivint camera is chosen by its household name after a texted code", async () => {
+  const errors = []
+  const vivint = { phase: "off", revision: "start", remembered: false }
+  const page = await open(errors, null, null, vivint)
+  const dialog = page.getByRole("dialog")
+  const marker = require("node:crypto").randomUUID()
+  const cameras = [{name:"Driveway",source:"vivint:a"},{name:"Side yard",source:"vivint:b"}]
+  const logins = []
+  let refused = false
+  let added
+  await page.route(origin + "/api/vivint", route => {
+    const data = route.request().postDataJSON()
+    if (data.revision !== vivint.revision) errors.push("Wrong revision")
+    if (data.action !== "connect") errors.push("Unexpected account change")
+    logins.push(data.login)
+    if (!data.login.code) {
+      vivint.revision = "second"
+      return route.fulfill({ json: { verify:true, revision:vivint.revision } })
+    }
+    if (!refused) {
+      refused = true
+      return route.fulfill({ status:422, json:{ error:"vivint_login" } })
+    }
+    Object.assign(vivint,{phase:"ready",revision:"shown",remembered:true})
+    return route.fulfill({ json: { status:vivint, cameras } })
+  })
+  await page.route(origin + "/api/setup/preview", route => {
+    const data = route.request().postDataJSON()
+    if (data.brand !== "vivint" || data.method !== "vivintLive" || data.source !== "shown/vivint:b") errors.push("Wrong camera preview")
+    return route.fulfill({
+      body:fs.readFileSync(path.join(web,"icon.svg")),contentType:"image/svg+xml",
+      headers:{"x-width":"1920","x-height":"1080","x-codec":"h264","x-frames":"15","x-duration":"90000"},
+    })
+  })
+  await page.route(origin + "/api/cameras", route => {
+    added = route.request().postDataJSON()
+    return route.fulfill({json:{id:1}})
+  })
+  await page.getByRole("button",{name:"Vivint",exact:true}).click()
+  await dialog.getByText(/alarm stays as it is/).waitFor()
+  await dialog.getByRole("button",{name:/Connect Vivint/}).click()
+  await dialog.getByLabel("Vivint email").fill("camera@example.invalid")
+  await dialog.getByLabel("Vivint password").fill(marker)
+  await dialog.getByLabel("Stay connected",{exact:true}).check()
+  await dialog.getByRole("button",{name:"Sign in",exact:true}).click()
+  const code = dialog.getByLabel("Verification code")
+  await code.fill("111111")
+  await dialog.getByRole("button",{name:"Verify",exact:true}).click()
+  await dialog.getByText(/couldn’t verify/).waitFor()
+  await code.fill("222222")
+  await dialog.getByRole("button",{name:"Verify",exact:true}).click()
+  await dialog.getByRole("button",{name:/Side yard/}).click()
+  await dialog.locator("#confirm").waitFor()
+  assert.equal(await dialog.locator("#name").inputValue(),"Side yard")
+  await dialog.locator("#confirm button").click()
+  await dialog.waitFor({state:"hidden"})
+  assert.deepEqual(added,{name:"Side yard",brand:"vivint",method:"vivintLive",source:"shown/vivint:b",mode:"",device:null})
+  assert.deepEqual(logins.map(l => l.code),["","111111","222222"])
+  assert(logins.every(l => l.password === marker && l.remember))
+  const local = await page.evaluate(() => JSON.stringify([location.href,localStorage,sessionStorage,document.body.innerHTML]))
+  assert.equal(local.includes(marker) || local.includes("camera@example.invalid"),false)
   assert.deepEqual(errors,[])
 })
 

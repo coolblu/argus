@@ -1114,19 +1114,21 @@ def integrity(app):
                 app.check(clip)
 
 
-def private_ring_setup(app):
+def private_account_setup(app):
     with app.serve():
-        assert app.home()["ring"] is None
-        for command in ["connect", "cameras", "disconnect"]:
-            result = app.request("/api/ring", "POST", {"action": command, "revision": "test"}, 403)
-            assert json.loads(result) == {"error": "ring_owner"}
-        config = {"brand": "ring", "method": "ringLive", "source": "test/ring:unknown"}
-        result = app.request("/api/setup/preview", "POST", config, 403)
-        assert json.loads(result) == {"error": "ring_owner"}
-        app.request("/api/cameras", "POST", {**config, "name": "Fixture"}, 403)
-        app.request("/api/cameras", "POST", {**config, "name": "Fixture", "brand": "other"}, 422)
-        assert app.home()["cameras"] == []
-        assert not (app.root / "ring-access.v1.json").exists()
+        for brand in ["ring", "vivint"]:
+            refused = {"error": brand + "_owner"}
+            assert app.home()[brand] is None
+            for command in ["connect", "cameras", "disconnect"]:
+                result = app.request("/api/" + brand, "POST", {"action": command, "revision": "test"}, 403)
+                assert json.loads(result) == refused
+            config = {"brand": brand, "method": brand + "Live", "source": f"test/{brand}:unknown"}
+            result = app.request("/api/setup/preview", "POST", config, 403)
+            assert json.loads(result) == refused
+            app.request("/api/cameras", "POST", {**config, "name": "Fixture"}, 403)
+            app.request("/api/cameras", "POST", {**config, "name": "Fixture", "brand": "other"}, 422)
+            assert app.home()["cameras"] == []
+            assert not (app.root / (brand + "-access.v1.json")).exists()
 
 
 def onboarding(app):
@@ -1368,7 +1370,7 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--extended", action="store_true", help="run the full GitHub-hosted comparison suite")
     args = parser.parse_args()
-    cases = [private_socket, install, private_ring_setup, onboarding, watch, parallel, short_test, interruption,
+    cases = [private_socket, install, private_account_setup, onboarding, watch, parallel, short_test, interruption,
              family_views, local_motion, inventory, agent_reports, linked_devices, connector_sharing,
              discovery_policy, recording_locations, storage_recommendations, storage_upgrade, storage_guard, storage_registration, pending_elsewhere,
              drive_rules, drive_setup, drive_startup, drive_shutdown, drive_recordings, drive_wrong_device, drive_format, drive_household,

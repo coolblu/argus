@@ -396,8 +396,9 @@ def drive_startup(app):
                         while time.monotonic() < deadline:
                             for path in (app.root / "diagnostics").glob("*.json"):
                                 report = json.loads(path.read_bytes())
-                                if (report["started_ms"] == started
-                                        and report["pipeline"]["storage"]["state"] == state):
+                                # Storage is null while another request holds the catalog.
+                                storage = report["pipeline"]["storage"]
+                                if report["started_ms"] == started and storage and storage["state"] == state:
                                     return
                             time.sleep(0.02)
                         raise AssertionError(f"agent report did not reach {state} during restore")

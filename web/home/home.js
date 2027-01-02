@@ -187,7 +187,7 @@ async function request(url, body, method = body === undefined ? "GET" : "POST", 
   if (r.status === 403) {
     if (r.headers.get("content-type")?.includes("application/json")) {
       const problem = await r.json()
-      if (problem.error === "drive_owner" || problem.error === "ring_owner") throw Error(problem.error)
+      if (["drive_owner", "ring_owner", "vivint_owner"].includes(problem.error)) throw Error(problem.error)
     }
     throw expired()
   }
@@ -1102,7 +1102,7 @@ function probe(brand, method, source, current, back, selectedName, mode = "", pl
       const width = Number(r.headers.get("x-width"))
       const height = Number(r.headers.get("x-height"))
       const codec = r.headers.get("x-codec") === "hevc" ? "HEVC" : "H.264"
-      const description = method === "ringLive" ? t.confirmRing : method === "bridge" ? t.confirmHintBridge : t.confirmHint
+      const description = ["ringLive", "vivintLive"].includes(method) ? t.confirmRing : method === "bridge" ? t.confirmHintBridge : t.confirmHint
       const name = current?.name || plan?.profile.name || selectedName || suggestion(brand)
       dialog(t.confirmCamera, `<div class="screen">
         <video id="sample" playsinline muted loop autoplay controls hidden></video>
@@ -2186,7 +2186,7 @@ const actions = {
   manage,
   edit: id => {
     const current = camera(id)
-    if (current.brand === "ring" && home.ring) return toolsForDevice("ringSettings",current)
+    if (["ring", "vivint"].includes(current.brand) && home[current.brand]) return toolsForDevice("accountSettings",current)
     setup(current.brand,current)
   },
   remove: id => confirmation(t.remove, t.removeConfirm, camera(id).name, endpoint(id), () => manage(id)),
@@ -2243,9 +2243,9 @@ function openLink() {
   const m = location.hash.match(/^#add\/(eufy|vivint|nest|ring|other)(?:\/([A-Za-z]{1,12}))?$/)
   if (!m) return false
   history.replaceState(null, "", "#cameras")
-  if (m[1] === "ring" && !m[2] && home.ring) {
+  if (["ring", "vivint"].includes(m[1]) && !m[2] && home[m[1]]) {
     remember()
-    toolsForDevice("connect","ring")
+    toolsForDevice("connect",m[1])
     return true
   }
   remember([m[1], ...stepPath(m[2])])
