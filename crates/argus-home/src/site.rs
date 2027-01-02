@@ -215,6 +215,7 @@ async fn guard(
             || (path.starts_with("/api/cameras/")
                 && (path.ends_with("/start")
                     || path.ends_with("/stop")
+                    || path.ends_with("/trigger")
                     || path.ends_with("/record")))
             || matches!(
                 path,
@@ -252,6 +253,7 @@ async fn guard(
         p if p.starts_with("/api/poster/") => "poster",
         p if p.starts_with("/api/clips/") => "catalog",
         p if p.starts_with("/api/admin/") => "admin",
+        p if p.ends_with("/trigger") => "trigger",
         p if p.ends_with("/view") => "live_wait",
         p if p.ends_with("/talk") => "talk",
         p if p.starts_with("/api/") => "control",
@@ -435,6 +437,10 @@ async fn change(
 async fn remove(State(s): State<App>, Id(id): Id<i64>) -> Result<StatusCode> {
     s.jobs.idle(id, || s.library.remove(id))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn trigger(State(s): State<App>, Id(id): Id<i64>) -> Result<Response> {
+    Ok(Json(s.trigger(id, "manual")?).into_response())
 }
 
 async fn start(
@@ -829,6 +835,7 @@ pub(super) fn routes(service: App) -> Router {
             post(talk).layer(DefaultBodyLimit::max(14_336)),
         )
         .route("/api/cameras/{id}/record", post(save_view))
+        .route("/api/cameras/{id}/trigger", post(trigger))
         .route("/api/cameras/{id}/import", post(upload))
         .route("/api/cameras/{id}/image", get(image))
         .route("/api/cameras/{id}/live/{after}", get(recent))

@@ -174,6 +174,7 @@ Check skipped slots even when the newest valid one is fresh.
 | Signal | What to distinguish |
 | --- | --- |
 | `connect`, `first_keyframe`, `capture` or `retry` | Transport establishment, waiting for a decodable group, gaps and reconnects. A frozen or cached preview is not proof of current video. |
+| `trigger` | An event asked an armed camera to record. `code` names the source, such as `manual` or another camera reporting motion. A clip starts only when the camera is set to record on events, is idle, and is past its debounce; otherwise the event is skipped. A trigger cannot establish that the upstream event was timely or complete. |
 | `ring_peer` with `loss`, `clock_gap` or `clock_order` | WebRTC marked a discontinuity, a group had an outlying forward interval, or two pictures had conflicting or reversed times. Check published coverage on both sides. A gap can be identified when the next independent picture closes the group. An identical adjacent replay is skipped without an incident. |
 | `ring_peer` with `timing` | A continuous Ring call supplied unusable media timing. Argus keeps verified groups and retries the input. A storage or verification error can still stop recording. |
 | `ring_refresh` | `initial_key` means the first incoming video could not start playback and Argus requested a keyframe. During a stall, `waiting_for_key` means new video reached the peer, `audio_only` means only audio advanced, and `no_media` means neither advanced since the last check. These counters cannot localize upstream loss. |
