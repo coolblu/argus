@@ -71,8 +71,12 @@ Check skipped slots even when the newest valid one is fresh.
    for sound can be held until the next part or the 220 ms deadline from
    the boundary picture's arrival. Argus checks that deadline as input
    advances. It holds at most one part and never waits on it to save a
-   recording. A late packet may still play, so compare the change in
-   inserted silence with the change in source audio on both paths.
+   recording. On a repeating keyframe interval, Live View can
+   send complete pictures before the next keyframe arrives. This requires
+   sound for both parts. The previous group length guides delivery only.
+   Actual picture timestamps determine duration and the recording path
+   stays independent. Compare inserted silence and source audio on both
+   paths.
 
    For saved media, the camera job in
    `/api/home` reports

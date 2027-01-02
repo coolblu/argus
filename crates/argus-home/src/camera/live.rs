@@ -217,6 +217,9 @@ struct Batch {
 
 pub(super) struct Stream {
     pending: Option<(std::time::Instant, Batch)>,
+    group_len: u32,
+    previous_group_len: u32,
+    part_start: Option<i64>,
     feed: Feed,
     pub(super) audio: Audio,
     pub(super) video: super::ring::VideoReport,
@@ -231,6 +234,9 @@ impl Stream {
         Self {
             feed,
             pending: None,
+            group_len: 0,
+            previous_group_len: 0,
+            part_start: None,
             audio: Audio::default(),
             video: super::ring::VideoReport::default(),
             frames: Vec::new(),
@@ -256,6 +262,9 @@ impl Stream {
             }
         }
         self.frames.clear();
+        self.group_len = 0;
+        self.previous_group_len = 0;
+        self.part_start = None;
         self.decode = (0, 0);
         self.format = None;
         self.audio.discontinuity();
@@ -293,20 +302,53 @@ impl Stream {
     pub(super) fn sound(&mut self, stamp: super::audio::Anchor, data: &[u8]) -> Result<()> {
         self.audio.packet(stamp, data)?;
         self.advance(stamp.arrived);
-        if let [first, .., last] = self.frames.as_slice()
-            && last.time.saturating_sub(first.time) >= PART_TICKS / 2
-            && self.audio.covers(last.time.saturating_add(PART_TICKS))
-        {
-            let cut = first.time.saturating_add(PART_TICKS / 2);
-            let index = self.frames.partition_point(|frame| frame.time < cut);
-            if self.frames.len() - index >= 2 {
-                let rest = self.frames.split_off(index);
-                if let Err(error) = self.emit(rest[0].time, None) {
-                    crate::observe::incident("live_pack", error.0, None);
-                    self.reset(None);
-                } else {
-                    self.frames = rest;
-                }
+        if let Err(error) = self.release_ready(true) {
+            crate::observe::incident("live_pack", error.0, None);
+            self.reset(None);
+        }
+        Ok(())
+    }
+
+    fn release_ready(&mut self, from_audio: bool) -> Result<()> {
+        let [first, .., last] = self.frames.as_slice() else {
+            return Ok(());
+        };
+        let expected = self.group_len == self.previous_group_len;
+        if !from_audio && !expected {
+            return Ok(());
+        }
+        let ahead = self.audio.covers(last.time.saturating_add(PART_TICKS));
+        if self.part_start.is_some() {
+            if ahead && from_audio {
+                self.part_start = None;
+            }
+            return Ok(());
+        }
+        if last.time.saturating_sub(first.time) < PART_TICKS / 2 {
+            return Ok(());
+        }
+        let cut = first.time.saturating_add(PART_TICKS / 2);
+        let index = self.frames.partition_point(|frame| frame.time < cut);
+        if self.frames.len() - index < 2 {
+            return Ok(());
+        }
+        let ready = if ahead {
+            from_audio
+        } else {
+            expected
+                && self.pending.is_none()
+                && self.audio.covers(last.time)
+                && self
+                    .audio
+                    .spans(first.time, self.frames[index].time, last.time)
+        };
+        if ready {
+            let start = first.time;
+            let rest = self.frames.split_off(index);
+            self.emit(rest[0].time, None)?;
+            self.frames = rest;
+            if !ahead {
+                self.part_start = Some(start);
             }
         }
         Ok(())
@@ -319,15 +361,26 @@ impl Stream {
         arrived: std::time::Instant,
     ) -> Result<()> {
         if let Some(first) = self.frames.first()
-            && (frame.key || frame.time.saturating_sub(first.time) >= PART_TICKS)
+            && (frame.key
+                || frame
+                    .time
+                    .saturating_sub(self.part_start.unwrap_or(first.time))
+                    >= PART_TICKS)
         {
             self.emit(frame.time, Some(arrived))?;
+            self.part_start = None;
         }
         if frame.key {
             self.format = Some(format.clone());
         }
         if self.format.is_some() {
+            if frame.key {
+                self.previous_group_len = self.group_len;
+                self.group_len = 0;
+            }
+            self.group_len = self.group_len.saturating_add(1);
             self.frames.push(frame.clone());
+            self.release_ready(false)?;
         }
         Ok(())
     }
@@ -549,6 +602,220 @@ mod tests {
         }
         assert_eq!(video, (0..12).collect::<Vec<_>>());
         assert_eq!(audio, (0..10).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_interval_can_release_a_prefix_without_moving_the_next_boundary() -> Result<()> {
+        use super::super::audio::Anchor;
+        let format = fixture_format()?;
+        let now = std::time::Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        for sound_first in [true, false] {
+            let feed = Feed::default();
+            let mut stream = Stream::new(feed.clone());
+            stream.audio.video(stamp(0));
+            let picture = |n| Frame {
+                time: n * 4500,
+                key: n == 0 || n == 4,
+                data: Bytes::from(vec![
+                    0,
+                    0,
+                    0,
+                    2,
+                    if n == 0 || n == 4 { 0x65 } else { 0x41 },
+                    5,
+                ]),
+            };
+            for n in 0..4 {
+                stream.sound(stamp(n * 2880), &[0x18, 5])?;
+                stream.picture(&picture(n), &format, now)?;
+            }
+            stream.picture(&picture(4), &format, now)?;
+            assert_eq!(stream.decode, (18000, 8640));
+            for send_sound in [sound_first, !sound_first] {
+                if send_sound {
+                    for n in 4..6 {
+                        stream.sound(stamp(n * 2880), &[0x18, 5])?;
+                    }
+                } else {
+                    for n in 5..8 {
+                        stream.picture(&picture(n), &format, now)?;
+                    }
+                }
+                if send_sound == sound_first {
+                    assert_eq!(feed.queue.borrow().sequence, 1);
+                }
+            }
+            let q = feed.queue.borrow();
+            assert_eq!(q.sequence, 2);
+            assert!(q.parts[1].sound && q.parts[1].independent);
+            assert_eq!(stream.decode, (27000, 14400));
+            drop(q);
+            stream.sound(stamp(6 * 2880), &[0x18, 5])?;
+            stream.picture(&picture(8), &format, now)?;
+            let q = feed.queue.borrow();
+            assert_eq!(q.sequence, 3);
+            assert!(q.parts.iter().all(|p| p.sound));
+            assert_eq!(q.audio.used, 20160);
+            assert_eq!(stream.decode, (36000, 20160));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unexpected_delta_after_a_prefix_still_follows_advancing_audio() -> Result<()> {
+        use super::super::audio::Anchor;
+        let feed = Feed::default();
+        let mut stream = Stream::new(feed.clone());
+        let format = fixture_format()?;
+        let now = std::time::Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        stream.audio.video(stamp(0));
+        stream.group_len = 4;
+        let picture = |n| Frame {
+            time: n * 4500,
+            key: n == 0,
+            data: Bytes::from(vec![0, 0, 0, 2, if n == 0 { 0x65 } else { 0x41 }, 5]),
+        };
+        for n in 0..4 {
+            stream.sound(stamp(n * 2880), &[0x18, 5])?;
+            stream.picture(&picture(n), &format, now)?;
+        }
+        assert_eq!(stream.decode, (9000, 5760));
+        for n in 4..6 {
+            stream.sound(stamp(n * 2880), &[0x18, 5])?;
+        }
+        for n in 4..6 {
+            stream.picture(&picture(n), &format, now)?;
+        }
+        assert_eq!(stream.decode, (9000, 5760));
+        stream.picture(&picture(6), &format, now)?;
+        assert_eq!(stream.decode, (27000, 14400));
+        assert_eq!(feed.queue.borrow().audio.used, 14400);
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_tail_never_creates_a_silent_part() -> Result<()> {
+        use super::super::audio::Anchor;
+        let feed = Feed::default();
+        let mut stream = Stream::new(feed.clone());
+        let format = fixture_format()?;
+        let now = std::time::Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        stream.audio.video(stamp(0));
+        for n in 0..3 {
+            stream.sound(stamp(n * 2880), &[0x18, 5])?;
+        }
+        stream.group_len = 6;
+        for n in 0..=6 {
+            let key = n == 0 || n == 6;
+            let frame = Frame {
+                time: n * 2250,
+                key,
+                data: Bytes::from(vec![0, 0, 0, 2, if key { 0x65 } else { 0x41 }, 5]),
+            };
+            stream.picture(&frame, &format, now)?;
+        }
+        let queue = feed.queue.borrow();
+        assert_eq!(queue.parts.len(), 1);
+        assert!(queue.parts.iter().all(|part| part.sound));
+        assert_eq!(queue.ticks, 5760);
+        assert_eq!(queue.audio.used, queue.ticks);
+        assert_eq!(stream.decode.0, 13_500);
+        Ok(())
+    }
+
+    #[test]
+    fn a_break_after_an_early_part_forgets_the_old_key_interval() -> Result<()> {
+        use super::super::audio::Anchor;
+        let feed = Feed::default();
+        let mut stream = Stream::new(feed.clone());
+        let format = fixture_format()?;
+        let now = std::time::Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        stream.audio.video(stamp(0));
+        let frame = |n: i64| Frame {
+            time: n * 4500,
+            key: n % 4 == 0,
+            data: Bytes::from(vec![0, 0, 0, 2, if n % 4 == 0 { 0x65 } else { 0x41 }, 5]),
+        };
+        for n in 0..10 {
+            stream.sound(stamp(n * 1920), &[0x10, 5])?;
+        }
+        for n in 0..8 {
+            stream.picture(&frame(n), &format, now)?;
+        }
+        assert_eq!(stream.part_start, Some(18000));
+        stream.reset(Some(36000));
+        assert!(stream.part_start.is_none());
+        assert_eq!(stream.previous_group_len, 0);
+        assert_eq!(stream.group_len, 0);
+        let sequence = feed.queue.borrow().sequence;
+        for n in 10..15 {
+            stream.sound(stamp(n * 1920), &[0x10, 5])?;
+        }
+        for n in 8..12 {
+            stream.picture(&frame(n), &format, now)?;
+        }
+        assert_eq!(feed.queue.borrow().sequence, sequence);
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_audio_start_cannot_split_off_a_silent_prefix() -> Result<()> {
+        use super::super::audio::Anchor;
+        let feed = Feed::default();
+        let mut stream = Stream::new(feed.clone());
+        let format = fixture_format()?;
+        let now = std::time::Instant::now();
+        stream.audio.video(Anchor {
+            time: 0,
+            arrived: now,
+            sender: None,
+        });
+        stream.group_len = 4;
+        for n in 0..4 {
+            let frame = Frame {
+                time: n * 4500,
+                key: n == 0,
+                data: Bytes::from(vec![0, 0, 0, 2, if n == 0 { 0x65 } else { 0x41 }, 5]),
+            };
+            stream.picture(&frame, &format, now)?;
+        }
+        let later = now + Duration::from_millis(120);
+        stream.sound(
+            Anchor {
+                time: 5760,
+                arrived: later,
+                sender: None,
+            },
+            &[0x18, 5],
+        )?;
+        assert!(stream.audio.covers(13500));
+        assert!(feed.opening().is_none());
+        stream.reset(Some(18000));
+        let q = feed.queue.borrow();
+        assert_eq!(q.parts.len(), 1);
+        assert!(q.parts[0].sound);
+        assert_eq!(q.audio.used, 2880);
         Ok(())
     }
 

@@ -188,12 +188,33 @@ impl Audio {
         self.clock.is_some() && self.video.is_some()
     }
 
-    pub(super) fn available_after(&self, time: i64, limit: i64) -> u32 {
-        let Some(start) = self
-            .first
+    fn clock_at(&self, time: i64) -> Option<i64> {
+        self.first
             .map(|(first, origin)| origin.saturating_add(at_rate(time.saturating_sub(first))))
             .or_else(|| self.position(time))
-        else {
+    }
+
+    pub(super) fn spans(&self, first: i64, cut: i64, last: i64) -> bool {
+        let (Some(start), Some(boundary), Some(end)) = (
+            self.clock_at(first),
+            self.clock_at(cut),
+            self.clock_at(last),
+        ) else {
+            return false;
+        };
+        let mut before = false;
+        for packet in &self.queue {
+            let center = packet.at.saturating_add(i64::from(packet.ticks / 2));
+            if center >= boundary {
+                return before && center <= end;
+            }
+            before |= center >= start;
+        }
+        false
+    }
+
+    pub(super) fn available_after(&self, time: i64, limit: i64) -> u32 {
+        let Some(start) = self.clock_at(time) else {
             return 0;
         };
         let end = start.saturating_add(at_rate(limit.saturating_sub(time)));
