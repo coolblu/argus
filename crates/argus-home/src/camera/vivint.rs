@@ -7,7 +7,7 @@ mod fixture;
 
 use super::{
     Fault, Result,
-    account::{Command, Login, Phase, Status, random_id},
+    account::{Command, Faults, Gate, Login, Phase, Status, random_id},
     endpoint,
     vault::{Secret, Vault},
 };
@@ -33,6 +33,12 @@ const EXPIRED: Fault = Fault("vivint_expired");
 const OWNER: Fault = Fault("vivint_owner");
 const CHANGED: Fault = Fault("vivint_changed");
 const STORAGE: Fault = Fault("vivint_storage");
+const FAULTS: Faults = Faults {
+    owner: OWNER,
+    storage: STORAGE,
+    changed: CHANGED,
+    expired: EXPIRED,
+};
 const MISSING: Fault = Fault("vivint_missing");
 const REMOTE: Fault = Fault("vivint_remote");
 const WINDOW: Duration = Duration::from_secs(300);
@@ -186,8 +192,7 @@ impl State {
 pub(crate) struct Connection {
     vault: Vault<Saved>,
     state: Mutex<State>,
-    status: watch::Sender<Status>,
-    enabled: bool,
+    gate: Gate,
     web: Web,
 }
 
@@ -211,57 +216,31 @@ impl Connection {
     pub(crate) fn new(root: &Path, lab: bool) -> Arc<Self> {
         let vault = Vault::new(root);
         let loaded = if lab { Ok(None) } else { vault.load() };
-        let revision = random_id();
-        let remembered = matches!(loaded, Ok(Some(_)));
-        let phase = match (&loaded, &revision) {
-            (Ok(Some(_)), Ok(_)) => Phase::Ready,
-            (Ok(None), Ok(_)) => Phase::Off,
-            _ => Phase::Unavailable,
-        };
-        let status = Status {
-            revision: revision.unwrap_or_default(),
-            remembered,
-            phase,
-        };
+        let gate = Gate::new(
+            loaded.as_ref().map(Option::is_some).map_err(|e| *e),
+            !lab,
+            FAULTS,
+        );
         Arc::new(Self {
             vault,
             state: Mutex::new(State {
                 account: loaded.ok().flatten().map(Account::restore),
                 ..State::default()
             }),
-            status: watch::channel(status).0,
-            enabled: !lab,
+            gate,
             web: Web::default(),
         })
     }
 
     pub(crate) fn overview(&self, viewer: Viewer) -> Value {
-        if self.enabled && viewer == Viewer::Owner {
-            json!(*self.status.borrow())
-        } else {
-            Value::Null
-        }
-    }
-
-    fn owner(&self, viewer: Viewer, revision: &str) -> Result<Status> {
-        if viewer != Viewer::Owner || !self.enabled {
-            return Err(OWNER);
-        }
-        let current = self.status.borrow();
-        if current.phase == Phase::Unavailable {
-            return Err(STORAGE);
-        }
-        if current.revision != revision {
-            return Err(CHANGED);
-        }
-        Ok(current.clone())
+        self.gate.overview(viewer)
     }
 
     pub(crate) fn selection<'s>(&self, viewer: Viewer, submitted: &'s str) -> Result<&'s str> {
         let (revision, source) = submitted.split_once('/').ok_or(CHANGED)?;
         let state = self.state.try_lock().map_err(|_| Fault("busy"))?;
-        self.owner(viewer, revision)?;
-        self.connected()?;
+        self.gate.owner(viewer, revision)?;
+        self.gate.connected()?;
         let account = state.account.as_ref().ok_or(EXPIRED)?;
         account.camera(source).ok_or(MISSING)?;
         Ok(source)
@@ -269,24 +248,10 @@ impl Connection {
 
     /// An account is saved here, even if its sign-in has expired.
     pub(super) fn linked(&self) -> Result<()> {
-        match self.status.borrow().phase {
-            Phase::Ready | Phase::Expired if self.enabled => Ok(()),
+        match self.gate.status.borrow().phase {
+            Phase::Ready | Phase::Expired if self.gate.enabled => Ok(()),
             _ => Err(EXPIRED),
         }
-    }
-
-    fn connected(&self) -> Result<()> {
-        if !self.enabled || self.status.borrow().phase != Phase::Ready {
-            return Err(EXPIRED);
-        }
-        Ok(())
-    }
-
-    fn checked<T>(&self, result: Result<T>) -> Result<T> {
-        if matches!(result, Err(EXPIRED)) {
-            self.status.send_modify(|s| s.phase = Phase::Expired);
-        }
-        result
     }
 
     /// Each renewal key works once, so its replacement is stored before use.
@@ -358,7 +323,7 @@ impl Connection {
                     });
                     status.revision = random_id()?;
                     let response = json!({"verify":true,"revision":status.revision});
-                    self.status.send_replace(status);
+                    self.gate.status.send_replace(status);
                     return Ok(response);
                 }
             }
@@ -392,14 +357,14 @@ impl Connection {
         }
         state.account = Some(account);
         state.attempts.clear();
-        self.status.send_replace(status);
+        self.gate.status.send_replace(status);
         Ok(self.choices(state))
     }
 
     fn choices(&self, state: &State) -> Value {
         let cameras = state.account.iter().flat_map(|a| &a.cameras);
         json!({
-            "status": *self.status.borrow(),
+            "status": *self.gate.status.borrow(),
             "cameras": cameras
                 .map(|c| json!({"name":c.name,"source":c.source}))
                 .collect::<Vec<_>>(),
@@ -421,18 +386,18 @@ impl Connection {
         let mut state = self.state.lock().await;
         match command {
             Command::Connect { revision, login } => {
-                let status = self.owner(viewer, &revision)?;
+                let status = self.gate.owner(viewer, &revision)?;
                 self.connect(&mut state, login, status).await
             }
             Command::Cameras { revision } => {
-                self.owner(viewer, &revision)?;
-                self.connected()?;
+                self.gate.owner(viewer, &revision)?;
+                self.gate.connected()?;
                 let account = state.account.as_mut().ok_or(EXPIRED)?;
-                self.checked(self.list(account).await)?;
+                self.gate.checked(self.list(account).await)?;
                 Ok(self.choices(&state))
             }
             Command::Disconnect { revision } => {
-                let mut status = self.owner(viewer, &revision)?;
+                let mut status = self.gate.owner(viewer, &revision)?;
                 status.revision = random_id()?;
                 if let Some(account) = &state.account
                     && account.remember
@@ -443,7 +408,7 @@ impl Connection {
                 state.challenge = None;
                 status.phase = Phase::Off;
                 status.remembered = false;
-                self.status.send_replace(status.clone());
+                self.gate.status.send_replace(status.clone());
                 Ok(json!({"status":status}))
             }
         }
@@ -460,8 +425,8 @@ impl Connection {
         let account = state.account.as_mut().ok_or(EXPIRED)?;
         let known = account.camera(source).is_some();
         if !known || account.listed.is_none_or(|at| at.elapsed() >= WINDOW) {
-            let listing = match self.connected() {
-                Ok(()) => self.checked(self.list(account).await),
+            let listing = match self.gate.connected() {
+                Ok(()) => self.gate.checked(self.list(account).await),
                 expired => expired,
             };
             // The camera is local. Its last address can still work while
@@ -474,7 +439,7 @@ impl Connection {
         let (panel, relayed) = (camera.panel, camera.relayed.clone());
         let mut addresses = camera.direct.iter().cloned().collect::<Vec<_>>();
         if let Some(raw) = relayed {
-            match self.checked(self.credentials(account, panel).await) {
+            match self.gate.checked(self.credentials(account, panel).await) {
                 Ok([username, password]) => {
                     addresses.extend(with_credentials(&raw, &username, &password));
                 }
@@ -488,7 +453,7 @@ impl Connection {
         }
         Ok(Routes {
             addresses,
-            link: Link(self.status.subscribe()),
+            link: Link(self.gate.status.subscribe()),
         })
     }
 
@@ -497,7 +462,7 @@ impl Connection {
         account: &mut Account,
         panel: u64,
     ) -> Result<[Zeroizing<String>; 2]> {
-        let fresh = match self.connected() {
+        let fresh = match self.gate.connected() {
             Ok(()) => self.read(account, &format!("panel-login/{panel}")).await,
             Err(expired) => Err(expired),
         };

@@ -152,6 +152,8 @@ async fn connect(link: &Connection, remember: bool) -> Result<Value> {
             email: "camera@example.invalid".to_owned(),
             password: password.clone(),
             code,
+            answer: String::new(),
+            country: String::new(),
             remember,
         },
     };
@@ -285,7 +287,7 @@ async fn saved_access_rotates_after_restart_and_expired_access_can_be_forgotten(
         let old = link.vault.load()?.ok_or(UNAVAILABLE)?;
         drop(link);
         let restored = Connection::new(&root, false);
-        let revision = restored.status.borrow().revision.clone();
+        let revision = restored.gate.status.borrow().revision.clone();
         let current = restored
             .manage(Viewer::Owner, Command::Cameras { revision })
             .await?;
@@ -294,7 +296,7 @@ async fn saved_access_rotates_after_restart_and_expired_access_can_be_forgotten(
         assert!(saved.hardware == old.hardware && saved.refresh != old.refresh);
         drop(restored);
         let later = Connection::new(&root, false);
-        let revision = later.status.borrow().revision.clone();
+        let revision = later.gate.status.borrow().revision.clone();
         assert_eq!(
             later
                 .manage(

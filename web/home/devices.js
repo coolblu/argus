@@ -226,8 +226,6 @@ function hint(ctx, d) {
     return tr("Save details for reference. Check live status in the original app. Argus can’t control your alarm.","Lưu thông tin để tham khảo. Xem trạng thái trong ứng dụng gốc. Argus không điều khiển báo động.")
   if (!video(d)) return tr("Keep monitoring in the original app. Argus can show a shared status, never arm or disarm the system.","Tiếp tục giám sát trong ứng dụng gốc. Argus chỉ hiển thị trạng thái chia sẻ và không điều khiển báo động.")
   if (d.brand === "eufy") {
-    if (/T8170|S340/i.test(d.code + " " + d.model))
-      return tr("Check the camera label for SoloCam S340. This model needs a compatible bridge for live view. “Powered by HomeBase” alone doesn’t confirm a hub.","Kiểm tra nhãn SoloCam S340. Mẫu này cần cầu nối tương thích để xem trực tiếp. Dòng “Powered by HomeBase” chưa xác nhận có bộ trung tâm.")
     return tr("If Storage shows NAS (RTSP), use that feed. Otherwise check for an existing bridge. Solar power alone doesn’t mean continuous video.","Nếu Bộ nhớ có NAS (RTSP), hãy dùng luồng đó. Nếu không, kiểm tra cầu nối đã có. Năng lượng mặt trời không đảm bảo video liên tục.")
   }
   if (d.brand === "vivint") return tr("A camera address alone can’t open video. Leave the alarm and monitoring unchanged. Check Playback separately for history.","Chỉ địa chỉ camera chưa mở được video. Giữ nguyên báo động và giám sát. Kiểm tra Playback riêng để xem lịch sử.")
@@ -245,12 +243,12 @@ function routes(ctx, profile, back, saved) {
   const rows = []
   if (guides[d.brand] && ctx.getHome().linked) rows.push(linkOption(ctx,d,again))
   if (video(d)) {
-    if (saved && hasAccount(ctx,d.brand)) rows.push(["video",t[d.brand + "Live"],"",() => account(ctx,d.brand,again,null,{
+    if (saved && hasAccount(ctx,d.brand) && !listsOnly(d.brand)) rows.push(["video",t[d.brand + "Live"],"",() => account(ctx,d.brand,again,null,{
       profile:d,reference:{id:saved.id,revision:saved.revision},back:again,
     })])
     if (ctx.recentBridge()) rows.unshift(["video",tr("Choose from this bridge","Chọn từ cầu nối này"),"go2rtc",steps("go")])
     if (d.brand === "other" || d.brand === "vivint") rows.push(["video",t.haveDirect,t.haveDirectHint,steps("direct")])
-    if (d.brand === "eufy" && !/T8170|S340/i.test(d.code + " " + d.model)) rows.push(["video",t.checkEufy,t.checkEufyHint,steps("eufy")])
+    if (d.brand === "eufy") rows.push(["video",t.checkEufy,t.checkEufyHint,steps("eufy")])
     rows.push(["link",tr("Use an existing bridge","Dùng cầu nối đã có"),d.brand === "ring" ? "ring-mqtt · Scrypted · go2rtc" : "go2rtc · Scrypted · RTSP",steps("bridge")])
   }
   const footer = `<div class="foot">${button("later",saved ? t.details : video(d) ? t.saveForLater : tr("Save device details","Lưu thiết bị"),"link")}</div>`
@@ -266,8 +264,11 @@ export function resume(ctx, brand) {
   else about(ctx,{brand},back)
 }
 
-// Ring and Vivint can sign in here. The recorder shares their state with its owner only.
-const hasAccount = (ctx, brand) => ["ring","vivint"].includes(brand) && !!ctx.getHome()[brand]
+// These brands can sign in here. The recorder shares their state with its owner only.
+const accounts = ["ring","vivint","eufy"]
+const hasAccount = (ctx, brand) => accounts.includes(brand) && !!ctx.getHome()[brand]
+// A eufy account lists cameras. It has no video for Argus yet.
+const listsOnly = brand => brand === "eufy"
 
 export function connect(ctx, brand) {
   const back = () => ctx.add()
@@ -289,9 +290,9 @@ function account(ctx, brand, back, current = null, plan = null) {
   const disconnect = tr(`Disconnect ${app}`,`Ngắt kết nối ${app}`)
   const alternate = () => current ? ctx.setup(brand,current) :
     plan ? ctx.setup(brand,null,["bridge"],plan) : models(ctx,brand,again)
-  const rows = []
-  if (off) rows.push(["link",tr(`Connect ${app}`,`Kết nối ${app}`),tr("Choose a camera to preview","Chọn camera để xem thử"),() => signIn(ctx,brand,status.revision,again,show)])
-  if (linked) rows.push(["video",tr("Choose cameras","Chọn camera"),tr("Preview before sharing","Xem thử trước khi chia sẻ"),event => list(event.currentTarget,status.revision)])
+  const rows = [], lists = listsOnly(brand)
+  if (off) rows.push(["link",tr(`Connect ${app}`,`Kết nối ${app}`),lists ? tr("Find your cameras","Tìm camera của bạn") : tr("Choose a camera to preview","Chọn camera để xem thử"),() => signIn(ctx,brand,status.revision,again,show)])
+  if (linked) rows.push(["video",lists ? tr("Your cameras","Camera của bạn") : tr("Choose cameras","Chọn camera"),lists ? tr("Names and models","Tên và mẫu") : tr("Preview before sharing","Xem thử trước khi chia sẻ"),event => list(event.currentTarget,status.revision)])
   rows.push(["box",tr("Other options","Tùy chọn khác"),tr("Existing bridge or device details","Cầu nối có sẵn hoặc chi tiết thiết bị"),alternate])
   const info = off ? t[brand + "Account"] :
     linked ? status.remembered ? tr("Connected on this recorder.","Đã kết nối trên đầu ghi này.") : tr("Connected until the recorder app restarts.","Đã kết nối đến khi ứng dụng đầu ghi khởi động lại.") :
@@ -299,7 +300,8 @@ function account(ctx, brand, back, current = null, plan = null) {
   const footer = linked || status.phase === "expired" ? `<div class="foot">${button("accountDisconnect",disconnect,"link danger")}</div>` : ""
   present(ctx,app,`<div class="intro">${device(brand)}<p>${info}</p></div>`,rows,back,footer)
   if (footer) target("accountDisconnect").onclick = () => {
-    dialog(disconnect,`<p>${tr(`This stops ${app} video for everyone. Saved clips stay in Argus.`,`Video ${app} sẽ dừng cho mọi người. Video đã lưu vẫn còn trong Argus.`)}</p>
+    dialog(disconnect,`<p>${lists ? tr("Argus forgets this sign-in. Your cameras and clips stay as they are.","Argus sẽ quên lần đăng nhập này. Camera và video vẫn giữ nguyên.") :
+      tr(`This stops ${app} video for everyone. Saved clips stay in Argus.`,`Video ${app} sẽ dừng cho mọi người. Video đã lưu vẫn còn trong Argus.`)}</p>
       <div class="foot">${button("accountCancel",t.cancel)}${button("accountForget",tr("Disconnect","Ngắt kết nối"),"btn danger")}</div>`)
     target("accountCancel").onclick = again
     target("accountForget").onclick = () => task(async () => {
@@ -329,19 +331,35 @@ function account(ctx, brand, back, current = null, plan = null) {
 
   function show(result) {
     getHome()[brand] = result.status
-    const choices = result.cameras.map(({name}) => ["video",name,tr("Preview","Xem thử")])
-    const intro = result.partial ? tr("Couldn’t check shared cameras.","Không thể kiểm tra camera được chia sẻ.") :
-      choices.length ? tr("Choose a camera to preview. Nothing is saved yet.","Chọn một camera để xem thử. Chưa lưu gì.") :
+    const connects = c => [c.model,c.battery && tr("Battery","Pin"),c.hub ? tr("Through ","Qua ") + c.hub : tr("Connects on its own","Tự kết nối")].filter(Boolean).join(" · ")
+    const choices = result.cameras.map(c => ["video",c.name,lists ? connects(c) : tr("Preview","Xem thử")])
+    const intro = result.partial ? lists ? tr("Couldn’t load every camera.","Không thể tải mọi camera.") : tr("Couldn’t check shared cameras.","Không thể kiểm tra camera được chia sẻ.") :
+      choices.length ? lists ? tr("Found on your eufy account.","Tìm thấy trong tài khoản eufy của bạn.") : tr("Choose a camera to preview. Nothing is saved yet.","Chọn một camera để xem thử. Chưa lưu gì.") :
       tr(`No cameras found. Check that this account can open live video in the ${app} app.`,`Không tìm thấy camera. Kiểm tra xem tài khoản này mở được video trực tiếp trong ứng dụng ${app} không.`)
     const retry = result.partial || !choices.length ? `<div class="foot">${button("accountRetry",t.retry,choices.length ? "link" : "btn primary")}</div>` : ""
     dialog(tr(`${app} cameras`,`Camera ${app}`),`<p>${intro}</p><form id="accountCameras">${options(ctx,choices)}${retry}</form>`,{back:"flow"})
     if (retry) target("accountRetry").onclick = event => list(event.currentTarget,result.status.revision)
     document.querySelector("#panel [data-do=back]").onclick = again
-    result.cameras.forEach(({name,source},i) => {
-      const tile = target("pick-"+i)
+    result.cameras.forEach((camera,i) => {
+      const tile = target("pick-"+i), {name,source} = camera
+      if (lists) {
+        const profile = {brand,name,kind:camera.kind,model:camera.model || "",power:camera.battery ? "battery" : ""}
+        tile.onclick = () => routes(ctx,profile,() => show(result))
+        return
+      }
       tile.onclick = () => ctx.probe(brand,brand + "Live",result.status.revision+"/"+source,current,() => show(result),name,"",plan,tile)
     })
   }
+}
+
+// The browser knows every country's name. The likely one comes first.
+function countries(ctx) {
+  const names = new Intl.DisplayNames([ctx.language],{type:"region",fallback:"none"})
+  const letters = [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+  const near = new Intl.Locale(navigator.language).maximize().region
+  return letters.flatMap(a => letters.map(b => a + b)).filter(id => !/^(EU|EZ|UN|QO|X[A-J]|ZZ)$/.test(id))
+    .map(id => [id,names.of(id)]).filter(([,name]) => name).sort((a,b) => a[1].localeCompare(b[1],ctx.language))
+    .map(([id,name]) => `<option value="${id}" ${id === near ? "selected" : ""}>${ctx.h(name)}</option>`).join("")
 }
 
 function signIn(ctx, brand, revision, back, show) {
@@ -353,11 +371,18 @@ function signIn(ctx, brand, revision, back, show) {
       <p>${tr(`Unofficial connection. Your recorder sends your sign-in to ${app} and never saves your password.`,`Kết nối không chính thức. Đầu ghi gửi thông tin đăng nhập đến ${app} và không lưu mật khẩu.`)}</p>
       <label>${tr(`${app} email`,`Email ${app}`)}<input type="email" id="accountEmail" required maxlength="320" autocomplete="off" spellcheck="false" autocapitalize="none"></label>
       <label>${tr(`${app} password`,`Mật khẩu ${app}`)}<input type="password" id="accountPass" required maxlength="1024" autocomplete="off"></label>
+      ${brand === "eufy" ? `<label>${tr("Country","Quốc gia")}<select id="accountCountry" required>${countries(ctx)}</select></label>` : ""}
       <label class="bridge-check"><input type="checkbox" id="accountStay">${tr("Stay connected","Duy trì kết nối")}</label>
       <small class="block" id="accountDuration">${tr("Otherwise, sign in again after Argus restarts.","Nếu bỏ chọn, hãy đăng nhập lại khi Argus khởi động lại.")}</small>
     </div>
+    <div id="accountPicture" hidden>
+      <p id="accountPictureNote" role="status"></p>
+      <img id="accountImage" alt="${tr("Letters to type","Các ký tự cần nhập")}">
+      <label>${tr("Letters in the picture","Ký tự trong hình")}<input id="accountAnswer" type="text" pattern="[A-Za-z0-9]{1,16}" maxlength="16" autocomplete="off" autocapitalize="none" spellcheck="false" disabled></label>
+    </div>
     <div id="accountVerification" hidden>
-      <p>${brand === "ring" ? tr("Enter the code Ring sent you.","Nhập mã Ring đã gửi cho bạn.") : tr("Enter the code Vivint sent you or the one in your authenticator app.","Nhập mã Vivint đã gửi hoặc mã trong ứng dụng xác thực.")}</p>
+      <p>${brand === "ring" ? tr("Enter the code Ring sent you.","Nhập mã Ring đã gửi cho bạn.") :
+        brand === "eufy" ? tr("Enter the code eufy emailed you.","Nhập mã eufy đã gửi qua email cho bạn.") : tr("Enter the code Vivint sent you or the one in your authenticator app.","Nhập mã Vivint đã gửi hoặc mã trong ứng dụng xác thực.")}</p>
       <label>${tr("Verification code","Mã xác minh")}<input id="accountCode" type="text" inputmode="numeric" pattern="[0-9]{4,10}" maxlength="10" autocomplete="one-time-code" disabled></label>
     </div>
     <div class="foot"><button class="btn primary" id="accountSubmit">${enter}</button></div>
@@ -365,7 +390,20 @@ function signIn(ctx, brand, revision, back, show) {
   const form = target("accountLogin"), pass = target("accountPass"), email = target("accountEmail")
   const stay = target("accountStay"), code = target("accountCode"), submit = target("accountSubmit")
   const tip = target("accountDuration"), initial = tip.textContent
-  const wipe = () => { pass.value = email.value = code.value = "" }
+  const answer = target("accountAnswer"), image = target("accountImage"), country = target("accountCountry")
+  const forgetPicture = () => { URL.revokeObjectURL(image.src); image.removeAttribute("src"); answer.value = "" }
+  const wipe = () => { pass.value = email.value = code.value = ""; forgetPicture() }
+  // One step shows at a time: the details, a picture to read, or a code.
+  const step = name => {
+    target("accountCredentials").hidden = name !== "details"
+    target("accountPicture").hidden = name !== "picture"
+    target("accountVerification").hidden = name !== "code"
+    answer.disabled = !(answer.required = name === "picture")
+    code.disabled = !(code.required = name === "code")
+    if (name !== "picture") forgetPicture()
+    const input = {picture:answer,code}[name]
+    if (input) requestAnimationFrame(() => input.focus())
+  }
   let expiry
   const onHide = () => { wipe(); ctx.close() }
   const clear = () => { clearTimeout(expiry); wipe(); window.removeEventListener("pagehide",onHide) }
@@ -382,9 +420,10 @@ function signIn(ctx, brand, revision, back, show) {
       try {
         const result = await request("/api/" + brand,{action:"connect",revision,login:{
           email:email.value.trim(),password:pass.value,code:code.value,remember:stay.checked,
+          ...(country && {answer:answer.value,country:country.value}),
         }})
         if (!form.isConnected) return
-        if (!result.verify) {
+        if (!result.verify && !result.picture) {
           clear()
           show(result)
           return
@@ -393,21 +432,24 @@ function signIn(ctx, brand, revision, back, show) {
         expiry = setTimeout(onHide,300000)
         revision = result.revision
         ctx.getHome()[brand].revision = revision
-        target("accountCredentials").hidden = true
-        target("accountVerification").hidden = false
-        code.disabled = false
-        code.required = true
         code.value = ""
-        requestAnimationFrame(() => code.focus())
+        if (result.verify) return step("code")
+        forgetPicture()
+        const bytes = Uint8Array.from(atob(result.picture),c => c.charCodeAt(0))
+        image.src = URL.createObjectURL(new Blob([bytes],{type:"image/png"}))
+        target("accountPictureNote").textContent = result.again ? tr("Not quite. Try this one.","Chưa đúng. Hãy thử hình này.") :
+          tr(`${app} wants to check that you’re a person.`,`${app} muốn kiểm tra bạn là người thật.`)
+        step("picture")
       } catch (error) {
         code.value = ""
-        if (code.disabled) pass.value = ""
+        if (code.disabled) {
+          pass.value = ""
+          step("details")
+        }
         if ([brand + "_blocked",brand + "_wait"].includes(error.message)) {
           clearTimeout(expiry)
           wipe()
-          target("accountCredentials").hidden = false
-          target("accountVerification").hidden = true
-          code.disabled = true
+          step("details")
         }
         if (error.message === brand + "_changed" && form.isConnected) {
           clear()
@@ -431,8 +473,7 @@ function models(ctx, brand, back) {
   if (brand === "other") return routes(ctx,{brand,kind:"camera"},back)
   const byBrand = {
     eufy:[
-      ["video","SoloCam S340",tr("T8170 · verify on the label","T8170 · kiểm tra trên nhãn"),choose("camera","SoloCam S340","T8170")],
-      ["video",tr("Other or unsure","Mẫu khác hoặc chưa chắc"),tr("Camera or HomeBase feed","Luồng camera hoặc HomeBase"),choose("camera")],
+      ["video",kindName(ctx,"camera"),tr("Camera or HomeBase feed","Luồng camera hoặc HomeBase"),choose("camera")],
       ["box","HomeBase",kindName(ctx,"hub"),choose("hub","HomeBase")]],
     vivint:[
       ["video","Outdoor Camera Pro",tr("Check for an existing feed","Kiểm tra luồng hình đã có"),choose("camera","Outdoor Camera Pro")],
@@ -448,7 +489,7 @@ function models(ctx, brand, back) {
       ["video",t.otherModel,"",choose("camera")]],
   }
   const rows = byBrand[brand]
-  const question = ["ring","vivint"].includes(brand) && !ctx.getHome().lab && ctx.getHome()[brand] === null
+  const question = accounts.includes(brand) && !ctx.getHome().lab && ctx.getHome()[brand] === null
     ? tr(`The recorder owner connects ${brandName(brand)}. You can still use an existing bridge.`,`Chủ đầu ghi kết nối ${brandName(brand)}. Bạn vẫn có thể dùng cầu nối có sẵn.`)
     : tr("Which device do you have?","Bạn đang dùng thiết bị nào?")
   if (ctx.linkStatus() === "ready") rows.unshift(linkOption(ctx,{brand},again))

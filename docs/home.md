@@ -44,7 +44,7 @@ an RTSP feed exists. The brand guides offer these options.
 
 | Device | First check |
 | --- | --- |
-| eufy | Check the label and lens. On a supported model use [NAS (RTSP)](https://service.eufy.com/article-description/Device-NAS-RTSP-Configuration-Guide) only if already published. T8170 / `SoloCam S340` has a separate bridge path. Solar power alone cannot establish continuous operation. |
+| eufy | [Connect the account](#connect-eufy) to list cameras by name and model. For video, use [NAS (RTSP)](https://service.eufy.com/article-description/Device-NAS-RTSP-Configuration-Guide) only if already published, or an existing bridge. Solar power alone cannot establish continuous operation. |
 | Vivint | Try the [optional Vivint connection](#connect-vivint) for cameras. Smart Hub and sensor entries are details only. Keep monitoring and panel settings intact. An IP address cannot establish video access or playback rights. |
 | Google Nest | Confirm Google Home shows a current picture, and check power. An existing bridge must renew [Google’s stream sessions](https://developers.google.com/nest/device-access/traits/device/camera-live-stream). |
 | Ring | Try the [optional Ring connection](#connect-ring) for Live View. Check live video independently of saved events. With [ring-mqtt](https://github.com/tsightler/ring-mqtt/wiki/Video-Streaming), use `_live`. The `_event` feed plays an earlier recording. |
@@ -154,6 +154,33 @@ Once a camera has been found, recording continues at its last address if
 Vivint is unreachable or the sign-in expires. After Argus restarts it needs
 Vivint again to find the camera. **Vivint → Disconnect Vivint** stops linked
 video and removes the saved access. Previous clips remain.
+
+### Connect eufy
+
+On a private HTTPS recorder, the owner can open **Cameras → eufy → Connect
+eufy**. Sign in with the country set in the eufy app. eufy may show letters
+to type or email a code. Argus then lists each camera with the name and
+model eufy reports, whether it reports a battery, and the `HomeBase` it
+connects through, if any. Nothing in this list is guessed.
+
+This connection does not open video yet. Choosing a camera shows the other
+ways to add its feed or saves its details.
+
+This experimental community connection follows the Apache-2.0
+[eufy-sdk client](https://github.com/mega-yfue/eufy-sdk/tree/98bed08621a3a1dfd3a97e4a53aaac44c50df30a).
+eufy can change or decline it. Tests use synthetic replies. No eufy camera
+or firmware has been certified.
+
+Apart from signing in, the connection only reads. It has no code to change
+a camera, `HomeBase`, security mode or stream setting. The access eufy grants
+is broader than that, so protect it like a house key. Argus identifies
+itself to eufy as its own device, separate from your phone.
+
+eufy passwords are never saved. Without **Stay connected**, restart
+requires sign-in again. With it, access is stored in
+`data/eufy-access.v1.json` with mode `0600` and the same limits as the Ring
+file above. eufy does not offer renewal without a password, so sign in
+again when that access ends. **eufy → Disconnect eufy** removes it.
 
 ### Already have a bridge?
 

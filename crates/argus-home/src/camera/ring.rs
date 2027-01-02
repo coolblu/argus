@@ -6,7 +6,7 @@ mod signal;
 
 use super::{
     Fault, Result,
-    account::{Command, Login, Phase, Status, random_id},
+    account::{Command, Faults, Gate, Login, Phase, Status, random_id},
     vault::{Secret, Vault},
 };
 use crate::access::Viewer;
@@ -29,6 +29,12 @@ const EXPIRED: Fault = Fault("ring_expired");
 const OWNER: Fault = Fault("ring_owner");
 const CHANGED: Fault = Fault("ring_changed");
 const STORAGE: Fault = Fault("ring_storage");
+const FAULTS: Faults = Faults {
+    owner: OWNER,
+    storage: STORAGE,
+    changed: CHANGED,
+    expired: EXPIRED,
+};
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -98,8 +104,7 @@ fn inventory(devices: Devices) -> Result<Vec<Choice>> {
 pub(crate) struct Connection {
     vault: Vault<Saved>,
     state: Mutex<State>,
-    status: watch::Sender<Status>,
-    enabled: bool,
+    gate: Gate,
 }
 
 struct Account {
@@ -240,18 +245,11 @@ impl Connection {
     pub(crate) fn new(root: &Path, lab: bool) -> Self {
         let vault = Vault::new(root);
         let loaded = if lab { Ok(None) } else { vault.load() };
-        let revision = random_id();
-        let status = Status {
-            remembered: matches!(loaded, Ok(Some(_))),
-            phase: if loaded.is_err() || revision.is_err() {
-                Phase::Unavailable
-            } else if matches!(loaded, Ok(Some(_))) {
-                Phase::Ready
-            } else {
-                Phase::Off
-            },
-            revision: revision.unwrap_or_default(),
-        };
+        let gate = Gate::new(
+            loaded.as_ref().map(Option::is_some).map_err(|e| *e),
+            !lab,
+            FAULTS,
+        );
         let account = loaded.ok().flatten().map(Account::restore);
         Self {
             vault,
@@ -259,57 +257,25 @@ impl Connection {
                 account,
                 ..State::default()
             }),
-            status: watch::channel(status).0,
-            enabled: !lab,
+            gate,
         }
     }
 
     pub(crate) fn overview(&self, viewer: Viewer) -> Value {
-        if self.enabled && viewer == Viewer::Owner {
-            json!(*self.status.borrow())
-        } else {
-            Value::Null
-        }
-    }
-
-    fn owner(&self, viewer: Viewer, revision: &str) -> Result<Status> {
-        if viewer != Viewer::Owner || !self.enabled {
-            return Err(OWNER);
-        }
-        let current = self.status.borrow();
-        if current.phase == Phase::Unavailable {
-            return Err(STORAGE);
-        }
-        if current.revision != revision {
-            return Err(CHANGED);
-        }
-        Ok(current.clone())
+        self.gate.overview(viewer)
     }
 
     pub(crate) fn selection<'s>(&self, viewer: Viewer, submitted: &'s str) -> Result<&'s str> {
         let (revision, source) = submitted.split_once('/').ok_or(CHANGED)?;
         let state = self.state.try_lock().map_err(|_| Fault("busy"))?;
-        let status = self.owner(viewer, revision)?;
-        if status.phase != Phase::Ready {
-            return Err(EXPIRED);
-        }
+        self.gate.owner(viewer, revision)?;
+        self.connected()?;
         state.account.as_ref().ok_or(EXPIRED)?.camera(source)?;
         Ok(source)
     }
 
     pub(crate) fn connected(&self) -> Result<()> {
-        let status = self.status.borrow();
-        if !self.enabled || status.phase != Phase::Ready {
-            return Err(EXPIRED);
-        }
-        Ok(())
-    }
-
-    fn checked<T>(&self, result: Result<T>) -> Result<T> {
-        if matches!(result, Err(EXPIRED)) {
-            self.status.send_modify(|s| s.phase = Phase::Expired);
-        }
-        result
+        self.gate.connected()
     }
 
     async fn connect(&self, state: &mut State, login: Login, mut status: Status) -> Result<Value> {
@@ -329,7 +295,7 @@ impl Connection {
             Err(Fault("ring_verify")) => {
                 status.revision = random_id()?;
                 let response = json!({"verify":true,"revision":status.revision});
-                self.status.send_replace(status);
+                self.gate.status.send_replace(status);
                 return Ok(response);
             }
             other => other?,
@@ -349,12 +315,12 @@ impl Connection {
         }
         state.account = Some(account);
         state.attempts.clear();
-        self.status.send_replace(status);
+        self.gate.status.send_replace(status);
         Ok(self.choices(state))
     }
 
     fn choices(&self, state: &State) -> Value {
-        let status = self.status.borrow();
+        let status = self.gate.status.borrow();
         json!({
             "status": *status,
             "cameras": state.account.as_ref().map(|a| &a.cameras),
@@ -366,18 +332,18 @@ impl Connection {
         let mut state = self.state.try_lock().map_err(|_| Fault("busy"))?;
         match command {
             Command::Connect { revision, login } => {
-                let status = self.owner(viewer, &revision)?;
+                let status = self.gate.owner(viewer, &revision)?;
                 self.connect(&mut state, login, status).await
             }
             Command::Cameras { revision } => {
-                self.owner(viewer, &revision)?;
+                self.gate.owner(viewer, &revision)?;
                 self.connected()?;
                 let account = state.account.as_mut().ok_or(EXPIRED)?;
-                self.checked(account.ready(&self.vault, None).await)?;
+                self.gate.checked(account.ready(&self.vault, None).await)?;
                 Ok(self.choices(&state))
             }
             Command::Disconnect { revision } => {
-                let mut status = self.owner(viewer, &revision)?;
+                let mut status = self.gate.owner(viewer, &revision)?;
                 status.revision = random_id()?;
                 if let Some(account) = &state.account
                     && account.remember
@@ -389,7 +355,7 @@ impl Connection {
                 status.phase = Phase::Off;
                 status.remembered = false;
 
-                self.status.send_replace(status.clone());
+                self.gate.status.send_replace(status.clone());
                 Ok(json!({"status":status}))
             }
         }
@@ -402,11 +368,14 @@ impl Connection {
         let mut state = self.state.try_lock().map_err(|_| Fault("busy"))?;
         self.connected()?;
         let account = state.account.as_mut().ok_or(EXPIRED)?;
-        self.checked(account.ready(&self.vault, Some(source)).await)?;
+        self.gate
+            .checked(account.ready(&self.vault, Some(source)).await)?;
         let id = account.camera(source)?;
         let request = observe::start("ring_ticket");
-        let ticket = self.checked(request.result(account.api().ticket().await))?;
-        Ok((id, ticket, self.status.subscribe()))
+        let ticket = self
+            .gate
+            .checked(request.result(account.api().ticket().await))?;
+        Ok((id, ticket, self.gate.status.subscribe()))
     }
 }
 
@@ -1152,7 +1121,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let link = Connection::new(&data, false);
         assert_eq!(link.overview(Viewer::Owner)["phase"], "unavailable");
-        let revision = link.status.borrow().revision.clone();
+        let revision = link.gate.status.borrow().revision.clone();
         assert_eq!(
             link.manage(Viewer::Owner, Command::Disconnect { revision })
                 .await,
@@ -1163,8 +1132,8 @@ mod tests {
         fs::rename(&path, &quarantine)?;
         let link = Connection::new(&data, false);
         assert_eq!(link.overview(Viewer::Owner)["phase"], "off");
-        let revision = link.status.borrow().revision.clone();
-        assert!(link.owner(Viewer::Owner, &revision).is_ok());
+        let revision = link.gate.status.borrow().revision.clone();
+        assert!(link.gate.owner(Viewer::Owner, &revision).is_ok());
         assert_eq!(fs::read(&quarantine)?, b"{");
         fs::remove_file(quarantine)?;
         fs::remove_dir(data)?;
@@ -1222,7 +1191,7 @@ mod tests {
         let root = std::env::temp_dir().join(random_id()?);
         std::fs::create_dir(&root)?;
         let link = Connection::new(&root, false);
-        let revision = link.status.borrow().revision.clone();
+        let revision = link.gate.status.borrow().revision.clone();
         let command = || Command::Disconnect {
             revision: revision.clone(),
         };
@@ -1243,8 +1212,8 @@ mod tests {
         let source = account.cameras[0].source.clone();
         let submitted = format!("{revision}/{source}");
         link.state.lock().await.account = Some(account);
-        link.status.send_modify(|s| s.phase = Phase::Ready);
-        let pending = link.status.subscribe();
+        link.gate.status.send_modify(|s| s.phase = Phase::Ready);
+        let pending = link.gate.status.subscribe();
         assert_eq!(link.selection(Viewer::Member, &submitted), Err(OWNER));
         assert_eq!(
             link.selection(Viewer::Owner, &format!("{revision}/ring:unknown")),
@@ -1267,6 +1236,8 @@ mod tests {
             email: "a@example.invalid".to_owned(),
             password: random_id()?,
             code: String::new(),
+            answer: String::new(),
+            country: String::new(),
             remember: false,
         };
         let start = Instant::now();

@@ -124,6 +124,7 @@ nav [aria-current] { color: var(--accent); background: var(--pale); }
 #accountLogin .bridge-check input { min-height: 19px; }
 #accountLogin .foot button { width: 100%; }
 #accountLogin .block { margin-left: 29px; }
+#accountImage { display: block; width: 100%; max-width: 260px; margin: 12px auto; border-radius: 10px; background: #fff; }
 #accountCode { font-variant-numeric: tabular-nums; letter-spacing: .24em; }
 .bridge-check { display: flex; gap: 10px; align-items: center; }
 .bridge-check input { flex: none; width: 19px; height: 19px; margin: 0; accent-color: var(--accent); }

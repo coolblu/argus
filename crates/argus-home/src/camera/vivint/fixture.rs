@@ -192,7 +192,7 @@ impl Lab {
     }
 
     fn revision(&self) -> String {
-        self.link.status.borrow().revision.clone()
+        self.link.gate.status.borrow().revision.clone()
     }
 
     async fn connect(&self, code: &str, remember: bool) -> Result<Value> {
@@ -200,6 +200,8 @@ impl Lab {
             email: "camera@example.invalid".to_owned(),
             password: "synthetic secret".to_owned(),
             code: code.to_owned(),
+            answer: String::new(),
+            country: String::new(),
             remember,
         };
         let revision = self.revision();
@@ -268,7 +270,7 @@ async fn a_texted_code_finishes_the_same_sign_in_and_lists_only_cameras() -> Res
     ]);
     let first = lab.connect("", true).await?;
     assert_eq!(first["verify"], true);
-    assert_eq!(lab.link.status.borrow().phase, Phase::Off);
+    assert_eq!(lab.link.gate.status.borrow().phase, Phase::Off);
     assert_eq!(lab.saved()?, None);
 
     lab.queue([
@@ -512,12 +514,12 @@ async fn a_rejected_token_is_renewed_once_and_a_dead_key_asks_for_sign_in() -> R
     lab.queue([reply(LOGIN, 500, json!({}))]);
     let outage = lab.link.manage(Viewer::Owner, cameras()).await;
     assert_eq!(outage, Err(UNAVAILABLE));
-    assert_eq!(lab.link.status.borrow().phase, Phase::Ready);
+    assert_eq!(lab.link.gate.status.borrow().phase, Phase::Ready);
 
     lab.queue([reply(LOGIN, 400, json!({"error":"invalid_grant"}))]);
     let refused = lab.link.manage(Viewer::Owner, cameras()).await;
     assert_eq!(refused, Err(EXPIRED));
-    assert_eq!(lab.link.status.borrow().phase, Phase::Expired);
+    assert_eq!(lab.link.gate.status.borrow().phase, Phase::Expired);
     lab.close()
 }
 
@@ -536,7 +538,7 @@ async fn known_local_video_survives_an_outage_and_an_expired_sign_in() -> Result
     lab.queue([reply(LOGIN, 401, json!({}))]);
     let mut routes = lab.link.routes(&side).await?;
     assert_eq!(routes.addresses, before);
-    assert_eq!(lab.link.status.borrow().phase, Phase::Expired);
+    assert_eq!(lab.link.gate.status.borrow().phase, Phase::Expired);
     lab.seen();
     lab.link.routes(&side).await.map(drop)?;
     assert!(

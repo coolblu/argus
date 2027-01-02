@@ -38,11 +38,11 @@ impl IntoResponse for Fault {
     fn into_response(self) -> Response {
         let code = match self.0 {
             "missing" => StatusCode::NOT_FOUND,
-            "drive_owner" | "ring_owner" | "vivint_owner" => StatusCode::FORBIDDEN,
-            "ring_changed" | "vivint_changed" | "busy" | "connected" | "has_clips"
-            | "duplicate" | "recording" | "changed" | "device_changed" | "drive_changed"
-            | "drive_swapped" | "drive_review" | "drive_not_empty" | "drive_name"
-            | "drive_limit" | "drive_existing" | "cooldown" => StatusCode::CONFLICT,
+            "drive_owner" | "ring_owner" | "vivint_owner" | "eufy_owner" => StatusCode::FORBIDDEN,
+            "ring_changed" | "vivint_changed" | "eufy_changed" | "busy" | "connected"
+            | "has_clips" | "duplicate" | "recording" | "changed" | "device_changed"
+            | "drive_changed" | "drive_swapped" | "drive_review" | "drive_not_empty"
+            | "drive_name" | "drive_limit" | "drive_existing" | "cooldown" => StatusCode::CONFLICT,
             "storage" | "capacity" | "cleanup" | "drive_paused" | "drive_offline"
             | "drive_read_only" | "drive_write" | "drive_space" | "drive_connect" => {
                 StatusCode::INSUFFICIENT_STORAGE

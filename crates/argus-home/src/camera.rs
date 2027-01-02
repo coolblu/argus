@@ -1,5 +1,7 @@
 mod account;
 mod audio;
+pub(super) mod eufy;
+mod https;
 mod live;
 pub(super) use live::Part;
 pub(super) mod ring;

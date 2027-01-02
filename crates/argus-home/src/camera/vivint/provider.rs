@@ -1,9 +1,9 @@
 //! Requests to Vivint. Outside sign-in, everything here only reads.
 use super::{BLOCKED, EXPIRED, Fault, Result, UNAVAILABLE};
+use crate::camera::https;
 use axum::body::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, StatusCode, client::conn::http1, header};
-use hyper_util::rt::TokioIo;
+use http_body_util::Full;
+use hyper::{Request, StatusCode, header};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -153,49 +153,22 @@ impl Web {
         let stream = crate::outbound::tls(host, 0).await.ok_or(UNAVAILABLE)?;
         #[cfg(test)]
         let stream = self.wire.open(host)?;
-        let (mut sender, connection) = http1::Builder::new()
-            .max_buf_size(64 * 1024)
-            .handshake(TokioIo::new(stream))
+        let reply = https::exchange(stream, request, MAX)
             .await
-            .map_err(|_| UNAVAILABLE)?;
-        let receive = async {
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|_| UNAVAILABLE)?;
-            let text = |v: &header::HeaderValue| v.to_str().ok().map(str::to_owned);
-            let code = response.status();
-            let location = response.headers().get(header::LOCATION).and_then(text);
-            let cookies = response
-                .headers()
-                .get_all(header::SET_COOKIE)
-                .iter()
+            .ok_or(UNAVAILABLE)?;
+        let location = reply.headers.get(header::LOCATION);
+        let cookies = reply.headers.get_all(header::SET_COOKIE).iter();
+        Ok(Reply {
+            code: reply.code,
+            location: location.and_then(|v| v.to_str().ok()).map(str::to_owned),
+            cookies: cookies
                 .filter_map(|v| {
                     let (name, value) = v.to_str().ok()?.split(';').next()?.split_once('=')?;
                     Some((name.trim().to_owned(), value.trim().to_owned()))
                 })
-                .collect();
-            let body = Limited::new(response.into_body(), MAX)
-                .collect()
-                .await
-                .map_err(|_| UNAVAILABLE)?
-                .to_bytes();
-            Ok(Reply {
-                code,
-                location,
-                cookies,
-                body: Zeroizing::new(body.to_vec()),
-            })
-        };
-        tokio::pin!(receive);
-        tokio::select! {
-            biased;
-            result=&mut receive=>result,
-            end=connection=>{
-                end.map_err(|_|UNAVAILABLE)?;
-                receive.await
-            }
-        }
+                .collect(),
+            body: reply.body,
+        })
     }
 
     async fn send(

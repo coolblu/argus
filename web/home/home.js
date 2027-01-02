@@ -187,7 +187,7 @@ async function request(url, body, method = body === undefined ? "GET" : "POST", 
   if (r.status === 403) {
     if (r.headers.get("content-type")?.includes("application/json")) {
       const problem = await r.json()
-      if (["drive_owner", "ring_owner", "vivint_owner"].includes(problem.error)) throw Error(problem.error)
+      if (["drive_owner", "ring_owner", "vivint_owner", "eufy_owner"].includes(problem.error)) throw Error(problem.error)
     }
     throw expired()
   }
@@ -2243,7 +2243,7 @@ function openLink() {
   const m = location.hash.match(/^#add\/(eufy|vivint|nest|ring|other)(?:\/([A-Za-z]{1,12}))?$/)
   if (!m) return false
   history.replaceState(null, "", "#cameras")
-  if (["ring", "vivint"].includes(m[1]) && !m[2] && home[m[1]]) {
+  if (["ring", "vivint", "eufy"].includes(m[1]) && !m[2] && home[m[1]]) {
     remember()
     toolsForDevice("connect",m[1])
     return true

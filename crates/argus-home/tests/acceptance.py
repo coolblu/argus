@@ -1116,7 +1116,7 @@ def integrity(app):
 
 def private_account_setup(app):
     with app.serve():
-        for brand in ["ring", "vivint"]:
+        for brand in ["ring", "vivint", "eufy"]:
             refused = {"error": brand + "_owner"}
             assert app.home()[brand] is None
             for command in ["connect", "cameras", "disconnect"]:
