@@ -15,11 +15,25 @@ const API: &str = "api.ring.com";
 const SIGNAL: &str = "prd-api-us.prd.rings.solutions";
 const CLIENT: &str = "ring_official_android";
 const MAX: usize = 2 * 1024 * 1024;
+const SLOW: Duration = Duration::from_secs(1);
 
 pub(super) use crate::outbound::Channel;
 
-pub(super) async fn tls(host: &'static str) -> Result<Channel> {
-    crate::outbound::tls(host).await.ok_or(UNAVAILABLE)
+pub(super) async fn tls(host: &'static str, choice: usize) -> Result<Channel> {
+    crate::outbound::tls(host, choice).await.ok_or(UNAVAILABLE)
+}
+
+pub(super) async fn hedged<T, F: Future<Output = Result<T>>>(
+    stage: &'static str,
+    request: impl Fn(usize) -> F,
+) -> Result<T> {
+    let mut first = Box::pin(request(0));
+    if let Ok(result) = timeout(SLOW, &mut first).await {
+        return result;
+    }
+    crate::observe::incident(stage, "slow", None);
+    let (value, _) = futures::future::select_ok([first, Box::pin(request(1))]).await?;
+    Ok(value)
 }
 
 fn status(code: StatusCode, login: bool) -> Result<()> {
@@ -38,11 +52,12 @@ async fn send<T: DeserializeOwned>(
     host: &'static str,
     request: Request<Full<Bytes>>,
     login: bool,
+    choice: usize,
 ) -> Result<T> {
     #[cfg(not(test))]
-    let stream = tls(host).await?;
+    let stream = tls(host, choice).await?;
     #[cfg(test)]
-    let stream = fixture::stream(host)?;
+    let stream = fixture::stream(host, choice)?;
     let (mut sender, connection) = http1::Builder::new()
         .max_buf_size(64 * 1024)
         .handshake(TokioIo::new(stream))
@@ -166,7 +181,7 @@ pub(super) async fn authorize(hardware: &str, kind: Authorization<'_>) -> Result
     let request = form(hardware, kind)?;
     let result = timeout(
         Duration::from_secs(12),
-        send::<Grant>(OAUTH, request, login),
+        send::<Grant>(OAUTH, request, login, 0),
     )
     .await
     .map_err(|_| Fault("timeout"))??;
@@ -195,6 +210,7 @@ impl Api<'_> {
         path: &'static str,
         method: Method,
         body: Bytes,
+        choice: usize,
     ) -> Result<T> {
         let mut auth = hyper::header::HeaderValue::from_str(&format!("Bearer {}", self.access))
             .map_err(|_| UNAVAILABLE)?;
@@ -204,7 +220,7 @@ impl Api<'_> {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(body))
             .map_err(|_| UNAVAILABLE)?;
-        timeout(Duration::from_secs(12), send(host, request, false))
+        timeout(Duration::from_secs(12), send(host, request, false, choice))
             .await
             .map_err(|_| Fault("timeout"))?
     }
@@ -216,6 +232,7 @@ impl Api<'_> {
             "/clients_api/session",
             Method::POST,
             body.to_string().into(),
+            0,
         )
         .await?;
         Ok(())
@@ -224,7 +241,7 @@ impl Api<'_> {
     pub(super) async fn list(&self) -> Result<Devices> {
         let (legacy, directory) = tokio::join!(
             biased;
-            self.call::<Devices>(API, "/clients_api/ring_devices", Method::GET, Bytes::new()),
+            self.call::<Devices>(API, "/clients_api/ring_devices", Method::GET, Bytes::new(), 0),
             async {
                 let check = crate::observe::start("ring_shared");
                 let request = self.call::<Directory>(
@@ -232,6 +249,7 @@ impl Api<'_> {
                     "/device_info/v3/devices",
                     Method::GET,
                     Bytes::new(),
+                    0,
                 );
                 let result = timeout(Duration::from_secs(4), request)
                     .await
@@ -247,6 +265,10 @@ impl Api<'_> {
     }
 
     pub(super) async fn ticket(&self) -> Result<Zeroizing<String>> {
+        hedged("ring_ticket", |choice| self.request_ticket(choice)).await
+    }
+
+    async fn request_ticket(&self, choice: usize) -> Result<Zeroizing<String>> {
         #[derive(Deserialize)]
         struct Reply {
             ticket: String,
@@ -257,6 +279,7 @@ impl Api<'_> {
                 "/api/v1/clap/ticket/request/signalsocket",
                 Method::POST,
                 Bytes::new(),
+                choice,
             )
             .await?;
         if reply.ticket.is_empty() || reply.ticket.len() > 16384 {

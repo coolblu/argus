@@ -28,11 +28,13 @@ pub(super) fn endpoint(address: SocketAddr) -> bool {
 
 pub(super) type Channel = TlsStream<TcpStream>;
 
-pub(super) async fn tls(host: &'static str) -> Option<Channel> {
-    let address = lookup_host((host, 443))
-        .await
-        .ok()?
-        .find(|addr| endpoint(*addr))?;
+fn pick(addresses: impl Iterator<Item = SocketAddr>, choice: usize) -> Option<SocketAddr> {
+    let usable = addresses.filter(|a| endpoint(*a)).collect::<Vec<_>>();
+    usable.get(choice % usable.len().max(1)).copied()
+}
+
+pub(super) async fn tls(host: &'static str, choice: usize) -> Option<Channel> {
+    let address = pick(lookup_host((host, 443)).await.ok()?, choice)?;
     let socket = TcpStream::connect(address).await.ok()?;
     let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
@@ -46,4 +48,20 @@ pub(super) async fn tls(host: &'static str) -> Option<Channel> {
         .connect(server, socket)
         .await
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_choice_uses_another_public_address_when_there_is_one() {
+        let at = |last: u8| SocketAddr::from(([1, 1, 1, last], 443));
+        let private = SocketAddr::from(([10, 0, 0, 1], 443));
+        let several = [private, at(1), at(2)];
+        assert_eq!(pick(several.into_iter(), 0), Some(at(1)));
+        assert_eq!(pick(several.into_iter(), 1), Some(at(2)));
+        assert_eq!(pick([private, at(1)].into_iter(), 1), Some(at(1)));
+        assert_eq!(pick([private].into_iter(), 1), None);
+    }
 }

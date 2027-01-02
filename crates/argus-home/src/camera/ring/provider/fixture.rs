@@ -21,19 +21,22 @@ struct Exchange {
     route: &'static str,
     status: u16,
     response: Value,
+    choice: usize,
 }
+
+const STALLED: u16 = 0;
 
 tokio::task_local! {
     static WIRE:RefCell<VecDeque<Exchange>>;
 }
 
-pub(super) fn stream(host: &str) -> Result<DuplexStream> {
+pub(super) fn stream(host: &str, choice: usize) -> Result<DuplexStream> {
     let exchange = WIRE
         .try_with(|q| q.borrow_mut().pop_front())
         .ok()
         .flatten()
         .ok_or(UNAVAILABLE)?;
-    assert_eq!(exchange.host, host);
+    assert_eq!((exchange.host, exchange.choice), (host, choice));
     let (client, server) = duplex(8192);
     tokio::spawn(async move {
         let respond = service_fn(|req| reply(req, &exchange));
@@ -97,6 +100,9 @@ async fn reply(
     } else {
         assert_eq!(data.len(), 0);
     }
+    if step.status == STALLED {
+        std::future::pending::<()>().await;
+    }
     let mut response = Response::new(Full::new(Bytes::from(step.response.to_string())));
     *response.status_mut() = hyper::StatusCode::from_u16(step.status)
         .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
@@ -114,6 +120,7 @@ fn authorize(status: u16) -> Result<Exchange> {
         route: "/oauth/token",
         status,
         response,
+        choice: 0,
     })
 }
 
@@ -123,6 +130,7 @@ fn register() -> Exchange {
         route: "/clients_api/session",
         status: 201,
         response: json!({}),
+        choice: 0,
     }
 }
 
@@ -132,6 +140,7 @@ fn devices() -> Exchange {
         route: "/clients_api/ring_devices",
         status: 200,
         response: json!({"authorized_doorbots":[{"id":123_456,"description":"Porch"}]}),
+        choice: 0,
     }
 }
 
@@ -174,6 +183,51 @@ async fn connect(link: &Connection, remember: bool) -> Result<Value> {
     Ok(result)
 }
 
+fn ticket(status: u16, value: &str, choice: usize) -> Exchange {
+    Exchange {
+        host: SIGNAL,
+        route: "/api/v1/clap/ticket/request/signalsocket",
+        status,
+        response: json!({"ticket":value}),
+        choice,
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_ticket_is_overtaken_without_waiting_for_its_timeout() -> Result<()> {
+    let wire = VecDeque::from([ticket(STALLED, "lost", 0), ticket(200, "fresh", 1)]);
+    WIRE.scope(RefCell::new(wire), async {
+        let hardware = random_id()?;
+        let api = super::Api {
+            hardware: &hardware,
+            access: "synthetic",
+        };
+        let value = tokio::time::timeout(std::time::Duration::from_secs(4), api.ticket())
+            .await
+            .map_err(|_| Fault("test_stalled"))??;
+        assert_eq!(value.as_str(), "fresh");
+        assert!(WIRE.with(|q| q.borrow().is_empty()));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_refused_ticket_is_reported_without_asking_again() -> Result<()> {
+    let wire = VecDeque::from([ticket(401, "", 0), ticket(200, "unused", 1)]);
+    WIRE.scope(RefCell::new(wire), async {
+        let hardware = random_id()?;
+        let api = super::Api {
+            hardware: &hardware,
+            access: "synthetic",
+        };
+        assert_eq!(api.ticket().await.err(), Some(Fault("ring_expired")));
+        assert_eq!(WIRE.with(|q| q.borrow().len()), 1);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn temporary_login_exposes_one_preview_and_does_not_survive_a_restart() -> Result<()> {
     let wire = VecDeque::from([
@@ -187,6 +241,7 @@ async fn temporary_login_exposes_one_preview_and_does_not_survive_a_restart() ->
             route: "/api/v1/clap/ticket/request/signalsocket",
             status: 200,
             response: json!({"ticket":random_id()?}),
+            choice: 0,
         },
     ]);
     WIRE.scope(RefCell::new(wire), async {
@@ -273,6 +328,7 @@ async fn denied_connection_leaves_no_authorization_or_automatic_retry() -> Resul
             route: "/clients_api/session",
             status: 403,
             response: json!({}),
+            choice: 0,
         },
     ]);
     WIRE.scope(RefCell::new(wire), async {
@@ -295,6 +351,7 @@ fn shared(status: u16, response: Value) -> Exchange {
         route: "/device_info/v3/devices",
         status,
         response,
+        choice: 0,
     }
 }
 
@@ -330,6 +387,7 @@ async fn a_shared_doorbell_can_be_selected_when_the_legacy_list_is_empty() -> Re
             route: "/api/v1/clap/ticket/request/signalsocket",
             status: 200,
             response: json!({"ticket":random_id()?}),
+            choice: 0,
         },
         empty_devices(),
         shared(200, json!({"devices":[]})),

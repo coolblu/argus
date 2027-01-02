@@ -2,7 +2,7 @@ use super::super::STREAM;
 use super::{
     Fault, Result, UNAVAILABLE,
     peer::Peer,
-    provider::{Channel, USER_AGENT, tls},
+    provider::{Channel, USER_AGENT, hedged, tls},
     random_id,
 };
 use crate::observe;
@@ -320,7 +320,8 @@ pub(super) struct Call {
 
 impl Call {
     pub(super) async fn channel() -> Result<Channel> {
-        observe::start("ring_signal_tls").result(tls(HOST).await)
+        let connect = hedged("ring_signal_tls", |choice| tls(HOST, choice));
+        observe::start("ring_signal_tls").result(connect.await)
     }
 
     pub(super) async fn open(

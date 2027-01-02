@@ -170,7 +170,7 @@ async fn notify(app: &Arc<Service>, device: &Device, c: &Client) -> Result<()> {
     let sub = subscription(&device.record)?;
     let host = provider(&sub.endpoint)?;
     let req = prepare(c, &sub)?;
-    let socket = outbound::tls(host).await.ok_or(DELIVERY)?;
+    let socket = outbound::tls(host, 0).await.ok_or(DELIVERY)?;
     let db = app.library.clone();
     let recipient = device.clone();
     if !spawn_blocking(move || db.alert_current(&recipient)).await?? {
