@@ -11,6 +11,7 @@ import tarfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+RING_OPENSSL = os.environ.get("ARGUS_RING_OPENSSL") == "1"
 MEDIA = re.compile(r"ff(?:mpeg|probe|play)|(?:^|[^a-z0-9])(?:lib)?(?:avcodec|avformat|avfilter|avutil|avdevice|swscale|swresample|postproc)(?:$|[^a-z])", re.I)
 
 
@@ -51,7 +52,8 @@ def check_pair(folder):
             raise SystemExit(f"Expected a regular executable for {name}")
         dynamic = output("readelf", "-dW", binary)
         needed = set(re.findall(r"\(NEEDED\).+?\[(.*?)\]", dynamic))
-        if not needed or needed - allowed or re.search(r"\((?:RPATH|RUNPATH|AUDIT|FILTER|AUXILIARY)\)", dynamic):
+        required = {"libssl.so.3", "libcrypto.so.3"} if RING_OPENSSL and name == "argus-home" else set()
+        if not needed or not required <= needed or needed - allowed - required or re.search(r"\((?:RPATH|RUNPATH|AUDIT|FILTER|AUXILIARY)\)", dynamic):
             raise SystemExit(f"Unexpected runtime linkage for {name}: {sorted(needed)}")
         print(name, *sorted(needed))
     recorder = folder.resolve() / "argus-recorder"
@@ -69,7 +71,13 @@ def check_deb(path):
         raise SystemExit("Unexpected package relationships")
     deps = output("dpkg-deb", "--field", path, "Depends")
     names = {re.sub(r"\s*\(>= [^()]+\)$", "", p.strip()) for p in deps.split(",")}
-    if names != {"util-linux", "libc6", "libgcc-s1"}:
+    expected = {"util-linux", "libc6", "libgcc-s1"}
+    if RING_OPENSSL:
+        expected.add("libssl3t64")
+    version = output("dpkg-deb", "--field", path, "Version").strip()
+    if version.endswith("+openssl") != RING_OPENSSL:
+        raise SystemExit("The Ring backend does not match the package variant")
+    if names != expected:
         raise SystemExit(f"Unexpected Debian dependencies: {sorted(names)}")
     for part, dirs, files, mode in [
         ("--ctrl-tarfile", {"."}, {"control"}, 0o644),

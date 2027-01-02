@@ -1,8 +1,8 @@
 # Argus Home
 
 Argus Home is a private Linux camera library. Its web app, SQLite
-catalog, video-only MP4 writer and native picture verifier work with
-compatible local RTSP feeds and finished video. Home has its own
+catalog, MP4 writer and native picture verifier work with
+compatible local RTSP feeds, optional Ring Live View and finished video. Home has its own
 library. Keep older recorder archives in their original locations.
 
 ## Start with one camera
@@ -18,7 +18,7 @@ be elsewhere on Tailscale. There is no inventory file to prepare.
    Port 554 is an editable suggestion when only ONVIF was announced.
    Use **Set up another way** for a complete address.
 2. Choose the brand. Select **Shared by a bridge** for a stream supplied
-   by another device. Nest and Ring require this setting. **Test
+   by another device. Nest and Ring RTSP sources require a bridge. **Test
    connection** requests a short video sample only from the selected
    source. Test a battery camera sparingly.
 3. Confirm the picture, name it, and choose **Save camera**. Discovery
@@ -47,7 +47,7 @@ an RTSP feed exists. The brand guides offer these options.
 | eufy | Check the label and lens. On a supported model use [NAS (RTSP)](https://service.eufy.com/article-description/Device-NAS-RTSP-Configuration-Guide) only if already published. T8170 / `SoloCam S340` has a separate bridge path. Solar power alone cannot establish continuous operation. |
 | Vivint | Choose a camera, Smart Hub, door or window, glass break or motion sensor. Keep monitoring and panel settings intact. An IP address cannot establish video access or playback rights. |
 | Google Nest | Confirm Google Home shows a current picture, and check power. An existing bridge must renew [Google’s stream sessions](https://developers.google.com/nest/device-access/traits/device/camera-live-stream). |
-| Ring | Check Live View independently of saved events. With [ring-mqtt](https://github.com/tsightler/ring-mqtt/wiki/Video-Streaming), use `_live`. The `_event` feed plays an earlier recording. |
+| Ring | Try the [optional Ring connection](#connect-ring) for Live View. Check live video independently of saved events. With [ring-mqtt](https://github.com/tsightler/ring-mqtt/wiki/Video-Streaming), use `_live`. The `_event` feed plays an earlier recording. |
 
 Existing saved videos have a separate path under **Recordings**.
 The first successful import creates the chosen camera and its clip
@@ -56,6 +56,72 @@ later without replacing its imported clips.
 
 See the [camera research](camera-research.md) for capability limits.
 No synthetic test certifies a physical camera or firmware version.
+
+### Connect Ring
+
+On a private HTTPS recorder, the owner can open **Cameras → Ring →
+Connect Ring**. Start from **Add camera** if you already have cameras.
+No local search or subscription purchase is part of setup. First confirm
+that [Live View](https://ring.com/support/articles/sjo2f/Using-Live-View)
+works in Ring. A separate Ring Shared User can limit the account's access
+to the cameras you choose.
+
+1. Sign in through your own trusted recorder. Complete Ring verification
+   if prompted. **Stay connected** is off by default.
+2. Choose a camera for a short video-only preview. Check the picture.
+3. Choose **Save camera** to let everyone with Argus access watch and
+   record that camera. Recording requires a separate action and available
+   recording storage. Other camera names stay in the owner's picker.
+
+For shared homes, Argus combines Ring's camera list with its newer
+device list and shows each camera once. When the newer list is unavailable,
+cameras from the original list are still available. If a saved camera is
+missing from an incomplete list, the next recording attempt checks Ring
+again. It never uses a stale camera entry. **Try again** refreshes the
+list without opening video. If there are still no cameras, check
+Live View in the Ring app under the same account and location.
+
+This experimental community connection uses Ring's cloud. Ring can change
+or decline it. The recorder contacts Ring only for explicit account or
+camera requests. It needs outgoing HTTPS, secure WebSocket signaling and
+UDP to public IPv4 media endpoints. During a video request, the recorder
+also tries an [Amazon Kinesis STUN server](https://docs.aws.amazon.com/kinesisvideostreams-webrtc-dg/latest/devguide/troubleshooting.html)
+over UDP 443 to learn its public address. This sends a random request ID
+and no camera or account data. If unavailable, Argus still tries direct
+media negotiation. Networks that require a relay may fail.
+It does not require a public callback,
+a forwarded port, a local bridge or another process. A saved direct Ring
+camera can send H.264 video and Opus audio on demand. Camera, account
+and browser support vary. Ring handles doorbell and motion notifications,
+Quick Replies and device controls. Some cameras may pause Ring motion alerts
+while Live View is active. **Until stopped** keeps Live View in use. For
+Ring alerts, stop that recording, close any viewers and check the Ring app
+with a known event. See the [community report](https://github.com/tsightler/ring-mqtt/wiki/Frequently-Asked-Questions-%28FAQ%29).
+Argus does not change Ring's detection settings, send events to Ring or
+retrieve cloud recordings. Use **Other options** for an existing bridge.
+
+The recorder handles sign-in details in memory and never saves your Ring
+password. One account can be linked at a time. Without **Stay connected**,
+restart requires sign-in again. With it, the recorder stores renewable
+Ring access and a device identifier in `data/ring-access.v1.json` with
+mode `0600`. The file has no separate at-rest encryption. The recorder
+user, Linux administrators and anyone with a copy of that file may gain
+account access. Exclude it from backups, support bundles and logs.
+The vendor may authorize broader account rights than Argus uses.
+
+Open **Ring → Disconnect Ring** to end linked views for everyone and remove
+local authorization. Saved camera entries and previous clips remain.
+Reconnecting the same devices restores access to saved entries. Remove
+unwanted entries before reconnecting. To revoke access at Ring, review
+authorized devices in Ring Control Center. Never share sign-in details,
+verification codes or provider responses in bug reports.
+
+If saved Ring access is unreadable, Argus leaves the file alone and
+disables the connection. Revoke the recorder's access in Ring Control
+Center. When the recorder is idle, a Linux administrator can stop Home,
+move only its own regular, single-link access file into a private
+quarantine outside the data directory, then restart Home and reconnect.
+Leave unexpected ownership or links for an administrator to investigate.
 
 ### Already have a bridge?
 
@@ -86,9 +152,55 @@ not encrypted separately at rest. A local RTSP feed may be unencrypted on
 the camera network. Use a trusted segment and keep the source’s own
 authentication enabled.
 
+## Using Live View
+
+Choose **Live view** on a saved camera. On a direct Ring camera, tap
+the picture to open Live View. The picture can be from an older recording.
+Tap the clip count to see saved footage. Playback starts muted.
+**Sound** controls listening on this device. It does not mute a recording.
+On a direct Ring connection, **Record** saves video with the camera's
+audio when available. Everyone with access to the library can play and
+download it. Check permissions and inform people who may be recorded.
+
+- Use **Talk** to request microphone permission and open the doorbell
+  speaker when the camera and browser support it. Only one viewer can
+  talk at a time. Choose **Mute mic** to stop. Changing cameras, leaving
+  the view or backgrounding the app turns off this microphone. Argus
+  does not mix the outgoing microphone into the recording. Sound heard
+  by the camera itself can be recorded, including the doorbell speaker.
+- Pinch or double-tap to zoom, then drag to pan. The zoom control cycles
+  through 1×, 2× and 4×. **Save snapshot** downloads a full frame to your
+  device. Full screen and picture in picture depend on the browser.
+  Use the camera name to switch between available live cameras.
+- The live player holds a short buffer for late packets. A gap in incoming
+  sound keeps the picture playing. The Sound button stays responsive
+  during gaps and applies your choice as soon as camera audio returns.
+  When a large video frame arrives late, Argus can send earlier complete
+  frames with their sound first. Existing viewers can finish the valid
+  part before a break. New viewers wait for fresh, decodable video.
+  When a direct Ring stream changes H.264 quality, compatible browsers
+  keep playing queued video and sound during the switch. Older players
+  may need to reload. After missing video, playback resumes at a complete
+  key frame. The timeline marks the break between the saved portions.
+  It tries short fragments first. If the browser cannot play
+  them, it tries complete groups with more delay, then still pictures.
+  Pictures marked **Last image** can be old. A live preview is not proof
+  of a recording. Storage uses verified video groups and checks the
+  framing and timing of compressed audio without listening to it.
+- For a powered direct Ring camera, choose **Record → Until stopped** on
+  the camera card. Recording continues after you close the app. Tap the
+  camera to join that recording. Argus sends recent video with the first
+  response when available. Joining does not open a new Ring call.
+- **Record** in a direct Ring view starts saving at the next independent
+  video group. An immediate stop can leave no complete group to save.
+  **Leave** exits without stopping a recording. **Stop** ends the shared
+  recording. Check **Recordings** for what was saved.
+
 ## A shared household
 
-Every authorized account has the same access to the recorder. Adding a
+Authorized users share the library. The recorder owner alone manages
+the Ring account and chooses its cameras. Drive setup has its own
+[permissions](storage.md). Adding a
 camera, changing storage settings, starting or stopping a recording, and
 deleting footage affect everyone. Pins are local to this browser.
 Search, date filters and **Admin mode** are independent in each tab.
@@ -96,7 +208,11 @@ The Admin toggle controls visibility. It grants no extra permissions.
 See [diagnostics](observability.md) for Linux graphs, stage timings and
 agent reports.
 
-Multiple viewers can join a local camera's current short live session.
+Multiple viewers can join the same camera session. Each direct Ring view
+uses a separate handle. The recorder releases silent viewers after 25 seconds
+without a request, checked every five seconds. Starting or stopping a session,
+starting a recording and opening the microphone refresh the private viewer
+check. Continuing media requests reuse the existing five-second identity cache.
 Each viewer leaves independently. The shared deadline does not extend
 when another viewer joins. A viewer leaving a recording in progress
 does not end the recording.
@@ -106,21 +222,81 @@ does not end the recording.
 - **Testing and viewing** do not save video. A test ends at a suitable
   group boundary or after a brief sequence of forward-ordered frames.
   A usable short sample that ended early carries a warning. Missing packets
-  fail the test. Live view runs for up to 30 seconds. Closing it requests
-  an early stop when the last registered viewer leaves.
-- **Record** offers 15, 30, 60 or 120 seconds. A supported wired eufy feed
-  explicitly set to Continuous Mode, or a suitable Vivint or standard RTSP
-  feed, also offers recording until stopped. Only the latter sessions
-  resume on service restart. Timed sessions do not imply automatic motion
-  detection. Allow two minutes between successful sessions on Ring and
+  fail the test. Live view allows up to ten minutes for direct Ring cameras
+  and 30 seconds for local feeds. Ring can end a session earlier. The last
+  viewer leaving requests an early stop when no recording is in progress.
+- **Record** offers 15, 30, 60 or 120 seconds and, for direct Ring cameras,
+  ten minutes. **Until stopped** is available for direct Ring, supported wired
+  eufy cameras set to Continuous Mode and suitable Vivint or standard RTSP
+  feeds. This setting persists across a restart. The selected drive and camera
+  must be available, and Ring needs a saved connection to resume.
+  Allow two minutes between successful sessions on Ring bridges and
   non-continuous eufy feeds.
+- **Recordings** groups camera footage by local date saved. Open a day to
+  scrub across files, jump ten seconds or choose a motion time. Use
+  **Current file** for individual file actions. Imports stay separate.
+  The timeline marks measured gaps, held pictures and separate sessions.
+  The time between sessions is an estimate from the last saved group
+  and the first group of the next session. It is shown separately from
+  gaps on the same camera clock. Clock labels use the recorder's arrival
+  times. Seeking and the timeline use the original media durations.
+  Supported browsers read ahead across files using the same decoder. Argus
+  remuxes verified groups in memory without re-encoding or writing a second
+  copy. To join video and Opus tracks after a seek, playback holds the last
+  picture or supplies silence to the next shared 2.5 ms boundary. It keeps
+  every remaining sample. Saved files and coverage figures stay unchanged.
+  Two replay readers can run at once. Other viewers, incompatible
+  browsers and large files can use ordinary playback with a brief pause
+  between files.
+  A direct Ring camera shows **Saving delayed** if no new group has
+  been saved for over six seconds during active recording. **Review gaps**
+  opens the camera's recordings after a reported interruption.
+  File times for older recordings are estimates. Missing timing information
+  cannot establish continuous coverage.
+- **Motion** marks changes in verified Ring and RTSP pictures. A marker
+  can trail Live View by a group. The detector combines nearby changes
+  across consecutive pictures and groups activity within one second.
+  It opens no extra camera connection. Lighting and weather can cause
+  false detections. Brief or distant movement can be missed. Activity
+  during a video gap is unknown. There is no person recognition.
+- Use the bell to choose in-app notices or opt in to background alerts
+  on this browser. On iPhone, add Argus to your Home Screen, open it there
+  and allow notifications when prompted. Alerts require a running
+  recording. They never start one. Each member manages their own devices.
+  A notification opens Recordings and requires access to Argus.
+- For **Until stopped**, Argus starts a replacement Ring call after nine
+  minutes. It checks the overlapping video and, when present, audio against
+  the current stream before switching. Only one call supplies the recording
+  and speaker at a time. If the first replacement is unavailable or does
+  not match, Argus tries again at nine minutes and 30 seconds. If both
+  attempts fail, it keeps receiving the working call until you stop it,
+  the source ends or the stream stalls. Ring can end the camera stream
+  across overlapping calls. Network loss and reconnects can leave gaps.
+  After at least 30 seconds saved on a direct Ring connection, Argus
+  retries a dropped call immediately. It can connect while it combines the
+  previous clips. It starts receiving new video once storage is ready.
+  If a queue fills, Argus keeps the last complete group for storage and
+  reports the interruption. Short attempts and full queues back off from
+  two seconds to one minute. When a sound packet is late at a video
+  boundary, the recorder can wait up to 220 ms more for it while Live
+  View continues. If the saved files cannot be combined due to timing,
+  size or a format change, Argus keeps the originals and continues.
+  A failed write still stops the recording.
+  Review interruptions and recorded coverage. This mode needs sustained
+  internet access and can drain a battery. Recording stops if storage
+  fills or access is revoked.
 - Four active camera sessions share two verification slots, a single
   import slot and bounded queues. A slow reader or a transport gap is
   reported. Complete verified groups can survive a disconnect. Compatible
   groups are combined without crossing a known interruption. Missing video
-  remains unknown.
-- Input is one H.264 or HEVC video track. The live reader expects RTP
-  with a 90 kHz video clock over RTSP/TCP. Imports accept supported,
+  remains unknown. Short groups are written promptly for recovery, then
+  joined into files of up to two minutes within the payload and format
+  limits. The recording timeline spans those files. During Ring video
+  loss, a jump to a later keyframe or an unexpected close, the recorder can keep up to four
+  seconds of available sound. It marks the held picture and excludes it from
+  motion detection. A playing file can still contain a video or audio gap.
+- Local streams use a single H.264 or HEVC video track with a 90 kHz
+  RTP clock over RTSP/TCP. Direct Ring uses WebRTC. Imports accept supported,
   unencrypted, self-contained MP4, M4V and MOV files. Limit each to
   192 MiB, 54,000 pictures, 4 MiB per picture and 4096 × 2160 coded
   dimensions. A batch can contain up to 200 videos. Ring ZIP imports
@@ -128,7 +304,7 @@ does not end the recording.
 - The browser preview uses its own decoder. Some browsers cannot play
   HEVC. A JPEG test image and a verified file download can still be
   available. Prefer H.264 when multiple compatible profiles exist.
-- Keep the original export. The library saves video without sound,
+- Keep the original export. The importer saves video without sound,
   preserves supported sample timing and rotation, and discards unrelated
   metadata. The displayed save time is the recorder’s time. It is not
   evidence of when an imported event happened.
@@ -198,7 +374,35 @@ capture and playback checks. Neither has an `FFmpeg` fallback. See
 [offline acceptance and reference tests](ci.md#local-checks).
 
 The home service runs a separate, resource-limited native reader via
-`/usr/bin/prlimit`. Production authorization uses
+`/usr/bin/prlimit`. For camera groups, Home requests a 48 by 27 brightness
+grid for each decoded frame from the same reader. The samples stay in
+memory. The catalog stores detected intervals and timing metadata, including
+held-picture ranges in 90 kHz ticks. Camera media is remuxed without
+re-encoding. Where possible the recorder uses marked silence to preserve
+sound timing.
+
+### Background alerts
+
+Production Home creates a private Web Push identity on the first setup
+request. Treat the catalog and backups as private. Device registrations
+include the subscription, the Tailscale member and the peer address.
+Access is checked again before delivery. The recorder sends an encrypted
+generic motion message through the browser's Apple, Google or Mozilla
+push service. It excludes footage, camera names and home addresses.
+The provider can observe delivery timing and network addresses. No
+inbound public port, relay account or Argus cloud service is required.
+The laboratory server cannot register or send notifications.
+
+There is room for 32 registrations. Open Argus on each opted-in device at
+least once every 30 days to renew. On a shared browser, only the registered
+member can renew. If someone else explicitly turns on alerts in that
+browser, the registration moves to them. Each browser profile has a
+single subscription. Disable alerts on that device to remove it. Browser settings and device power policies can delay or suppress
+delivery. Updates are limited to once per camera per 20 seconds. An
+unavailable provider or a full notification queue can drop a notice
+while recording continues.
+
+Production authorization uses
 `/usr/bin/tailscale whois --json`. The private library belongs to one
 existing Linux account. Anyone controlling that account, the system
 administrator or the disk can access the data. Take appropriate backups.
@@ -302,6 +506,16 @@ Closing the dialog discards its results. The isolated test listener never
 sends discovery traffic. No daemon or additional inbound listener is needed.
 
 ## Dependencies
+
+Ring support uses `str0m` for WebRTC, `h264-reader` for picture dimensions,
+`tokio-rustls` for TLS, `getrandom` for connection identifiers and `zeroize`
+for clearing sensitive buffers. Each uses MIT or Apache-2.0 terms.
+`tokio-tungstenite` (MIT) handles WebSocket signaling. `webpki-roots`
+(CDLA-Permissive-2.0) supplies trust anchors. Both transports use AWS-LC,
+which builds native code and includes ISC, Apache-2.0 and other notices.
+These dependencies increase compile time and binary size. Each active
+stream uses a UDP socket, a signaling connection and bounded recording
+queues. Idle cameras need no polling service.
 
 The native build uses `simple-dns` (MIT) for DNS records and `roxmltree`
 (MIT or Apache-2.0) for namespace-aware ONVIF XML parsing. These compile

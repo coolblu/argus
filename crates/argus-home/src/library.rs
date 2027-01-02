@@ -1,9 +1,10 @@
 pub(super) mod devices;
+pub(super) mod notifications;
 pub(super) mod storage;
 use crate::{
     fault::{Fault, Result},
     media::{self, Movie},
-    observe,
+    motion, observe,
     verify::Checked,
 };
 use axum::body::Bytes;
@@ -67,8 +68,60 @@ pub(super) struct Totals {
     state: &'static str,
 }
 
+#[derive(serde::Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub(super) struct Timing {
+    pub(super) start_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) end_ms: Option<u64>,
+    pub(super) before_ms: u64,
+    pub(super) interrupted: bool,
+    pub(super) fill_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) holds: Vec<[u64; 2]>,
+    #[serde(default)]
+    pub(super) silent: bool,
+}
+
+impl Timing {
+    fn combine(parts: &[Clip]) -> Result<Option<Self>> {
+        let first = parts.first().ok_or(Fault("missing"))?;
+        let mut timing = first.timing.clone();
+        let mut offset = first.duration;
+        for part in parts.iter().skip(1) {
+            if part
+                .timing
+                .as_ref()
+                .is_some_and(|t| t.interrupted || t.before_ms > 0)
+            {
+                return Err(Fault("timing"));
+            }
+            if let (Some(previous), Some(current)) = (&mut timing, &part.timing) {
+                if previous.silent != current.silent {
+                    return Err(Fault("changed_profile"));
+                }
+                previous.end_ms = Some(current.end_ms.unwrap_or_else(|| {
+                    current.start_ms.saturating_add(part.duration.div_ceil(90))
+                }));
+                previous.fill_ms = previous.fill_ms.saturating_add(current.fill_ms);
+                for &[start, end] in &current.holds {
+                    if start >= end || end > part.duration {
+                        return Err(Fault("timing"));
+                    }
+                    previous.holds.push([offset + start, offset + end]);
+                }
+            } else {
+                timing = None;
+            }
+            offset += part.duration;
+        }
+        Ok(timing)
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub(super) struct Clip {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) timing: Option<Timing>,
     pub(super) id: i64,
     pub(super) camera: i64,
     pub(super) saved: u64,
@@ -81,6 +134,8 @@ pub(super) struct Clip {
     pub(super) depth: u8,
     pub(super) bytes: u64,
     pub(super) sequence: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) motion: Option<motion::Events>,
     #[serde(skip)]
     path: String,
     #[serde(skip)]
@@ -94,12 +149,27 @@ pub(super) struct Clip {
 }
 
 fn clip(row: &Row<'_>) -> rusqlite::Result<Clip> {
+    let duration = row.get("duration")?;
+    let motion = row
+        .get::<_, Option<String>>("motion")?
+        .and_then(|value| serde_json::from_str::<motion::Events>(&value).ok())
+        .filter(|events| {
+            events
+                .iter()
+                .all(|&[start, end]| start < end && end <= duration)
+                && events.windows(2).all(|w| w[0][1] <= w[1][0])
+        });
+    let timing = row
+        .get::<_, Option<String>>("timing")?
+        .and_then(|value| serde_json::from_str::<Timing>(&value).ok());
     Ok(Clip {
+        timing,
+        motion,
         id: row.get("id")?,
         camera: row.get("camera")?,
         saved: row.get("saved")?,
         origin: row.get("origin")?,
-        duration: row.get("duration")?,
+        duration,
         frames: row.get("frames")?,
         width: row.get("width")?,
         height: row.get("height")?,
@@ -211,6 +281,20 @@ impl Library {
             tx.commit()?;
         }
         db.execute_batch(SCHEMA)?;
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='motion')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute_batch("ALTER TABLE clips ADD COLUMN motion TEXT")?;
+        }
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='timing')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute_batch("ALTER TABLE clips ADD COLUMN timing TEXT")?;
+        }
         drives.activate(&db)?;
         let library = Self {
             drives,
@@ -416,19 +500,20 @@ impl Library {
         from: u64,
         until: u64,
         before: i64,
+        limit: usize,
     ) -> Result<Vec<Clip>> {
         if camera < 0 || before <= 0 || from >= until || until > i64::MAX.unsigned_abs() {
             return Err(Fault("range"));
         }
         let db = self.connection()?;
         let query = if camera == 0 {
-            "SELECT * FROM clips WHERE ?1=0 AND saved>=?2 AND saved<?3 AND id<?4 ORDER BY id DESC LIMIT 49"
+            "SELECT * FROM clips WHERE ?1=0 AND saved>=?2 AND saved<?3 AND id<?4 ORDER BY id DESC LIMIT ?5"
         } else {
-            "SELECT * FROM clips WHERE camera=?1 AND saved>=?2 AND saved<?3 AND id<?4 ORDER BY id DESC LIMIT 49"
+            "SELECT * FROM clips WHERE camera=?1 AND saved>=?2 AND saved<?3 AND id<?4 ORDER BY id DESC LIMIT ?5"
         };
         let mut stmt = db.prepare(query)?;
         Ok(stmt
-            .query_map(params![camera, from, until, before], clip)?
+            .query_map(params![camera, from, until, before, limit + 1], clip)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -484,12 +569,26 @@ impl Library {
         Ok(())
     }
 
-    pub(super) fn consolidate(&self, parts: &[Clip]) -> Result<Clip> {
+    pub(super) fn consolidate(&self, parts: &[Clip]) -> Result<Option<Clip>> {
+        let result = observe::start("consolidate").result(self.merge(parts));
+        match result {
+            Ok(clip) => Ok(Some(clip)),
+            Err(Fault(code @ ("timing" | "changed_profile" | "size"))) => {
+                observe::incident("preserve_parts", code, parts.first().map(|p| p.camera));
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn merge(&self, parts: &[Clip]) -> Result<Clip> {
         let first = parts.first().ok_or(Fault("missing"))?;
         let mut frames = Vec::new();
         let mut profile = None;
+        let mut sound: Option<media::sound::Sound> = None;
         let mut ticks = 0_i64;
         let mut lengths = Vec::new();
+        let mut events = None;
         for item in parts {
             if item.camera != first.camera
                 || item.sequence != first.sequence
@@ -515,22 +614,37 @@ impl Library {
             {
                 return Err(Fault("changed"));
             }
+            if !frames.is_empty() && sound.is_some() != parsed.sound.is_some() {
+                return Err(Fault("changed_profile"));
+            }
+            if let Some(audio) = parsed.sound.take() {
+                sound.get_or_insert_default().append(audio)?;
+            }
             let origin = parsed.frames[0].time;
             for frame in &mut parsed.frames {
                 frame.time = frame.time - origin + ticks;
+            }
+            if let Some(found) = &item.motion {
+                let offset = u64::try_from(ticks)?;
+                let merged = events.get_or_insert_with(Vec::new);
+                for &[start, end] in found {
+                    motion::mark(merged, offset + start, offset + end);
+                }
             }
             ticks += i64::try_from(item.duration)?;
             frames.extend(parsed.frames);
             lengths.extend(parsed.lengths);
         }
-        let movie = Movie::new(profile.ok_or(Fault("missing"))?, frames, 90_000, lengths)?;
+        let mut movie = Movie::new(profile.ok_or(Fault("missing"))?, frames, 90_000, lengths)?;
+        movie.sound = sound;
         let data = axum::body::Bytes::from(movie.mp4()?);
-        let copy = media::parse(&data)?;
+        let copy = media::recorded(&data)?;
         if copy.duration() != movie.duration()
             || copy.frames.len() != movie.frames.len()
             || copy.scale != movie.scale
             || copy.lengths != movie.lengths
             || copy.format != movie.format
+            || copy.sound != movie.sound
             || copy
                 .frames
                 .iter()
@@ -540,7 +654,10 @@ impl Library {
             return Err(Fault("verification"));
         }
         let poster = self.poster(first.id)?;
+        let timing = Timing::combine(parts)?;
         let checked = Checked {
+            timing,
+            motion: events,
             video: data,
             poster,
             width: first.width,
@@ -634,9 +751,19 @@ impl Library {
         } else {
             "upload"
         };
+        let markers = checked
+            .motion
+            .as_ref()
+            .and_then(|values| serde_json::to_string(values).ok());
+        let timing = checked
+            .timing
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| Fault("timing"))?;
         let item=tx.query_row(
-            "INSERT INTO clips(camera,saved,origin,session,duration,frames,width,height,codec,depth,bytes,preview,hash,poster_hash,name,location) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *",
-            params![id,now(),origin,session,checked.duration,checked.frames,checked.width,checked.height,checked.codec,checked.depth,checked.video.len(),checked.poster.len(),fingerprint.as_slice(),poster_hash.as_slice(),name,location],
+            "INSERT INTO clips(camera,saved,origin,session,duration,frames,width,height,codec,depth,bytes,preview,hash,poster_hash,name,location,motion,timing) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *",
+            params![id,now(),origin,session,checked.duration,checked.frames,checked.width,checked.height,checked.codec,checked.depth,checked.video.len(),checked.poster.len(),fingerprint.as_slice(),poster_hash.as_slice(),name,location,markers,timing],
             clip).map_err(unique)?;
         let files = observe::start("file_sync");
         let result = (|| -> Result<()> {
@@ -693,7 +820,7 @@ impl Library {
 
     pub(super) fn confirmed(&self, id: i64) -> Result<(u8, Movie)> {
         let (info, data) = self.verified_file(id, false)?;
-        let movie = media::parse(&data)?;
+        let movie = media::recorded(&data)?;
         if movie.duration() != info.duration
             || movie.frames.len() as u64 != info.frames
             || movie.format.width != info.width

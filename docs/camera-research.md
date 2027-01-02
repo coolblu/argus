@@ -1,7 +1,7 @@
 # Camera compatibility
 
 [Argus Home](home.md) offers guided eufy, Vivint, Ring and Nest setup
-for existing local RTSP feeds, finished exports and an optional
+for local RTSP feeds, finished exports, optional [Ring Live View](home.md#connect-ring) and a lab
 [Home Assistant connection](home-connections.md). Home can list selected
 devices and request receive-only WebRTC views. A provider offer or a
 registered device alone cannot establish video compatibility. Check the
@@ -16,14 +16,14 @@ that sends motion alerts may expose neither a live stream nor a recording.
 | [IP camera](#standards-based-ip-cameras) | Accept MPEG-TS, complete H.264 or HEVC pictures, or ordered H.264 RTP from a local producer. | Codec, timestamps, keyframes and stream access. |
 | [Vivint](#vivint) | The experimental RTSP reader can select a direct endpoint from a supported camera record. | Direct access, panel permissions and concurrent recording. |
 | [eufy](#eufy) | The experimental reader can open a short session on a supported, already published endpoint. | Camera or station ownership, power use and clip availability. |
-| [Ring](#ring) | Home accepts clips and bridged feeds. The optional connector filters out history entities. | Account eligibility, webhook delivery, WebRTC sessions and clip rights. |
+| [Ring](#ring) | Home also accepts clips and bridged feeds. Native Ring setup requests video on demand. | Account eligibility, webhook delivery, WebRTC sessions and clip rights. |
 | [Google Nest](#google-nest) | Home accepts clips and bridged feeds. The optional connector supports requesting the Nest WebRTC data channel. | Device Access, stream traits, Pub/Sub events and session expiry. |
 | [Exported MP4](clip-import.md) | Inspect and import a completed clip on its own timeline. | Original file, supported codec and picture timing. |
 
 The [direct reader](direct.md) and [adapter tests](../benchmarks/recording.md#vendor-adapters)
 use synthetic sources. Compatibility with physical cameras and firmware
-still needs device tests. Argus does not sign in to vendor accounts or
-download recordings directly from those services.
+still needs device tests. The optional Ring connection handles sign-in
+on the private recorder. Argus does not download vendor recordings.
 
 ## Test alongside an existing recorder
 
@@ -183,9 +183,53 @@ operation during a vendor outage still need device tests.
 
 ### Ring
 
-Account linking and a public callback make the expected maintenance
-moderate to high. Subscription-free API entitlement, local streaming,
-historical video and talkback are unconfirmed.
+Ring documents [Live View](https://ring.com/support/articles/sjo2f/Using-Live-View)
+for owners and Shared Users without a plan. This does not grant a local
+RTSP feed. The official [developer FAQ](https://developer.amazon.com/docs/ring/developer-faq.html)
+requires an active plan or trial for private apps.
+
+Home offers an experimental [community connection](home.md#connect-ring).
+[Home Assistant](https://www.home-assistant.io/integrations/ring/) and
+[python-ring-doorbell](https://github.com/python-ring-doorbell/python-ring-doorbell)
+provide protocol references. The Rust implementation requests Live View
+only for a chosen camera. Account access, provider eligibility, firmware
+and network compatibility require real-device verification. Synthetic
+tests cover account lifecycle and video reception independently.
+
+New [shared-device permissions](https://github.com/python-ring-doorbell/python-ring-doorbell/issues/568#issuecomment-7869730624)
+can leave the original camera list empty. The additional
+[device inventory](https://github.com/dgreif/ring/pull/1924) also
+contains non-video devices. Home filters by [camera family](https://github.com/python-ring-doorbell/python-ring-doorbell/blob/master/ring_doorbell/const.py)
+and combines results by ID, keeping existing names. A four-second
+limit bounds the extra lookup. The `ring_shared` diagnostic stage records
+the outcome of the additional request without device or account data.
+A camera in the list still needs a successful Live View test.
+
+For Live View, Argus identifies itself on the WebSocket upgrade as well
+as the HTTP requests. The [community streaming client](https://github.com/dgreif/ring/blob/main/packages/ring-client-api/streaming/webrtc-connection.ts)
+reports that omitting the User-Agent can end the connection immediately.
+Check `ring_ticket`, `ring_signal_tls`, `ring_upgrade`, `ring_offer`,
+`ring_answer` and `ring_activate` in order, then `first_keyframe`.
+A `ring_signal` incident identifies the failed read or message check
+using a fixed code. If activation succeeded but no frame arrived,
+check `ring_peer` for a transport, packet or disconnection failure.
+The default receiver negotiates DTLS 1.2 or 1.3 with ECDSA peers.
+The optional [OpenSSL build](ci.md#build-and-verify-the-debian-package)
+uses DTLS 1.2 and also accepts peers with RSA certificates. Both check
+the fingerprint from the session description before accepting video.
+There is no retry with a different backend on a verification failure.
+A `dtls` incident or one of its subcategories means the secure media
+connection failed.
+A missing client or server certificate refers to the WebRTC peer
+roles, regardless of which side requested Live View. Format or curve
+errors indicate that the receiver could not interpret a certificate.
+Provider error text never enters the diagnostic report.
+Status notices cannot interrupt a call or change its selected camera.
+A start notice without a session ID leaves the call
+waiting within its original timeout. Home keeps the full opaque ID
+(up to 16 KiB) in memory for activation and checks subsequent IDs
+against it. Keep account data, handshake payloads, network addresses
+and images out of diagnostics.
 
 Start with Amazon's official examples before considering an unofficial
 client. [Ring API Hello World](https://github.com/AmazonAppDev/ring-api-helloworld/blob/76100aa2892b2f4ece7879701bd9934d3f1e7743/README.md#L76-L128)

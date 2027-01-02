@@ -17,7 +17,9 @@ with the workflow.
 ## Local checks
 
 Start with the [build prerequisites](getting-started.md#prerequisites).
-Fetch only the native workspace dependencies before isolating the build.
+The all-features tests also need `libssl-dev` and `pkg-config` on Debian
+for the optional Ring backend. Fetch the native workspace dependencies
+before isolating the build.
 
 ```sh
 cargo fetch --locked
@@ -32,7 +34,21 @@ on a development machine with the Playwright JavaScript package and its
 Chromium browser. Set `CHROMIUM` to use another local Chromium executable.
 The browser loads the actual Home assets with synthetic API responses.
 Every request is intercepted. The test checks appearance, legibility,
-local preferences and empty-library actions without contacting a recorder.
+local preferences, mobile filters, discovery, Ring setup and switching
+cameras in Live View without contacting a recorder. On browsers with MP4
+recording and H.264/Opus playback, a canvas and silent audio track exercise
+a sound gap and a missing video segment. The player must stay connected,
+let the viewer mute and resume at the next key frame. The test reports a skip if the browser
+lacks the codecs. The Rust tests simulate the provider and a WebRTC
+sender locally. A delayed Opus packet must return in order. A lost one
+must let later packets reach the player before the video buffer expires.
+A synthetic large H.264 picture exercises actual WebRTC retransmission.
+Live tests check that a delayed picture and a disconnect preserve complete
+video and audio in order. A simulated storage failure must stop publication
+while a replacement connection is starting. A full queue must be reported
+and retried with backoff for continuous Ring recordings. The health
+reader must accept both older and current session reports and reject
+malformed counters. No real account or camera belongs in CI.
 Playwright (Apache-2.0) and Node are optional test tools. Neither is
 needed to build or run Home.
 
@@ -200,6 +216,14 @@ Compare both `target/packages/argus-home_*.deb` files with `cmp`.
 The source epoch and abbreviated commit identify the version. The
 `X-Argus-Revision` control field records the full revision. Different
 toolchains or Debian updates can change binary output.
+
+For Ring peers with RSA certificates, set `export ARGUS_RING_OPENSSL=1`
+before building both copies, checking the extracted binaries and
+validating the package. Use `libssl-dev` and `pkg-config` in the build
+environment. This variant has a `+openssl` version suffix and links
+Home to the system OpenSSL 3 libraries. The recorder helper and media
+dependencies stay the same. Unset the variable for the portable build.
+The native CI job tests and packages both variants.
 
 Keep an independently authenticated digest, the approved package and its
 predecessor off the recorder. The adjacent checksum detects corruption

@@ -21,7 +21,7 @@ jobs:
       - name: Prepare native build tools
         run: |
           apt-get update -q
-          apt-get install -y --no-install-recommends git ca-certificates build-essential python3 util-linux binutils dpkg-dev
+          apt-get install -y --no-install-recommends git ca-certificates build-essential python3 util-linux binutils dpkg-dev libssl-dev pkg-config
           rustup component add clippy rustfmt
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -38,9 +38,13 @@ jobs:
             export CARGO_NET_OFFLINE=true
             python3 -I -B scripts/check-native --clean-host
             ./scripts/check
+            cargo test --locked -p argus-home
             sh scripts/check-home
             python3 -I -B benchmarks/test_host.py -v
             export SOURCE_DATE_EPOCH=$(date +%s)
+            sh deploy/debian/package-home "$CARGO_TARGET_DIR/home-check/release" "$HOME" "$GITHUB_SHA"
+            export ARGUS_RING_OPENSSL=1
+            sh scripts/check-home
             sh deploy/debian/package-home "$CARGO_TARGET_DIR/home-check/release" "$HOME" "$GITHUB_SHA"
           '
 

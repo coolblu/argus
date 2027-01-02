@@ -485,6 +485,41 @@ impl<'a> Native<'a> {
 
 const OVERLAP: bool = option_env!("ARGUS_FRAME_OVERLAP_BUILD").is_some();
 
+fn sample_luma(
+    grid: &mut Vec<u8>,
+    width: usize,
+    height: usize,
+    pixel: impl Fn(usize, usize) -> u8,
+) {
+    for row in 0..27 {
+        let top = (4 * row + 1) * height / (4 * 27);
+        let bottom = (4 * row + 3) * height / (4 * 27);
+        for col in 0..48 {
+            let left = (4 * col + 1) * width / (4 * 48);
+            let right = (4 * col + 3) * width / (4 * 48);
+            let sum = u16::from(pixel(left, top))
+                + u16::from(pixel(right, top))
+                + u16::from(pixel(left, bottom))
+                + u16::from(pixel(right, bottom));
+            grid.push(u8::try_from((sum + 2) / 4).unwrap_or_default());
+        }
+    }
+}
+
+fn sample_avc(grid: &mut Vec<u8>, frame: &YuvFrame) {
+    sample_luma(grid, frame.width, frame.height, |x, y| {
+        frame.y[y * frame.width + x]
+    });
+}
+
+fn sample_hevc(grid: &mut Vec<u8>, picture: &rusty_h265::Picture) {
+    let (left, top, w, h) = picture.crop;
+    let shift = picture.bit_depth_luma - 8;
+    sample_luma(grid, w, h, |x, y| {
+        u8::try_from(picture.planes[0].get(left + x, top + y) >> shift).unwrap_or_default()
+    });
+}
+
 struct AvcOutput {
     span: Range<u64>,
     count: usize,
@@ -497,6 +532,7 @@ fn ordered_avc<'a>(
     mut file: &'a File,
     mut output: Option<&mut dyn Write>,
     first_only: bool,
+    mut grid: Option<&mut Vec<u8>>,
 ) -> io::Result<Option<AvcOutput>> {
     use std::io::Seek;
     let run = &mut decoder.run;
@@ -540,7 +576,11 @@ fn ordered_avc<'a>(
                 || *dimensions.get_or_insert((w, h)) != (w, h)
             {
                 status = Err(invalid("invalid or changing native dimensions"));
-            } else if (!first_only || count == 1)
+            } else if let Some(g) = &mut grid {
+                sample_avc(g, &frame);
+            }
+            if status.is_ok()
+                && (!first_only || count == 1)
                 && let Some(writer) = &mut output
             {
                 for plane in [&frame.y, &frame.u, &frame.v] {
@@ -573,7 +613,7 @@ fn ordered_avc<'a>(
 
 fn verify(file: &File) -> io::Result<Range<u64>> {
     let mut decoder = Native::open(file)?;
-    if let Some(result) = ordered_avc(&mut decoder, file, None, false)? {
+    if let Some(result) = ordered_avc(&mut decoder, file, None, false, None)? {
         return Ok(result.span);
     }
     decoder.order = Some(Box::new(Order {
@@ -648,10 +688,22 @@ pub(crate) fn decode(file: &File, mode: Output, indexed: bool) -> io::Result<()>
     let mut decoder = Native::open(file)?;
     decoder.run.indexed = indexed;
     let mut output = io::stdout().lock();
+    let mut grid = (indexed
+        && mode == Output::First
+        && decoder.run.unsent <= 1800
+        && std::env::var("ARGUS_POSTER_GRID").as_deref() == Ok("48x27"))
+    .then(|| b"AGLUMA01".to_vec());
     let writer = pixels.then_some(&mut output as &mut dyn Write);
-    if let Some(AvcOutput { span, count, w, h }) =
-        ordered_avc(&mut decoder, file, writer, mode == Output::First)?
-    {
+    if let Some(AvcOutput { span, count, w, h }) = ordered_avc(
+        &mut decoder,
+        file,
+        writer,
+        mode == Output::First,
+        grid.as_mut(),
+    )? {
+        if let Some(data) = grid {
+            output.write_all(&data)?;
+        }
         return report(count as u64, w, h, span, indexed);
     }
     if mode != Output::All || OVERLAP {
@@ -664,6 +716,12 @@ pub(crate) fn decode(file: &File, mode: Output, indexed: bool) -> io::Result<()>
     let mut buf = Vec::new();
     let mut count = 0_u64;
     while let Some((frame, _)) = decoder.next()? {
+        if let Some(data) = &mut grid {
+            match &frame {
+                Picture::Avc(f) => sample_avc(data, f),
+                Picture::Hevc(f) => sample_hevc(data, &f.picture),
+            }
+        }
         if mode == Output::All || (mode == Output::First && count == 0) {
             match &frame {
                 Picture::Avc(f) => {
@@ -685,10 +743,51 @@ pub(crate) fn decode(file: &File, mode: Output, indexed: bool) -> io::Result<()>
         .dimensions
         .ok_or_else(|| invalid("no native pictures"))?;
     let span = decoder.span();
+    if let Some(data) = grid {
+        output.write_all(&data)?;
+    }
     if decoder.depth == Some(10) {
         eprint!("depth=10 ");
     }
     report(count, w, h, span, indexed)
+}
+
+#[test]
+fn luma_grid_keeps_spatial_order_and_averages_edges() {
+    let mut g = Vec::new();
+    sample_luma(
+        &mut g,
+        96,
+        54,
+        |x, y| if x == 95 && y >= 52 { 200 } else { 40 },
+    );
+    assert_eq!(g.len(), 1296);
+    assert!(g[..1295].iter().all(|&v| v == 40));
+    assert_eq!(g[1295], 120);
+    sample_luma(&mut g, 16, 16, |x, y| if x < 8 && y < 8 { 80 } else { 190 });
+    assert_eq!(g[1296], 80);
+    assert_eq!(g[1296 + 23], 80);
+    assert_eq!(g[1296 + 24], 190);
+    assert_eq!(g[1296 + 14 * 48], 190);
+}
+
+#[test]
+fn motion_samples_crop_hevc_and_agree_at_eight_and_ten_bits() {
+    for depth in [8, 10] {
+        let mut picture = rusty_h265::Picture::new(112, 64, 1, depth, depth);
+        picture.crop = (8, 4, 96, 54);
+        for y in 4..58 {
+            for x in 8..104 {
+                let value = if y < 6 && x < 10 { 218 } else { 50 };
+                picture.planes[0].set(x, y, value << (depth - 8));
+            }
+        }
+        let mut grid = Vec::new();
+        sample_hevc(&mut grid, &picture);
+        assert_eq!(grid.len(), 1296);
+        assert_eq!(grid[0], 218);
+        assert!(grid[1..].iter().all(|&v| v == 50));
+    }
 }
 
 #[test]

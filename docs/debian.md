@@ -3,8 +3,10 @@
 The optional Debian 13 amd64 package is `argus-home`. It contains only
 `/usr/lib/argus-home/argus-home` and the matching native
 `/usr/lib/argus-home/argus-recorder`. Its dependencies are `util-linux`,
-`libc6` and `libgcc-s1`. There are no package hooks, systemd units, user
-creation, network changes, camera registrations or FFmpeg dependencies.
+`libc6` and `libgcc-s1`. The optional `+openssl` variant also needs
+`libssl3t64` for Ring video. Neither package includes hooks, systemd
+units, user creation, network changes, camera registrations or FFmpeg
+dependencies.
 
 ## First local run
 
@@ -29,6 +31,8 @@ Before any installation, use the matching source and a disposable
 directory to inspect a trusted build as an ordinary user. Set `package`
 to the absolute path of the reviewed file. Compare its digest against
 the independent build record before running either executable.
+For a reviewed `+openssl` build, set `export ARGUS_RING_OPENSSL=1`
+before the checks. Leave it unset for the standard package.
 
 ```sh
 sha256sum "$package"

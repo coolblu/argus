@@ -164,17 +164,20 @@ fn preview_body(movie: &crate::media::Movie, poster: Bytes, sample: bool) -> Res
         .into_response())
 }
 
-pub(super) async fn preview(State(s): State<App>, body: Bytes) -> Result<Response> {
+pub(super) async fn preview(
+    State(s): State<App>,
+    super::Extension(viewer): super::Extension<super::Viewer>,
+    body: Bytes,
+) -> Result<Response> {
     let cfg: Preview = parse(&body)?;
-    let lab = s.access.laboratory();
-    camera::validate(&cfg.brand, &cfg.method, &cfg.source, lab)?;
+    let source = s.camera_source(viewer, &cfg.brand, &cfg.method, &cfg.source)?;
     if cfg.method == "files" {
         return Err(Fault("link"));
     }
     let _setup = s.setup.try_acquire().map_err(|_| Fault("busy"))?;
-    s.jobs.permit_preview(&s.library, &cfg.source)?;
-    let (movie, ended) = camera::sample(&cfg.source, lab).await?;
-    let checked = s.examine(&movie).await?;
+    s.jobs.permit_preview(&s.library, source)?;
+    let (movie, ended) = camera::sample(&s, source).await?;
+    let checked = s.examine(&movie, false).await?;
     let mut response = preview_body(&movie, checked.poster, cfg.sample)?;
     let headers = response.headers_mut();
     if ended {

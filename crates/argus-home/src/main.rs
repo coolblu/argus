@@ -5,14 +5,18 @@ mod camera;
 mod fault;
 mod library;
 mod media;
+mod motion;
+mod motion_grid;
 mod observe;
+mod outbound;
+mod push;
 mod site;
 mod verify;
 
 use std::sync::Arc;
 use std::{
     fs, io,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
 };
 use tokio::net::{TcpListener, UnixListener};
@@ -40,9 +44,10 @@ fn socket(root: &Path) -> io::Result<UnixListener> {
         }
         fs::remove_file(&path)?;
     }
-    let listener = UnixListener::bind(&path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    let previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
+    let listener = UnixListener::bind(&path);
+    rustix::process::umask(previous);
+    listener
 }
 
 async fn signal() {

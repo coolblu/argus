@@ -48,5 +48,6 @@ check the picture and decide what to record. See
   [GitHub-hosted reference CI](docs/ci.md).
 
 Argus is in early development. Keep existing alarms and recorders in service.
-Vendor sign-in and automatic alerts remain outside Argus. Home works
-with local feeds, existing bridges and finished video exports.
+Home works with local feeds, existing bridges, finished video exports
+and an optional [Ring Live View connection](docs/home.md#connect-ring).
+Keep vendor apps for alerts.

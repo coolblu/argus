@@ -21,7 +21,7 @@ const HISTORY: usize = 360;
 const MAX_RECORD: usize = 64 * 1024;
 const SCHEMA: &str = "argus.health.v1";
 
-fn millis(d: Duration) -> u64 {
+pub(crate) fn millis(d: Duration) -> u64 {
     d.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
@@ -121,6 +121,14 @@ pub(super) fn incident(stage: &'static str, code: &'static str, camera: Option<i
     book().issue(stage, code, camera, now());
 }
 
+#[cfg(test)]
+pub(super) fn saw_incident(stage: &str, code: &str) -> bool {
+    book()
+        .issues
+        .iter()
+        .any(|item| item.stage == stage && item.code == code)
+}
+
 pub(super) struct Watch {
     stage: &'static str,
     began: Instant,
@@ -187,6 +195,7 @@ pub(super) struct Monitor {
     began: Instant,
     started_ms: u64,
     history: Mutex<History>,
+    pub(super) restored: Arc<tokio::sync::Notify>,
 }
 
 impl Default for Monitor {
@@ -195,6 +204,7 @@ impl Default for Monitor {
             began: Instant::now(),
             started_ms: now(),
             history: Mutex::default(),
+            restored: Arc::default(),
         }
     }
 }
@@ -314,6 +324,7 @@ fn write_snapshot(root: &Path, data: &Value, at: u64) -> io::Result<()> {
 
 pub(super) fn launch(service: &Arc<Service>, root: &Path) {
     let weak = Arc::downgrade(service);
+    let restored = service.monitor.restored.clone();
     let root = root.to_path_buf();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(10));
@@ -323,15 +334,23 @@ pub(super) fn launch(service: &Arc<Service>, root: &Path) {
         let mut saved = None::<Instant>;
         let mut warned = false;
         loop {
-            ticker.tick().await;
+            let sample = tokio::select! {
+                biased;
+                _ = ticker.tick() => true,
+                () = restored.notified() => false,
+            };
             let Some(s) = weak.upgrade() else { break };
             let path = root.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let at = now();
-                s.monitor
-                    .record(probe.sample(s.library.recording_folder().as_ref(), at));
+                if sample {
+                    s.monitor
+                        .record(probe.sample(s.library.recording_folder().as_ref(), at));
+                }
                 let issues = book().issue_count;
-                if issues != previous || saved.is_none_or(|t| t.elapsed() >= Duration::from_mins(1))
+                if !sample
+                    || issues != previous
+                    || saved.is_none_or(|t| t.elapsed() >= Duration::from_mins(1))
                 {
                     let report = s.monitor.report(&s, None);
                     let latest = &report["incidents"][0];

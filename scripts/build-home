@@ -4,6 +4,11 @@ set -eu
 cd "$(dirname "$0")/.."
 export CARGO_NET_OFFLINE=true PYTHONDONTWRITEBYTECODE=1
 python3 -I -B scripts/check-native
-cargo build --release --locked -p argus-home
+case "${ARGUS_RING_OPENSSL:-0}" in
+    0) set -- ;;
+    1) set -- --features ring-openssl ;;
+    *) echo 'ARGUS_RING_OPENSSL must be 0 or 1' >&2; exit 2 ;;
+esac
+cargo build --release --locked -p argus-home "$@"
 python3 -I -B benchmarks/codec_build.py --overlap
 python3 -I -B scripts/check-native --pair "${CARGO_TARGET_DIR:-target}/release"

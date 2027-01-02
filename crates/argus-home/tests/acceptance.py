@@ -154,7 +154,7 @@ def private_socket(app):
     path.unlink()
     for policy in [{}, {"allow_all_serve_users": True}]:
         config.write_text(json.dumps({"hostname": "argus.example.ts.net", "owner": 77, **policy}))
-        with sp.Popen([app.binary, app.root], stdout=sp.PIPE, stderr=sp.PIPE) as service:
+        with sp.Popen([app.binary, app.root], stdout=sp.PIPE, stderr=sp.PIPE, umask=0o022) as service:
             try:
                 deadline = time.monotonic() + 8
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -165,7 +165,7 @@ def private_socket(app):
                             break
                         except (FileNotFoundError, ConnectionRefusedError):
                             assert service.poll() is None and time.monotonic() < deadline
-                    assert path.is_socket() and path.stat().st_mode & 0o077 == 0
+                    assert path.is_socket() and path.stat().st_mode & 0o777 == 0o600
                     client.sendall(b"GET /api/home HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                     response = client.recv(1024)
                     assert response.startswith(b"HTTP/1.1 403") and b"cameras" not in response
@@ -346,6 +346,42 @@ def agent_reports(app):
         old = write({**sample, "at_ms": ts})
         assert run([], 1)["investigate"] == ["check_recorder_and_snapshot_clock"]
         old.unlink()
+    camera = dict(camera=1, state="viewing", session=1, started_ms=sample["at_ms"], last_group_ms=None,
+                  frames=0, video_bytes=0, queue_peak=0, groups=0, interruptions=0, error=None,
+                  verification_us=0, watch=True, viewers=1)
+    live = dict(camera, audio_bytes=2400, live_audio_ms=300, live_fill_ms=100,
+                audio_gap_ms=60, audio_late_ms=40, audio_skew_ms=600)
+    peer = dict(rtx=True, max_frame_packets=262, max_assembly_ms=192, frames=24, breaks=1,
+                packets=320, nacks=2, plis=1, jitter_ms=3, rtt_ms=60)
+    ring = dict(live, video_gap_ms=1400, key_wait_ms=1100, blocked_frames=22, clock_reversals=1,
+                retries=2, reconnections=1, reconnect_ms=1840, ring_video=peer)
+    early = dict(peer, packets=None, nacks=None, plis=None, jitter_ms=None, rtt_ms=None)
+    healthy = dict(ring, ring_video=early, video_gap_ms=0, key_wait_ms=0, blocked_frames=0)
+    end = dict(category="close_ping_timeout", at_ms=now, input_ms=13000,
+               stream_ms=85000, since_ping_ms=50, since_pong_ms=None, same_session=True, talk_negotiated=True)
+    replacement = dict(ring, ring_video=dict(peer, ice_rtt_ms=52), last_ring_end=dict(end, same_session=False, talk_negotiated=False))
+    for row in [camera, dict(camera, audio_bytes=2400), live, ring, healthy, replacement, dict(ring, last_ring_end=end)]:
+        current = write({**sample, "pipeline": {**sample["pipeline"], "camera_sessions": [row]}})
+        assert run(["--full"], 0)["report"]["pipeline"]["camera_sessions"] == [row]
+        current.unlink()
+    for invalid in [{"audio_bytes": "unpublished"}, {"audio_bytes": -1}, {"audio_samples": 1},
+                    {"live_fill_ms": 5}, {**live, "audio_late_ms": -1}, {"video_gap_ms": 0},
+                    dict(ring, retries=-1), dict(ring, ring_video=None), dict(ring, blocked_frames=-1),
+                    dict(ring, ring_video=dict(peer, rtx=1)), dict(ring, ring_video=dict(peer, breaks=-1)),
+                    dict(ring, ring_video=dict(peer, rtt_ms="unpublished")),
+                    dict(ring, last_ring_end=dict(end, category="unpublished")),
+                    dict(ring, last_ring_end=dict(end, same_session="unpublished")),
+                    dict(ring, last_ring_end=dict(end, talk_negotiated=1)),
+                    dict(ring, ring_video=dict(peer, ice_rtt_ms=-1)),
+                    dict(ring, last_ring_end=dict(end, since_pong_ms=True)),
+                    dict(ring, last_ring_end=dict(end, input_ms=-1)),
+                    dict(ring, last_ring_end=dict(end, stream_ms=25)),
+                    dict(ring, last_ring_end=dict(end, reason="unpublished")),
+                    dict(ring, ring_video=dict(peer, extra="unpublished"))]:
+        row = {**camera, **invalid}
+        bad = write({**sample, "pipeline": {**sample["pipeline"], "camera_sessions": [row]}})
+        assert run(["--full"], 2)["error"] == "no_readable_snapshot"
+        bad.unlink()
     valid = write(sample)
     extra = folder / f"{(int(valid.stem) + 1) % 96:02}.json"
     extra.symlink_to(valid)
@@ -760,6 +796,51 @@ def drive_recordings(app):
                 assert home.home()["storage"]["count"] == 1
 
 
+def local_motion(app):
+    frames = gray_frames()
+    patch = bytes(218 if 5 <= x < 11 and 4 <= y < 9 else 128 for y in range(16) for x in range(16))
+    frames[10][-1] = bytes.fromhex("65b81141a0") + patch + bytes([128]) * 129
+    with app.serve(), peer() as (listener, url), ThreadPoolExecutor(1) as pool:
+        camera = app.camera("Entrance", "other", url, "direct")
+        send = pool.submit(rtsp_fixture.serve, listener, url, frames, wait_teardown=True)
+        session = app.start(camera, 15)["session"]
+        active = app.until(camera, lambda row: row["groups"] == 2)
+        assert active["last_motion_ms"] >= active["began"]
+        app.stop(camera, session)
+        send.result(timeout=8)
+        done = app.until(camera, lambda row: row["phase"] == "finished")
+        clip = app.home()["cameras"][0]["latest"]
+        assert done["last"] == clip["id"] and clip["frames"] == len(frames)
+        assert clip["duration"] == 360000 and done["recorded"] == 360000
+        assert "timing" in clip, "consolidation lost recording clock"
+        assert active["began"] <= clip["timing"]["start_ms"] <= clip["saved"]
+        assert active["began"] <= clip["timing"]["end_ms"] - 1000 <= clip["saved"]
+        assert clip["timing"]["before_ms"] == 0
+        assert not clip["timing"]["interrupted"]
+        assert len(clip["motion"]) == 1, clip
+        start, end = clip["motion"][0]
+        assert start == 99000 and end == 360000, clip
+        app.check(clip["id"])
+    with app.serve():
+        page = json.loads(app.request("/api/clips/0/0/9000000000000/9000000000000"))
+        assert len(page["clips"]) == 1
+        assert page["clips"][0]["motion"] == [[start, end]]
+        assert app.request(f"/api/media/{clip['id']}").count(patch) == 1
+        timeline = json.loads(app.request("/api/clips/0/0/9000000000000/9000000000000?timeline"))
+        assert timeline["replay"] and timeline["clips"] == page["clips"]
+        path = f"/api/media/{clip['id']}?replay="
+        stream = app.request(path + "0")
+        assert stream.count(b"moof") == 3 and stream.count(patch) == 1
+        middle = app.request(path + "269999")
+        assert middle.count(b"moof") == 2 and middle.count(patch) == 1
+        tail = app.request(path + "359999")
+        assert tail.count(b"moof") == 1 and patch not in tail
+        app.request(path + "360000", expected=416)
+        app.request(path + "-1", expected=416)
+        app.request(path + "0", Range="bytes=0-10", expected=416)
+        assert app.request(f"/api/media/{clip['id']}").count(patch) == 1
+
+
 def storage_upgrade(app):
     with app.serve(), peer() as (listener, url), ThreadPoolExecutor(1) as pool:
         camera = app.camera("Existing", "other", url, "direct")
@@ -783,6 +864,7 @@ def storage_upgrade(app):
             DROP TRIGGER retire_clip;
             DROP TABLE recording_choice;
             ALTER TABLE clips DROP COLUMN location;
+            ALTER TABLE clips DROP COLUMN motion;
             ALTER TABLE pending DROP COLUMN location;
             CREATE TRIGGER retire_clip AFTER DELETE ON clips BEGIN
                 INSERT INTO pending(name,bytes) VALUES(OLD.name,OLD.bytes+OLD.preview);
@@ -799,6 +881,7 @@ def storage_upgrade(app):
     with app.serve():
         state = app.home()
         assert state["storage"]["limit"] == 42 * 1024**3
+        assert "motion" not in state["cameras"][0]["latest"]
         assert state["storage"]["pending"] == 0 and not unfinished.exists()
         assert state["storage"]["state"] == "paused" and state["storage"]["count"] == 1
         app.check(clip)
@@ -1031,6 +1114,21 @@ def integrity(app):
                 app.check(clip)
 
 
+def private_ring_setup(app):
+    with app.serve():
+        assert app.home()["ring"] is None
+        for command in ["connect", "cameras", "disconnect"]:
+            result = app.request("/api/ring", "POST", {"action": command, "revision": "test"}, 403)
+            assert json.loads(result) == {"error": "ring_owner"}
+        config = {"brand": "ring", "method": "ringLive", "source": "test/ring:unknown"}
+        result = app.request("/api/setup/preview", "POST", config, 403)
+        assert json.loads(result) == {"error": "ring_owner"}
+        app.request("/api/cameras", "POST", {**config, "name": "Fixture"}, 403)
+        app.request("/api/cameras", "POST", {**config, "name": "Fixture", "brand": "other"}, 422)
+        assert app.home()["cameras"] == []
+        assert not (app.root / "ring-access.v1.json").exists()
+
+
 def onboarding(app):
     calls = []
 
@@ -1152,6 +1250,7 @@ def parallel(app):
         for camera, _, _, _ in sessions:
             state = app.until(camera, lambda job: job["groups"] == 2)
             assert state["duration"] == 225075 and state["phase"] == "recording"
+            assert state["last_group_ms"] >= state["began"] > 0
         for camera, sent, session, brand in sessions:
             app.stop(camera, session)
             sent.result(timeout=5)
@@ -1269,8 +1368,8 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--extended", action="store_true", help="run the full GitHub-hosted comparison suite")
     args = parser.parse_args()
-    cases = [private_socket, install, onboarding, watch, parallel, short_test, interruption,
-             family_views, inventory, agent_reports, linked_devices, connector_sharing,
+    cases = [private_socket, install, private_ring_setup, onboarding, watch, parallel, short_test, interruption,
+             family_views, local_motion, inventory, agent_reports, linked_devices, connector_sharing,
              discovery_policy, recording_locations, storage_recommendations, storage_upgrade, storage_guard, storage_registration, pending_elsewhere,
              drive_rules, drive_setup, drive_startup, drive_shutdown, drive_recordings, drive_wrong_device, drive_format, drive_household,
              malformed_reader]

@@ -135,7 +135,7 @@ export async function discover(ctx, inDialog) {
   const cameras = data?.cameras || []
   const explain = cameras.length ?
     tr("Choose a device to check its picture. Nothing has been opened or saved.","Chọn thiết bị để kiểm tra hình ảnh. Chưa mở hay lưu nội dung nào.") :
-    tr("No cameras found on this network.","Không tìm thấy camera trên mạng này.")
+    tr("No local feeds found. Choose your camera brand.","Không tìm thấy luồng cục bộ. Hãy chọn hãng camera.")
   const partial = tr("Only part of the search completed.","Chỉ hoàn tất một phần tìm kiếm.")
   function results() {
     const rows = cameras.map((item,index) => {
@@ -146,6 +146,12 @@ export async function discover(ctx, inDialog) {
     })
     const title = cameras.length ? tr("Found on your network","Tìm thấy trên mạng") : t.discover
     const info = `<p role="status">${h(error || explain)}</p>${data?.partial ? `<p class="warning">${partial}</p>` : ""}`
+    if (!cameras.length && !error) {
+      ctx.dialog(t.discover,info + ctx.choices() + `<div class="foot">${button("again",retry,"link")}</div>`,{brands:true,back:"flow"})
+      document.querySelector("#panel [data-do=back]").onclick = back
+      target("again").onclick = () => discover(ctx,inDialog)
+      return
+    }
     const footer = `<p class="aside">${other}</p><div class="foot spread">
       ${button("again",retry,"link")}${button("chooseBrand",manual,cameras.length ? "btn" : "btn primary")}</div>`
     present(ctx,title,info,rows,back,footer)
@@ -239,6 +245,9 @@ function routes(ctx, profile, back, saved) {
   const rows = []
   if (guides[d.brand] && ctx.getHome().linked) rows.push(linkOption(ctx,d,again))
   if (video(d)) {
+    if (d.brand === "ring" && saved && ctx.getHome().ring) rows.push(["video",t.ringLive,"",() => ringSetup(ctx,again,null,{
+      profile:d,reference:{id:saved.id,revision:saved.revision},back:again,
+    })])
     if (ctx.recentBridge()) rows.unshift(["video",tr("Choose from this bridge","Chọn từ cầu nối này"),"go2rtc",steps("go")])
     if (d.brand === "other" || d.brand === "vivint") rows.push(["video",t.haveDirect,t.haveDirectHint,steps("direct")])
     if (d.brand === "eufy" && !/T8170|S340/i.test(d.code + " " + d.model)) rows.push(["video",t.checkEufy,t.checkEufyHint,steps("eufy")])
@@ -258,9 +267,160 @@ export function resume(ctx, brand) {
 }
 
 export function connect(ctx, brand) {
-  const {brandName,device,t} = ctx, tr = lang(ctx)
   const back = () => ctx.add()
-  const again = () => connect(ctx,brand)
+  if (brand === "ring" && ctx.getHome().ring) return ringSetup(ctx,back)
+  return models(ctx,brand,back)
+}
+
+export function ringSettings(ctx, current) {
+  return ringSetup(ctx,() => ctx.manage(current.id),current)
+}
+
+function ringSetup(ctx, back, current = null, plan = null) {
+  const {t, h, device, dialog, request, task, getHome} = ctx, tr = lang(ctx)
+  const status = getHome().ring
+  const again = () => ringSetup(ctx,back,current,plan)
+  const off = status.phase === "off"
+  const linked = status.phase === "ready"
+  const disconnect = tr("Disconnect Ring","Ngắt kết nối Ring")
+  const alternate = () => current ? ctx.setup("ring",current) :
+    plan ? ctx.setup("ring",null,["bridge"],plan) : models(ctx,"ring",again)
+  const rows = []
+  if (off) rows.push(["link",tr("Connect Ring","Kết nối Ring"),tr("Choose a camera to preview","Chọn camera để xem thử"),() => ringLogin(ctx,status.revision,again,show)])
+  if (linked) rows.push(["video",tr("Choose cameras","Chọn camera"),tr("Preview before sharing","Xem thử trước khi chia sẻ"),event => list(event.currentTarget,status.revision)])
+  rows.push(["box",tr("Other options","Tùy chọn khác"),tr("Existing bridge or device details","Cầu nối có sẵn hoặc chi tiết thiết bị"),alternate])
+  const info = off ? tr("Live View uses your Ring account. No recording plan needed.","Xem trực tiếp bằng tài khoản Ring. Không cần gói ghi hình.") :
+    linked ? status.remembered ? tr("Connected on this recorder.","Đã kết nối trên đầu ghi này.") : tr("Connected until the recorder app restarts.","Đã kết nối đến khi ứng dụng đầu ghi khởi động lại.") :
+    status.phase === "expired" ? t.err_ring_expired : t.err_ring_storage
+  const footer = linked || status.phase === "expired" ? `<div class="foot">${button("ringDisconnect",disconnect,"link danger")}</div>` : ""
+  present(ctx,"Ring",`<div class="intro">${device("ring")}<p>${info}</p></div>`,rows,back,footer)
+  if (footer) target("ringDisconnect").onclick = () => {
+    dialog(disconnect,`<p>${tr("This stops Ring video for everyone. Saved clips stay in Argus.","Video Ring sẽ dừng cho mọi người. Video đã lưu vẫn còn trong Argus.")}</p>
+      <div class="foot">${button("ringCancel",t.cancel)}${button("ringForget",tr("Disconnect","Ngắt kết nối"),"btn danger")}</div>`)
+    target("ringCancel").onclick = again
+    target("ringForget").onclick = () => task(async () => {
+      const result = await request("/api/ring",{action:"disconnect",revision:status.revision})
+      getHome().ring = result.status
+      again()
+    })
+  }
+
+  function list(entry, revision) {
+    task(async () => {
+      const previous = entry.innerHTML
+      entry.innerHTML = `<span class="spinner"></span>${t.loading}`
+      try {
+        const result = await request("/api/ring",{action:"cameras",revision})
+        if (entry.isConnected) show(result)
+      } catch (error) {
+        if (entry.isConnected) entry.innerHTML = previous
+        if (["ring_expired","ring_changed"].includes(error.message)) {
+          await ctx.refresh()
+          if (entry.isConnected) again()
+        }
+        throw error
+      }
+    })
+  }
+
+  function show(result) {
+    getHome().ring = result.status
+    const choices = result.cameras.map(({name}) => ["video",name,tr("Preview","Xem thử")])
+    const intro = result.partial ? tr("Couldn’t check shared cameras.","Không thể kiểm tra camera được chia sẻ.") :
+      choices.length ? tr("Choose a camera to preview. Nothing is saved yet.","Chọn một camera để xem thử. Chưa lưu gì.") :
+      tr("No cameras found. Check that this account can open Live View in Ring.","Không tìm thấy camera. Kiểm tra xem tài khoản này mở được video trực tiếp trong Ring không.")
+    const retry = result.partial || !choices.length ? `<div class="foot">${button("ringRetry",t.retry,choices.length ? "link" : "btn primary")}</div>` : ""
+    dialog(tr("Ring cameras","Camera Ring"),`<p>${intro}</p><form id="ringCameras">${options(ctx,choices)}${retry}</form>`,{back:"flow"})
+    if (retry) target("ringRetry").onclick = event => list(event.currentTarget,result.status.revision)
+    document.querySelector("#panel [data-do=back]").onclick = again
+    result.cameras.forEach(({name,source},i) => {
+      const tile = target("pick-"+i)
+      tile.onclick = () => ctx.probe("ring","ringLive",result.status.revision+"/"+source,current,() => show(result),name,"",plan,tile)
+    })
+  }
+}
+
+function ringLogin(ctx, revision, back, show) {
+  const {dialog,request,task,onLeave} = ctx, tr = lang(ctx)
+  const signIn = tr("Sign in","Đăng nhập")
+  const verify = tr("Verify","Xác nhận")
+  dialog(tr("Connect Ring","Kết nối Ring"),`<form id="ringLogin" autocomplete="off">
+    <div id="ringCredentials">
+      <p>${tr("Unofficial connection. Your recorder sends your sign-in to Ring and never saves your password.","Kết nối không chính thức. Đầu ghi gửi thông tin đăng nhập đến Ring và không lưu mật khẩu.")}</p>
+      <label>${tr("Ring email","Email Ring")}<input type="email" id="ringEmail" required maxlength="320" autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+      <label>${tr("Ring password","Mật khẩu Ring")}<input type="password" id="ringPass" required maxlength="1024" autocomplete="off"></label>
+      <label class="bridge-check"><input type="checkbox" id="ringStay">${tr("Stay connected","Duy trì kết nối")}</label>
+      <small class="block" id="ringDuration">${tr("Otherwise, sign in again after Argus restarts.","Nếu bỏ chọn, hãy đăng nhập lại khi Argus khởi động lại.")}</small>
+    </div>
+    <div id="ringVerification" hidden>
+      <p>${tr("Enter the code Ring sent you.","Nhập mã Ring đã gửi cho bạn.")}</p>
+      <label>${tr("Verification code","Mã xác minh")}<input id="ringCode" type="text" inputmode="numeric" pattern="[0-9]{4,10}" maxlength="10" autocomplete="one-time-code" disabled></label>
+    </div>
+    <div class="foot"><button class="btn primary" id="ringSubmit">${signIn}</button></div>
+  </form>`,{back:"flow"})
+  const form = target("ringLogin"), pass = target("ringPass"), email = target("ringEmail")
+  const stay = target("ringStay"), code = target("ringCode"), submit = target("ringSubmit")
+  const tip = target("ringDuration"), initial = tip.textContent
+  const wipe = () => { pass.value = email.value = code.value = "" }
+  let expiry
+  const onHide = () => { wipe(); ctx.close() }
+  const clear = () => { clearTimeout(expiry); wipe(); window.removeEventListener("pagehide",onHide) }
+  window.addEventListener("pagehide",onHide)
+  onLeave(clear)
+  stay.onchange = () => {
+    tip.textContent = stay.checked ? tr("Saves authorization on this recorder. Its Linux admins can read it.","Lưu quyền truy cập trên đầu ghi. Quản trị viên Linux có thể đọc quyền này.") : initial
+  }
+  document.querySelector("#panel [data-do=back]").onclick = back
+  form.onsubmit = event => {
+    event.preventDefault()
+    task(async () => {
+      submit.innerHTML = `<span class="spinner"></span>${ctx.t.loading}`
+      try {
+        const result = await request("/api/ring",{action:"connect",revision,login:{
+          email:email.value.trim(),password:pass.value,code:code.value,remember:stay.checked,
+        }})
+        if (!form.isConnected) return
+        if (!result.verify) {
+          clear()
+          show(result)
+          return
+        }
+        clearTimeout(expiry)
+        expiry = setTimeout(onHide,300000)
+        revision = result.revision
+        ctx.getHome().ring.revision = revision
+        target("ringCredentials").hidden = true
+        target("ringVerification").hidden = false
+        code.disabled = false
+        code.required = true
+        code.value = ""
+        requestAnimationFrame(() => code.focus())
+      } catch (error) {
+        code.value = ""
+        if (code.disabled) pass.value = ""
+        if (["ring_blocked","ring_wait"].includes(error.message)) {
+          clearTimeout(expiry)
+          wipe()
+          target("ringCredentials").hidden = false
+          target("ringVerification").hidden = true
+          code.disabled = true
+        }
+        if (error.message === "ring_changed" && form.isConnected) {
+          clear()
+          await ctx.refresh()
+          if (form.isConnected) back()
+        }
+        throw error
+      } finally {
+        submit.textContent = code.disabled ? signIn : verify
+      }
+    })
+  }
+}
+
+function models(ctx, brand, back) {
+  const {brandName,device,t} = ctx, tr = lang(ctx)
+  const again = () => models(ctx,brand,back)
   const choose = (kind, model = "", code = "") => () => routes(ctx,{brand,kind,model,code},again)
   const chooseSensor = () => present(ctx,"Vivint","",["contact","motion","glass","other"].map(kind =>
     ["signal",kindName(ctx,kind),"",choose(kind)]),again)
@@ -284,8 +444,11 @@ export function connect(ctx, brand) {
       ["video",t.otherModel,"",choose("camera")]],
   }
   const rows = byBrand[brand]
+  const question = brand === "ring" && !ctx.getHome().lab && ctx.getHome().ring === null
+    ? tr("The recorder owner connects Ring. You can still use an existing bridge.","Chủ đầu ghi kết nối Ring. Bạn vẫn có thể dùng cầu nối có sẵn.")
+    : tr("Which device do you have?","Bạn đang dùng thiết bị nào?")
   if (ctx.linkStatus() === "ready") rows.unshift(linkOption(ctx,{brand},again))
-  present(ctx,brandName(brand),`<div class="intro">${device(brand)}<p>${tr("Which device do you have?","Bạn đang dùng thiết bị nào?")}</p></div>`,rows,back)
+  present(ctx,brandName(brand),`<div class="intro">${device(brand)}<p>${question}</p></div>`,rows,back)
 }
 
 function edit(ctx, d, back, saved, existing) {

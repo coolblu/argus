@@ -2,8 +2,9 @@
 
 **Lab only.** The private Tailscale service does not open this connector,
 even when a local socket exists. Use [Find cameras](home.md#start-with-one-camera)
-or a published stream from another device. Argus does not install a
-provider, sign in to a vendor, or alter an alarm. A remote bridge can
+or a published stream from another device. The [Ring connection](home.md#connect-ring)
+is a separate feature of the private service. This experiment never
+installs a provider, signs in to a vendor or alters an alarm. A remote bridge can
 use other software, including FFmpeg. Its dependencies are unverified.
 
 [Home Assistant OS and Container include FFmpeg](https://www.home-assistant.io/integrations/ffmpeg/).
@@ -15,7 +16,7 @@ interfaces without Home Assistant, vendor accounts or private footage.
 ## In the app
 
 These screens apply only to a connected loopback lab. The production
-brand guides offer local feeds, external bridges and device notes.
+brand guides offer local feeds, external bridges, optional Ring setup and device notes.
 
 1. In Argus, choose **Devices → Add device** and the brand. A connected
    household can open the list of shared devices immediately. Otherwise

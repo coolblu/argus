@@ -108,15 +108,6 @@ impl Format {
         };
         let width = u16::from_be_bytes(get(item.body, 24)?);
         let height = u16::from_be_bytes(get(item.body, 26)?);
-        if width == 0
-            || height == 0
-            || width > 4096
-            || height > 2160
-            || width % 2 != 0
-            || height % 2 != 0
-        {
-            return Err(Fault("dimensions"));
-        }
         let extra = boxes(item.body.get(78..).ok_or(BAD)?)?;
         let raw = one(&extra, *config)?;
         if find(&extra, *b"sinf")?.is_some()
@@ -127,13 +118,7 @@ impl Format {
         {
             return Err(BAD);
         }
-        Ok(Self {
-            width,
-            height,
-            codec,
-            config: raw.to_vec(),
-            matrix: super::IDENTITY,
-        })
+        Self::video(width, height, codec, raw.to_vec())
     }
 }
 
@@ -398,7 +383,47 @@ fn video(
     Movie::new(format, frames, clock, lengths)
 }
 
+fn read_sound(
+    bytes: &Bytes,
+    media: &[Item<'_>],
+    payloads: &[Range<usize>],
+) -> Result<super::sound::Sound> {
+    use super::sound::{CONFIG, RATE, Sound};
+    let minf = boxes(one(media, *b"minf")?)?;
+    let items = boxes(one(&minf, *b"stbl")?)?;
+    let desc = one(&items, *b"stsd")?;
+    if word(desc, 4)? != 1
+        || clock(one(media, *b"mdhd")?)? != RATE
+        || find(&items, *b"ctts")?.is_some()
+    {
+        return Err(BAD);
+    }
+    let entry = one(&boxes(&desc[8..])?, *b"Opus")?;
+    if word(entry, 16)? != 0x0002_0010
+        || word(entry, 24)? != RATE << 16
+        || one(&boxes(&entry[28..])?, *b"dOps")? != CONFIG
+    {
+        return Err(BAD);
+    }
+    let sizes = sizes(one(&items, *b"stsz")?)?;
+    let positions = offsets(&items, &sizes, payloads)?;
+    let timing = timing(&items, sizes.len())?;
+    let mut sound = Sound::default();
+    for (r, ticks) in positions.into_iter().zip(timing.lengths) {
+        sound.push(bytes.slice(r), ticks)?;
+    }
+    Ok(sound)
+}
+
 pub(crate) fn parse(bytes: &Bytes) -> Result<Movie> {
+    read(bytes, false)
+}
+
+pub(crate) fn recorded(bytes: &Bytes) -> Result<Movie> {
+    read(bytes, true)
+}
+
+fn read(bytes: &Bytes, with_sound: bool) -> Result<Movie> {
     if bytes.is_empty() || bytes.len() > LIMIT {
         return Err(Fault("size"));
     }
@@ -418,15 +443,31 @@ pub(crate) fn parse(bytes: &Bytes) -> Result<Movie> {
         return Err(BAD);
     }
     let mut result = None;
+    let mut sound = None;
     for item in movie.iter().filter(|i| i.tag == *b"trak") {
         let track = boxes(item.body)?;
         let media = boxes(one(&track, *b"mdia")?)?;
-        if get::<4>(one(&media, *b"hdlr")?, 8)? == *b"vide" {
+        let kind = get::<4>(one(&media, *b"hdlr")?, 8)?;
+        if kind == *b"vide" {
             if result.is_some() {
                 return Err(Fault("tracks"));
             }
             result = Some(video(bytes, &track, &media, &payloads, scale)?);
+        } else if with_sound && kind == *b"soun" {
+            if sound.is_some() {
+                return Err(Fault("tracks"));
+            }
+            sound = Some(read_sound(bytes, &media, &payloads)?);
         }
     }
-    result.ok_or(BAD)
+    let mut result = result.ok_or(BAD)?;
+    if let Some(audio) = sound {
+        if (u64::from(audio.ticks()) * 15).abs_diff(result.duration() * 8)
+            > 15 * u64::from(super::sound::MAX_PACKET_TICKS)
+        {
+            return Err(TIME);
+        }
+        result.sound = Some(audio);
+    }
+    Ok(result)
 }

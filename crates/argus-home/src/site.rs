@@ -2,6 +2,7 @@ mod delivery;
 mod devices;
 mod discovery;
 mod linked;
+mod notifications;
 mod onboarding;
 
 use crate::{
@@ -38,7 +39,9 @@ pub(super) struct Service {
     pub(super) access: Access,
     pub(super) library: Arc<Library>,
     pub(super) jobs: Jobs,
+    pub(super) ring: camera::ring::Connection,
     pub(super) monitor: observe::Monitor,
+    pub(super) alerts: crate::push::Alerts,
     reader: PathBuf,
     link: linked::Connection,
     decode: Semaphore,
@@ -59,6 +62,20 @@ impl Drop for StorageTask<'_> {
 }
 
 impl Service {
+    fn camera_source<'s>(
+        &self,
+        viewer: Viewer,
+        brand: &str,
+        method: &str,
+        source: &'s str,
+    ) -> Result<&'s str> {
+        if brand == "ring" && method == "ringLive" {
+            return self.ring.selection(viewer, source);
+        }
+        camera::validate(brand, method, source, self.access.laboratory())?;
+        Ok(source)
+    }
+
     fn start_storage(&self, action: &'static str) -> Result<StorageTask<'_>> {
         let mut active = self.storage_task.lock().map_err(|_| Fault("busy"))?;
         if active.is_some() {
@@ -91,12 +108,14 @@ impl Service {
         let access = Access::load(root)?;
         Ok(Self {
             link: linked::Connection::new(root, &access),
+            ring: camera::ring::Connection::new(root, access.laboratory()),
             library: Arc::new(
                 Library::open(root, access.laboratory()).map_err(|e| io::Error::other(e.0))?,
             ),
             access,
             jobs: Jobs::default(),
             monitor: observe::Monitor::default(),
+            alerts: crate::push::Alerts::default(),
             reader,
             decode: Semaphore::new(2),
             storage_task: Mutex::default(),
@@ -118,6 +137,7 @@ impl Service {
     }
 
     pub(super) fn begin(self: &Arc<Self>) -> io::Result<library::storage::drives::Restore> {
+        self.alerts.start(self);
         let plan = self
             .library
             .restore_plan()
@@ -144,9 +164,11 @@ impl Service {
                 .unwrap_or(false)
                 && plan.selected.as_ref() == Some(id)
                 && plan.running()
-                && self.resume().is_err()
             {
-                observe::incident("resume", "storage", None);
+                if self.resume().is_err() {
+                    observe::incident("resume", "storage", None);
+                }
+                self.monitor.restored.notify_one();
             }
         }
     }
@@ -160,10 +182,14 @@ impl Service {
         Ok(())
     }
 
-    pub(super) async fn examine(&self, movie: &media::Movie) -> Result<verify::Preview> {
+    pub(super) async fn examine(
+        &self,
+        movie: &media::Movie,
+        capture: bool,
+    ) -> Result<verify::Preview> {
         let _permit = observe::start("decode_wait")
             .result(self.decode.acquire().await.map_err(|_| Fault("busy")))?;
-        verify::check(&self.reader, movie, None).await
+        verify::check(&self.reader, movie, None, capture).await
     }
 
     pub(super) async fn publish(&self, target: Target, checked: verify::Checked) -> Result<Clip> {
@@ -181,9 +207,20 @@ async fn guard(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let entered = std::time::Instant::now();
     let gate = observe::start("access");
-    let fresh = req.method() == axum::http::Method::POST
-        && req.uri().path().starts_with("/api/storage/drives");
+    let path = req.uri().path();
+    let fresh = (req.method() == axum::http::Method::POST
+        && (path.starts_with("/api/storage/drives")
+            || (path.starts_with("/api/cameras/")
+                && (path.ends_with("/start")
+                    || path.ends_with("/stop")
+                    || path.ends_with("/record")))
+            || matches!(
+                path,
+                "/api/alerts" | "/api/ring" | "/api/setup/preview" | "/api/cameras"
+            )))
+        || (req.method() == axum::http::Method::PATCH && path.starts_with("/api/cameras/"));
     let Some(viewer) = s
         .access
         .viewer(peer, req.headers(), req.method(), fresh)
@@ -200,6 +237,7 @@ async fn guard(
     gate.end(None, 0);
     let route = match req.uri().path() {
         "/api/home" => "home",
+        "/api/ring" => "ring_setup",
         "/api/setup/preview" => "preview",
         "/api/setup/streams" => "bridge",
         "/api/setup/discover" => "discovery",
@@ -214,9 +252,12 @@ async fn guard(
         p if p.starts_with("/api/poster/") => "poster",
         p if p.starts_with("/api/clips/") => "catalog",
         p if p.starts_with("/api/admin/") => "admin",
+        p if p.ends_with("/view") => "live_wait",
+        p if p.ends_with("/talk") => "talk",
         p if p.starts_with("/api/") => "control",
         _ => "assets",
     };
+    let accepted = std::time::Instant::now();
     let timer = observe::start(route);
     let mut res = next.run(req).await;
     let reason = if res.status().is_success() || res.status().is_redirection() {
@@ -233,6 +274,13 @@ async fn guard(
     };
     timer.end(reason, 0);
     let h = res.headers_mut();
+    if route == "live_wait" && reason.is_none() {
+        let check = accepted.saturating_duration_since(entered).as_millis();
+        let wait = accepted.elapsed().as_millis();
+        if let Ok(timing) = HeaderValue::from_str(&format!("access;dur={check}, live;dur={wait}")) {
+            h.append("server-timing", timing);
+        }
+    }
     h.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -249,7 +297,7 @@ async fn guard(
     );
     h.insert(
         "permissions-policy",
-        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+        HeaderValue::from_static("camera=(), microphone=(self), geolocation=()"),
     );
     h.insert("content-security-policy",HeaderValue::from_static("default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; img-src 'self' blob:; manifest-src 'self'; worker-src 'self'; script-src 'self'; style-src 'self'; media-src 'self' blob:; connect-src 'self'"));
     res
@@ -274,7 +322,7 @@ async fn overview(
 ) -> Result<Json<Value>> {
     let (cameras, storage, destination) = s.library.list()?;
     Ok(Json(
-        json!({"cameras":cameras,"storage":storage,"destination":destination,"storage_task":s.storage_task()?,"drive_setup":s.library.drive_setup(viewer),"jobs":s.jobs.states()?,"now":library::now(),"lab":s.access.laboratory(),"linked":s.link.present(),"all_serve_users":s.access.allow_all_serve_users}),
+        json!({"cameras":cameras,"ring":s.ring.overview(viewer),"storage":storage,"destination":destination,"storage_task":s.storage_task()?,"drive_setup":s.library.drive_setup(viewer),"jobs":s.jobs.states()?,"now":library::now(),"lab":s.access.laboratory(),"linked":s.link.present(),"all_serve_users":s.access.allow_all_serve_users}),
     ))
 }
 
@@ -330,31 +378,50 @@ fn parse<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T> {
     serde_json::from_slice(b).map_err(|_| Fault("input"))
 }
 
-async fn add(State(s): State<App>, body: Bytes) -> Result<Json<Value>> {
+async fn ring(
+    State(s): State<App>,
+    Extension(viewer): Extension<Viewer>,
+    body: Bytes,
+) -> Result<Json<Value>> {
+    if viewer != Viewer::Owner || s.access.laboratory() {
+        return Err(Fault("ring_owner"));
+    }
+    Ok(Json(s.ring.manage(viewer, parse(&body)?).await?))
+}
+
+async fn add(
+    State(s): State<App>,
+    Extension(viewer): Extension<Viewer>,
+    body: Bytes,
+) -> Result<Json<Value>> {
     let c: NewCamera = parse(&body)?;
-    camera::validate(&c.brand, &c.method, &c.source, s.access.laboratory())?;
+    let source = s.camera_source(viewer, &c.brand, &c.method, &c.source)?;
     camera::mode(&c.brand, &c.method, &c.mode)?;
     let id = s.library.add(
         camera::name(&c.name)?,
         &c.brand,
         &c.method,
-        &c.source,
+        source,
         &c.mode,
         c.device.as_ref(),
     )?;
     Ok(Json(json!({"id":id})))
 }
 
-async fn change(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<StatusCode> {
+async fn change(
+    State(s): State<App>,
+    Extension(viewer): Extension<Viewer>,
+    Id(id): Id<i64>,
+    body: Bytes,
+) -> Result<StatusCode> {
     let c: Update = parse(&body)?;
     let name = camera::name(&c.name)?;
     if let Some(method) = c.method {
         let (brand, _, _, _) = s.library.source(id)?;
         camera::mode(&brand, &method, &c.mode)?;
-        camera::validate(&brand, &method, &c.source, s.access.laboratory())?;
+        let source = s.camera_source(viewer, &brand, &method, &c.source)?;
         s.jobs.idle(id, || {
-            s.library
-                .change(id, name, Some((&method, &c.source, &c.mode)))
+            s.library.change(id, name, Some((&method, source, &c.mode)))
         })?;
     } else {
         if !c.source.is_empty() || !c.mode.is_empty() {
@@ -370,9 +437,123 @@ async fn remove(State(s): State<App>, Id(id): Id<i64>) -> Result<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn start(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<Json<camera::State>> {
+async fn start(
+    State(s): State<App>,
+    Id(id): Id<i64>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Response> {
     let cmd: Capture = parse(&body)?;
-    Ok(Json(s.start(id, cmd.seconds, cmd.watch, cmd.viewer)?))
+    let job = s.start(id, cmd.seconds, cmd.watch, cmd.viewer)?;
+    if cmd.watch
+        && let Some(viewer) = cmd.viewer
+        && headers
+            .get(header::ACCEPT)
+            .is_some_and(|h| h == "video/mp4")
+        && let Some((part, talk)) = s.jobs.opening(id, &job, viewer)?
+    {
+        let mut response = live_part(part, talk);
+        let status = serde_json::to_string(&job).map_err(|_| Fault("input"))?;
+        response.headers_mut().insert(
+            "x-job",
+            HeaderValue::from_str(&status).map_err(|_| Fault("input"))?,
+        );
+        return Ok(response);
+    }
+    Ok(Json(job).into_response())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Output {
+    #[default]
+    Stream,
+    Group,
+    Still,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct View {
+    session: i64,
+    viewer: u64,
+    after: u64,
+    #[serde(default)]
+    output: Output,
+}
+
+async fn view(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<Response> {
+    let cmd: View = parse(&body)?;
+    if !matches!(cmd.output, Output::Stream) {
+        let Some(segment) = s.jobs.group(id, cmd.session, cmd.viewer, cmd.after)? else {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        };
+        return Ok(if matches!(cmd.output, Output::Still) {
+            (
+                [
+                    ("content-type", "image/jpeg".to_owned()),
+                    ("x-part", segment.id.to_string()),
+                ],
+                segment.poster,
+            )
+                .into_response()
+        } else {
+            full_group(segment)
+        });
+    }
+    let Some((part, talk)) = s.jobs.view(id, cmd.session, cmd.viewer, cmd.after).await? else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    Ok(live_part(part, talk))
+}
+
+fn live_part(part: camera::Part, talk: &'static str) -> Response {
+    (
+        [
+            ("content-type", "video/mp4".to_owned()),
+            ("server-timing", part.pacing(std::time::Instant::now())),
+            ("x-codec", part.codec),
+            ("x-part", part.sequence.to_string()),
+            ("x-sync", u8::from(part.independent).to_string()),
+            ("x-audio", u8::from(part.sound).to_string()),
+            ("x-talk", talk.to_owned()),
+        ],
+        part.bytes,
+    )
+        .into_response()
+}
+
+async fn talk(
+    State(s): State<App>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Id(id): Id<i64>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode> {
+    let speech: camera::talk::Speech = parse(&body)?;
+    if speech.begins()
+        && s.access
+            .viewer(peer, &headers, &axum::http::Method::POST, true)
+            .await
+            .is_none()
+    {
+        return Ok(StatusCode::FORBIDDEN);
+    }
+    s.jobs.talk(id, speech)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn save_view(
+    State(s): State<App>,
+    Id(id): Id<i64>,
+    body: Bytes,
+) -> Result<Json<camera::State>> {
+    let cmd: Stop = parse(&body)?;
+    Ok(Json(s.save_view(
+        id,
+        cmd.session,
+        cmd.viewer.ok_or(Fault("input"))?,
+    )?))
 }
 
 async fn stop(State(s): State<App>, Id(id): Id<i64>, body: Bytes) -> Result<StatusCode> {
@@ -472,12 +653,23 @@ async fn quota(State(s): State<App>, body: Bytes) -> Result<StatusCode> {
 
 async fn clips(
     State(s): State<App>,
+    uri: axum::http::Uri,
     Id((id, from, until, before)): Id<(i64, u64, u64, i64)>,
 ) -> Result<Json<Value>> {
-    let mut items = s.library.clips(id, from, until, before)?;
-    let more = items.len() > 48;
-    items.truncate(48);
-    Ok(Json(json!({"clips":items,"more":more})))
+    let limit = if uri.query() == Some("timeline") {
+        512
+    } else {
+        48
+    };
+    let mut items =
+        spawn_blocking(move || s.library.clips(id, from, until, before, limit)).await??;
+    let more = items.len() > limit;
+    items.truncate(limit);
+    let mut page = json!({"clips":items,"more":more});
+    if uri.query() == Some("timeline") {
+        page["replay"] = true.into();
+    }
+    Ok(Json(page))
 }
 
 async fn upload(State(s): State<App>, Id(id): Id<i64>, req: Request) -> Result<Json<Clip>> {
@@ -520,7 +712,7 @@ async fn import(s: App, target: Target, req: Request) -> Result<Json<Clip>> {
         return Err(Fault("size"));
     }
     let movie = observe::start("parse").result(media::parse(&body))?;
-    let preview = s.examine(&movie).await?;
+    let preview = s.examine(&movie, false).await?;
     Ok(Json(s.publish(target, preview.archive(&movie)?).await?))
 }
 
@@ -537,7 +729,11 @@ async fn recheck(State(s): State<App>, Id(id): Id<i64>) -> Result<StatusCode> {
         })
         .await?,
     )?;
-    if verify::check(&s.reader, &movie, Some(poster)).await?.depth != depth {
+    if verify::check(&s.reader, &movie, Some(poster), false)
+        .await?
+        .depth
+        != depth
+    {
         return Err(Fault("changed"));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -559,18 +755,19 @@ async fn recent(State(s): State<App>, Id((id, after)): Id<(i64, i64)>) -> Result
     let Some(seg) = s.jobs.recent(id)?.filter(|seg| seg.id > after) else {
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
-    Ok((
+    Ok(full_group(seg))
+}
+
+fn full_group(seg: camera::Segment) -> Response {
+    (
         [
-            (header::CONTENT_TYPE, "video/mp4".to_owned()),
-            ("x-codec".parse().map_err(|_| Fault("codec"))?, seg.codec),
-            (
-                "x-part".parse().map_err(|_| Fault("codec"))?,
-                seg.id.to_string(),
-            ),
+            ("content-type", "video/mp4".to_owned()),
+            ("x-codec", seg.codec),
+            ("x-part", seg.id.to_string()),
         ],
         seg.bytes,
     )
-        .into_response())
+        .into_response()
 }
 
 pub(super) fn routes(service: App) -> Router {
@@ -583,6 +780,11 @@ pub(super) fn routes(service: App) -> Router {
         .route("/home.css", get(delivery::style))
         .route("/appearance.js", get(delivery::appearance))
         .route("/home.js", get(delivery::script))
+        .route("/timeline.js", get(delivery::timeline))
+        .route("/alerts.js", get(delivery::alerts))
+        .route("/live.js", get(delivery::live))
+        .route("/talk.js", get(delivery::talk))
+        .route("/pcm.js", get(delivery::pcm))
         .route("/health.js", get(delivery::health))
         .route("/devices.js", get(delivery::equipment))
         .route("/text.js", get(delivery::text))
@@ -591,6 +793,11 @@ pub(super) fn routes(service: App) -> Router {
         .route("/icon.svg", get(delivery::icon))
         .route("/touch.png", get(delivery::touch))
         .route("/api/home", get(overview))
+        .route(
+            "/api/alerts",
+            post(notifications::control).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/ring", post(ring).layer(DefaultBodyLimit::max(8192)))
         .route("/api/connections", get(linked::list))
         .route(
             "/api/connections/view",
@@ -616,6 +823,12 @@ pub(super) fn routes(service: App) -> Router {
         .route("/api/cameras/{id}", patch(change).delete(remove))
         .route("/api/cameras/{id}/start", post(start))
         .route("/api/cameras/{id}/stop", post(stop))
+        .route("/api/cameras/{id}/view", post(view))
+        .route(
+            "/api/cameras/{id}/talk",
+            post(talk).layer(DefaultBodyLimit::max(14_336)),
+        )
+        .route("/api/cameras/{id}/record", post(save_view))
         .route("/api/cameras/{id}/import", post(upload))
         .route("/api/cameras/{id}/image", get(image))
         .route("/api/cameras/{id}/live/{after}", get(recent))

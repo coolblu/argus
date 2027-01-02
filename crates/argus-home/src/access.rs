@@ -166,7 +166,7 @@ impl Access {
         })
     }
 
-    fn verified(&self, bytes: &[u8], address: IpAddr) -> Option<Viewer> {
+    fn account(&self, bytes: &[u8], address: IpAddr) -> Option<u64> {
         let Identity { node, user_profile } = serde_json::from_slice(bytes).ok()?;
         (user_profile.id != 0
             && (self.allow_all_serve_users || self.users.contains(&user_profile.id))
@@ -178,18 +178,57 @@ impl Access {
                 "{address}/{}",
                 if address.is_ipv4() { 32 } else { 128 }
             )))
-        .then_some(if self.users.first() == Some(&user_profile.id) {
-            Viewer::Owner
-        } else {
-            Viewer::Member
+        .then_some(user_profile.id)
+    }
+
+    fn verified(&self, bytes: &[u8], address: IpAddr) -> Option<Viewer> {
+        self.account(bytes, address).map(|user| {
+            if self.users.first() == Some(&user) {
+                Viewer::Owner
+            } else {
+                Viewer::Member
+            }
         })
+    }
+
+    async fn whois(ip: IpAddr) -> Option<Vec<u8>> {
+        if !tail(ip) {
+            return None;
+        }
+        let mut command = Command::new("/usr/bin/tailscale");
+        command
+            .args(["whois", "--json", &ip.to_string()])
+            .env_clear()
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let result = timeout(Duration::from_secs(2), command.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !result.status.success() {
+            return None;
+        }
+        Some(result.stdout)
+    }
+
+    pub(super) async fn subscriber(&self, ip: IpAddr) -> Option<u64> {
+        if self.laboratory() {
+            return None;
+        }
+        self.account(&Self::whois(ip).await?, ip)
     }
 
     pub(super) fn laboratory(&self) -> bool {
         self.address.is_some()
     }
 
-    fn client(&self, peer: Peer, headers: &HeaderMap, method: &Method) -> Option<IpAddr> {
+    pub(super) fn client(
+        &self,
+        peer: Peer,
+        headers: &HeaderMap,
+        method: &Method,
+    ) -> Option<IpAddr> {
         let host = one(headers, "host")?;
         if headers.contains_key("origin") && one(headers, "origin")? != self.origin {
             return None;
@@ -241,21 +280,7 @@ impl Access {
         if let Some((_, _, viewer)) = last.iter().find(|(cached, _, _)| *cached == ip) {
             return Some(*viewer);
         }
-        let mut command = Command::new("/usr/bin/tailscale");
-        command
-            .args(["whois", "--json", &ip.to_string()])
-            .env_clear()
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null());
-        let result = timeout(Duration::from_secs(2), command.output())
-            .await
-            .ok()?
-            .ok()?;
-        if !result.status.success() {
-            return None;
-        }
-        let viewer = self.verified(&result.stdout, ip)?;
+        let viewer = self.verified(&Self::whois(ip).await?, ip)?;
         if last.len() < 32 {
             last.push((ip, Instant::now(), viewer));
         }

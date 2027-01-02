@@ -46,6 +46,109 @@ Check skipped slots even when the newest valid one is fresh.
    are **bytes per second**. Null means the reading was unavailable.
 2. Check `pipeline.camera_sessions` for numeric IDs, state, frames, bytes,
    last group, interruptions, peak queue and aggregate verification time.
+   `video_bytes` and `audio_bytes` measure encoded payload in checked groups.
+   Earlier snapshots omit `audio_bytes`. A nonzero value confirms that an
+   audio track is present. It cannot tell you whether the scene was silent.
+   Direct live sessions also report milliseconds of source audio included
+   in the live stream (`live_audio_ms`) and silence added to keep the
+   transport playing (`live_fill_ms`). `audio_gap_ms` counts gaps between
+   incoming audio timestamps, including possible silence suppression.
+   `audio_late_ms` counts packets arriving after their live interval closed,
+   by duration. These values can overlap. Do not add them to infer lost
+   coverage. `audio_skew_ms` is the largest absolute difference between the
+   relative sender clocks and the initial arrival offset. Argus ignores
+   corrections beyond the 220 ms buffer. The buffer adjusts its estimate
+   by at most 1 ms per second. Once audio starts, the source sample clock
+   determines packet placement. Changing sender reports alone cannot add
+   silence or discard sound. A new sequence can start with a fresh offset.
+   A short audio tail may arrive in the next group. The live counters
+   restart on a new connection.
+
+   Live playback and recording start their clocks on the first accepted
+   picture. While establishing an audio timeline, Argus can correct a
+   delayed picture's arrival estimate when later pictures show a lead
+   beyond the existing wait and packet allowance. A live part waiting
+   for sound can be held until the next part or the 220 ms deadline from
+   the boundary picture's arrival. Argus checks that deadline as input
+   advances. It holds at most one part and never waits on it to save a
+   recording. On a repeating keyframe interval, Live View can
+   send complete pictures before the next keyframe arrives. This requires
+   sound for both parts. The previous group length guides delivery only.
+   Actual picture timestamps determine duration and the recording path
+   stays independent. Compare inserted silence and source audio on both
+   paths.
+
+   For saved media, the camera job in
+   `/api/home` reports
+   `recorded` in 90 kHz video ticks, `recorded_audio_ticks` for source
+   audio and `recorded_fill_ticks` for inserted silence, both at 48 kHz.
+   Only published groups count. Subtract `recorded_hold_ticks` from
+   `recorded` to exclude known holds in the presentation timeline.
+   `recorded_no_audio_ticks` uses the 90 kHz picture clock for Ring
+   groups with no audio track. A missing track can leave both 48 kHz
+   counters at zero. Compare durations and inspect interruptions and
+   the actual saved sample tables before drawing conclusions.
+
+   To investigate a direct Ring session, compare these fields over the
+   same interval. A retry count alone cannot measure missing footage.
+
+   - `video_gap_ms` sums positive differences between the end of a verified
+     group and the start of the next on the same media clock. It includes
+     jumps in that clock. `clock_reversals` counts backwards boundaries.
+     Within those forward gaps, `blocked_frames` counts dependent pictures
+     received while waiting for a new key frame. `key_wait_ms` is the part
+     of `video_gap_ms` from the first such picture until usable video returns.
+     The rest of a gap can include a missing picture or a clock jump.
+     Neither counter measures network packet loss. `video_hold_ms` counts
+     holds inside a saved presentation, including waits where source audio
+     was retained. `missing_audio_ms` counts time with no Ring audio
+     track. Do not add these overlapping audio and video counters together.
+     Recovered audio does not imply a recovered picture.
+   - `retries` counts attempts to recover. `reconnections` counts recoveries
+     with verified groups on both sides. `reconnect_ms` estimates the time
+     between those groups from their first packet arrivals and the previous
+     duration. It includes arrival jitter. These totals span the camera job,
+     exclude initial startup and leave unfinished outages unmeasured.
+   - `last_ring_end` is the last close or error indication for the active
+     input in this recording or viewing job. It persists through retries.
+     Check `at_ms` before attributing an interruption to that indication.
+     Compare `stream_ms` since the start of this connected stream, including
+     successful handoffs, with `input_ms` on the most recent peer. Both
+     restart after a full reconnect. `same_session` reports whether the last
+     handoff kept the same provider session identifier. A new identifier
+     can still refer to the same underlying camera stream. No identifier is
+     logged. `talk_negotiated` means both peers agreed to bidirectional
+     audio. It says nothing about microphone use or whether the doorbell
+     applied a specific timeout.
+     `since_ping_ms` and `since_pong_ms` measure the age of each
+     keepalive at close. Null means no matching sample.
+     When available, `close_code` reports a small numeric provider code
+     (0 to 63). A close with a timeout code alone cannot establish a missed ping.
+     `close_ping_timeout` requires an explicit ping timeout. A normal close
+     does not identify who set a deadline. The field can be absent for
+     transport errors, local stops and older snapshots.
+   - `ring_video` describes the current WebRTC peer and resets on replacement.
+     `audio_packets`, `audio_breaks` and `audio_wait_ms` report delivered
+     audio packets, discontinuities and the largest observed assembly delay.
+     The receiver allows 145 ms for reordered audio after later packets
+     arrive. The 220 ms media deadline still limits waiting for sound.
+     The peer snapshot is refreshed during a picture stall. After two
+     consecutive healthy keyframes, the recorder waits for two measured
+     keyframe intervals plus 500 ms, bounded to 4.5–12 seconds since the
+     last accepted picture. A loss or refresh request keeps the previous
+     estimate until another uninterrupted interval is available.
+     `frames` counts frames delivered by WebRTC, including frames that may
+     still need a reference. `breaks` counts discontinuities reported by WebRTC.
+     `max_frame_packets` is the largest packet sequence span of a delivered
+     frame. `max_assembly_ms` measures the longest delay from its first packet
+     to delivery, including any reordering and retransmission wait.
+   - `rtx` indicates a retransmission payload mapping. The receiver samples
+     `packets`, retransmission requests (`nacks`), picture refresh requests
+     (`plis`), `jitter_ms` and round-trip time (`rtt_ms`) once per second.
+     `ice_rtt_ms` samples the active connection's ICE round trip separately.
+     The media receiver can lack a round-trip estimate even on an active path.
+     Null means unavailable. Requests do not prove that a packet was repaired.
+     Counts and times can overlap. Check the saved files for actual coverage.
    A null list indicates a busy lock. An empty list means no active local
    jobs. `viewers` counts registered on-demand viewers. Watching a recording
    does not register a separate capture job. In the loopback lab, `linked_free` reports spare
@@ -71,6 +174,17 @@ Check skipped slots even when the newest valid one is fresh.
 | Signal | What to distinguish |
 | --- | --- |
 | `connect`, `first_keyframe`, `capture` or `retry` | Transport establishment, waiting for a decodable group, gaps and reconnects. A frozen or cached preview is not proof of current video. |
+| `ring_peer` with `loss`, `clock_gap` or `clock_order` | WebRTC marked a discontinuity, a group had an outlying forward interval, or two pictures had conflicting or reversed times. Check published coverage on both sides. A gap can be identified when the next independent picture closes the group. An identical adjacent replay is skipped without an incident. |
+| `ring_peer` with `timing` | A continuous Ring call supplied unusable media timing. Argus keeps verified groups and retries the input. A storage or verification error can still stop recording. |
+| `ring_refresh` | `initial_key` means the first incoming video could not start playback and Argus requested a keyframe. During a stall, `waiting_for_key` means new video reached the peer, `audio_only` means only audio advanced, and `no_media` means neither advanced since the last check. These counters cannot localize upstream loss. |
+| `live_wait` | Authenticated Live View responses include same-origin `Server-Timing` values in milliseconds. Compare `access` and `live` (request checks and waiting for media) with the browser's time to first byte. Direct parts report `part-age` since publication and, when available, `part-interval` since the previous publication. For a joined opening these describe the newest part. These measurements overlap. They cannot establish camera-to-screen latency. |
+| `motion_alert` | Check access, stale or full queues and provider delivery. Success indicates provider acceptance or expiry processing. A device can still suppress a notification. |
+| `ring_end` | A fixed category for a remote close, a provider error or a WebSocket close. Includes setup and replacement calls. Use the camera's `last_ring_end` for the active stream. The report excludes provider text and identifiers. |
+| `motion` | Time processing the brightness grid after verification. Bytes count grid samples. A missing grid means unknown activity. Capture continues with a valid poster from an older reader. This metric excludes decoding and does not establish delivery of a Ring alert. |
+| `ring_ticket` or `ring_signal_tls` with `slow` | Ring had not answered a connection step within one second. Argus started a second request, on another Ring address when one exists, and used the first success. |
+| `ring_prepare`, `ring_handoff`, `ring_retire` | Establishing an overlapping call, matching its media to the running recording and releasing the previous call. An unmatched attempt leaves the current stream in place. Check `retry` and the camera interruption count to distinguish reconnects. |
+| `archive_audio` | Time to attach audio to a completed group, including any extra wait for late packets. Check source and fill counts separately. |
+| `preserve_parts` | The camera kept recording with the existing files after a timing, size or format error during consolidation. Check the individual files and the `consolidate` error. |
 | `queue_wait` and `decode_wait` | Queued media versus waiting for one of two decode slots. A high peak alone does not establish sustained congestion. |
 | `verify_h264`, `verify_hevc` and `thumbnail` | Native validation of one group, including subprocess and result validation, versus conversion of a checked frame to JPEG. Compare similar clips and frame counts. |
 | `index`, `live_pack`, `pack` and `consolidate` | Preparation for verification, live fragment packaging, MP4 generation and grouping complete segments. |
@@ -144,9 +258,9 @@ is opened to generate a report.
 
 ## Retention and privacy
 
-The sampler keeps one hour in memory. At startup, roughly once per
-minute and when new incidents are observed, it writes the latest report
-into one of 96 rotating slots under `data/diagnostics`. Each slot covers
+The sampler keeps one hour in memory and saves a report at startup,
+roughly once per minute, after restoring the selected drive and when it
+sees new incidents. It rotates through 96 slots in `data/diagnostics`. Each slot covers
 15 minutes and is capped at 64 KiB, for at most 6 MiB of completed
 snapshots. Slots are replaced on use. An interrupted write can leave a
 staging file. There are eight staging names, `.pending-0` through

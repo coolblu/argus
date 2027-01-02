@@ -1,6 +1,9 @@
 import { routes, importSteps } from "/flow.js"
+import { byDay, timeline, rail, readRecordingPage, readDay, playDay } from "/timeline.js"
 import { videos } from "/zip.js"
+import { alertSettings, updateAlerts, renewAlerts } from "/alerts.js"
 import { strings } from "/text.js"
+import { attachViewer, liveScreen, playSequence } from "/live.js"
 
 const $ = selector => document.querySelector(selector)
 const content = $("#content")
@@ -52,7 +55,7 @@ function languageChoice() {
 
 let language = languageChoice()
 let t = strings(language)
-let clean, liveSession, home, timer, noticeTimer, stream, liveCamera, lastFocus, viewHandle
+let clean, liveSession, home, timer, noticeTimer, stream, viewer, liveCamera, lastFocus, viewHandle
 let locked = false
 let loading = 0
 let dialogRevision = 0
@@ -169,22 +172,27 @@ function showError(e) {
   node.scrollIntoView({ block: "nearest" })
 }
 
-async function request(url, body, method = body === undefined ? "GET" : "POST", signal) {
+async function request(url, body, method = body === undefined ? "GET" : "POST", signal, video = false) {
   const opts = { method, credentials: "omit", cache: "no-store", redirect: "error", signal }
   if (method !== "GET") {
     opts.headers = { "X-Argus": "1", "Content-Type": "application/json" }
+    if (video) opts.headers.Accept = "video/mp4"
     if (body !== undefined) opts.body = JSON.stringify(body)
   }
-  if (method === "GET" && AbortSignal.timeout) opts.signal = AbortSignal.timeout(10000)
+  if (method === "GET" && AbortSignal.timeout) {
+    if (!signal) opts.signal = AbortSignal.timeout(10000)
+    else if (AbortSignal.any) opts.signal = AbortSignal.any([signal, AbortSignal.timeout(10000)])
+  }
   const r = await fetch(url, opts)
   if (r.status === 403) {
-    if (url.startsWith("/api/storage/drives") && r.headers.get("content-type")?.includes("application/json")) {
+    if (r.headers.get("content-type")?.includes("application/json")) {
       const problem = await r.json()
-      if (problem.error === "drive_owner") throw Error(problem.error)
+      if (problem.error === "drive_owner" || problem.error === "ring_owner") throw Error(problem.error)
     }
     throw expired()
   }
   if (r.status === 204 || r.status === 202) return
+  if (video && r.ok && r.headers.get("content-type") === "video/mp4") return r
   const result = await r.json()
   if (!r.ok) throw Error(result.error)
   return result
@@ -211,19 +219,23 @@ async function task(work) {
 
 function endView() {
   const job = home?.jobs[liveCamera]
-  if (!viewHandle || !job?.watch || job.session !== liveSession || !active(job) || job.phase === "stopping") return
-  const url = endpoint(liveCamera) + "/stop"
+  if (!viewHandle || (!job?.watch && !job?.live) || job.session !== liveSession || !active(job) || job.phase === "stopping") return
+  leaveView(liveCamera,liveSession,viewHandle)
+  liveSession = null
+  viewHandle = null
+}
+
+function leaveView(id,session,viewer) {
+  const url = endpoint(id) + "/stop"
   const options = {
     method: "POST", credentials: "omit", keepalive: true, redirect: "error",
     headers: { "X-Argus": "1", "Content-Type": "application/json" },
-    body: JSON.stringify({ session: liveSession, viewer: viewHandle }),
+    body: JSON.stringify({ session, viewer }),
   }
   fetch(url, options).then(r => {
     if (!r.ok && r.status !== 409) showNotice(t.err_stream)
     if (!document.hidden) refresh()
   }).catch(() => showNotice(t.offline))
-  liveSession = null
-  viewHandle = null
 }
 
 function release() {
@@ -235,6 +247,7 @@ function release() {
   clean = null
   stream?.abort()
   stream = null
+  viewer = null
   liveCamera = null
   liveSession = null
   viewHandle = null
@@ -308,6 +321,9 @@ function header() {
   privacy.querySelector("span").textContent = admin && home ? t.adminMode : home?.lab ? t.lab : t.shortPrivate
   privacy.title = admin && home ? t.adminMode : home?.lab ? t.lab : t.private
   privacy.setAttribute("aria-label", privacy.title + " · " + t.access)
+  const bell = $('[data-do="alerts"]')
+  bell.setAttribute("aria-label", t.alerts)
+  bell.title = t.alerts
   const theme = $('[data-do="appearance"]')
   theme.setAttribute("aria-label", t.appearance)
   theme.title = t.appearance
@@ -388,28 +404,111 @@ function captureActions(c, job) {
   return primary("watch", t.viewing, "play", c.id) + btn("record", t.record, "video", "btn", c.id)
 }
 
+function ringAction(c, job) {
+  if (job?.phase === "stopping" || (active(job) && job.watch)) return badge(status(c,job))
+  if (active(job)) return btn("stop", t.stop, "stop", "btn danger", c.id)
+  if (job?.retry_after > home.now) return badge("rest") + `<small>${localTime(job.retry_after)}</small>`
+  return btn("record", t.record, "record", "btn", c.id)
+}
+
+function savingDelayed(job) {
+  return job?.phase === "recording" && job.live && !job.watch && job.last_group_ms > 0 && home.now - job.last_group_ms > 6000
+}
+
+function recentMotion(job) {
+  const age = home.now - job?.last_motion_ms
+  return job?.last_motion_ms > 0 && age >= 0 && age < 10000 && ["recording","viewing"].includes(job.phase)
+}
+
+function motionTag() {
+  return `<span class="motion-tag" title="${t.argusMotion}"><span>${t.motion}</span></span>`
+}
+
+function refreshPoster(cover, src) {
+  cover.dataset.poster = src
+  if (cover.querySelector("img[data-incoming]")) return
+  const current = cover.querySelector("img")
+  if (current.getAttribute("src") === src && (!current.complete || current.naturalWidth)) return
+  const next = document.createElement("img")
+  next.alt = ""
+  next.loading = "lazy"
+  next.dataset.incoming = ""
+  function finish(ok) {
+    next.onload = next.onerror = null
+    if (ok) {
+      delete next.dataset.incoming
+      current.remove()
+    } else next.remove()
+    if (cover.isConnected && cover.dataset.poster !== src) refreshPoster(cover, cover.dataset.poster)
+  }
+  next.onload = () => next.decode ? next.decode().then(() => finish(true), () => finish(false)) : finish(true)
+  next.onerror = () => finish(false)
+  next.src = src
+  current.after(next)
+}
+
+function updateCamera(card, update) {
+  const cover = card.firstElementChild
+  const replacement = update.firstElementChild
+  const poster = replacement.querySelector("img")
+  const previous = cover.querySelector("img")
+  if (previous && poster && cover.dataset.do === replacement.dataset.do && cover.tagName === replacement.tagName) {
+    refreshPoster(cover, poster.getAttribute("src"))
+    if (replacement.dataset.do === "play") {
+      cover.dataset.id = replacement.dataset.id
+      cover.setAttribute("aria-label", replacement.getAttribute("aria-label"))
+      cover.querySelector("time").textContent = replacement.querySelector("time").textContent
+    }
+  } else if (!cover.isEqualNode(replacement)) {
+    const src = poster?.getAttribute("src")
+    if (previous?.naturalWidth && poster) poster.replaceWith(previous)
+    cover.replaceWith(replacement)
+    if (previous?.naturalWidth && poster) refreshPoster(replacement, src)
+  }
+  const motion = card.querySelector(":scope > .motion-tag")
+  const tag = update.querySelector(":scope > .motion-tag")
+  if (tag && !motion) card.firstElementChild.after(tag)
+  if (!tag) motion?.remove()
+  for (const selector of [".camhead > div:first-child", ".camera-tools", ".cambody"]) {
+    const before = card.querySelector(selector)
+    const after = update.querySelector(selector)
+    if (!before.isEqualNode(after)) before.replaceWith(after)
+  }
+}
+
 function cameraCard(c) {
   const ready = c.linked && c.live && c.state !== "unavailable"
   const job = home.jobs[c.id]
   const method = c.linked ? (ready ? t.linkedView : t.linkStatus) : (c.mode === "events" ? t.events : t[c.method])
-  const cover = c.latest
-    ? `<button class="thumb" data-do="play" data-id="${c.latest.id}" aria-label="${h(t.play + " · " + c.name)}">
-        <img loading="lazy" src="/api/poster/${c.latest.id}" alt="">
-        <span class="play">${icon("play")}</span><time>${elapsed(c.latest.duration)}</time>
+  const direct = !c.linked && c.method === "ringLive"
+  const join = direct && job?.phase !== "stopping" && !(job?.retry_after > home.now)
+  const poster = c.latest ? `<img loading="lazy" src="/api/poster/${c.latest.id}" alt="">` : device(c.brand)
+  const cover = join
+    ? `<button class="thumb enter${c.latest ? "" : " empty"}" data-do="watch" data-id="${c.id}" aria-describedby="camera-${c.id}">
+        ${poster}<span>${icon("play")}${t.viewing}</span>
       </button>`
-    : `<div class="thumb empty">${device(c.brand)}</div>`
+    : c.latest && !direct
+      ? `<button class="thumb" data-do="play" data-id="${c.latest.id}" aria-label="${h(t.play + " · " + c.name)}">
+          ${poster}<span class="play">${icon("play")}</span><time>${elapsed(c.latest.duration)}</time>
+        </button>`
+      : `<div class="thumb${c.latest ? "" : " empty"}">${poster}</div>`
+  const interrupted = job?.interruptions > 0 && !job.error
+  const review = direct && btn("review", interrupted ? t.reviewGaps : t.timeline, "recordings", interrupted ? "link gaps" : "link", c.id)
   const details = c.linked
     ? `<p class="caption">${c.state === "unavailable" ? t.viewUnavailable : ready ? t.onlyPreview : t.sharedFrom}</p>
         <div class="actions">${ready ? primary("linked", t.viewing, "play", c.id) : ""}${btn("deviceInfo", t.details, "info", "btn", c.id)}</div>`
-    : `<div class="row">${badge(status(c, job))}
-        <button class="link" data-do="review" data-id="${c.id}">${count(c.count)} ${icon("chevron")}</button>
-      </div>
-      ${job?.interruptions && !job.error ? `<div class="warning">${t.recovered}</div>` : ""}
+    : `${direct ? "" : `<div class="row">${badge(status(c, job))}
+        <button class="link" data-do="review" data-id="${c.id}">${c.method === "files" ? count(c.count) : t.timeline} ${icon("chevron")}</button>
+      </div>`}
+      ${!direct && interrupted ? `<div class="warning">${t.recovered}</div>` : ""}
+      ${savingDelayed(job) ? `<div class="save-delay" role="status">${icon("time")}${t.savingDelayed}</div>` : ""}
       ${job?.error ? `<div class="warning">${error(Error(job.error))} ${btn("manage", t.manage, "", "link", c.id)}</div>` : ""}
-      <div class="actions">${captureActions(c, job)}</div>`
+      ${direct ? `<div class="row door-actions">${review}${ringAction(c,job)}</div>`
+        : `<div class="actions">${captureActions(c, job)}</div>`}`
   return `<article class="camera" data-card="${c.id}">
     ${cover}
-    <div class="camhead"><div><h2>${h(c.name)}</h2>
+    ${recentMotion(job) ? motionTag() : ""}
+    <div class="camhead"><div><h2${direct ? ` id="camera-${c.id}"` : ""}>${h(c.name)}</h2>
       <small>${c.latest ? t.saved + " " + stamp(c.latest.saved) : brandName(c.brand) + " · " + method}</small></div>
       <div class="camera-tools">
         <button type="button" class="square" data-do="pin" data-id="${c.id}" aria-pressed="${pins.has(c.id)}" aria-label="${h((pins.has(c.id) ? t.unpin : t.pin) + " · " + c.name)}">${icon("pinIcon")}</button>
@@ -971,10 +1070,10 @@ function testButton(brand) {
     <button id="test" class="btn primary">${icon("video")}<span>${t.testStream}</span></button>`
 }
 
-function probe(brand, method, source, current, back, selectedName, mode = "", plan = null) {
+function probe(brand, method, source, current, back, selectedName, mode = "", plan = null, trigger = null) {
   task(async () => {
     if (brand === "ring" && /_event(?:\?|$)/i.test(source)) throw Error("ring")
-    const button = $("#test")
+    const button = trigger || $("#test")
     const before = button.innerHTML
     button.innerHTML = `<span class="spinner"></span>${t.testWorking}`
     const body = JSON.stringify({ brand, method, source, sample: true })
@@ -1003,7 +1102,7 @@ function probe(brand, method, source, current, back, selectedName, mode = "", pl
       const width = Number(r.headers.get("x-width"))
       const height = Number(r.headers.get("x-height"))
       const codec = r.headers.get("x-codec") === "hevc" ? "HEVC" : "H.264"
-      const description = method === "bridge" ? t.confirmHintBridge : t.confirmHint
+      const description = method === "ringLive" ? t.confirmRing : method === "bridge" ? t.confirmHintBridge : t.confirmHint
       const name = current?.name || plan?.profile.name || selectedName || suggestion(brand)
       dialog(t.confirmCamera, `<div class="screen">
         <video id="sample" playsinline muted loop autoplay controls hidden></video>
@@ -1471,9 +1570,12 @@ function recordingPage() {
         ${home.cameras.map(c => `<option value="${c.id}" ${c.id === cameraFilter ? "selected" : ""}>${h(c.name)}</option>`).join("")}
       </select></label>
       <label>${t.date}<input type="date" min="1970-01-02" max="2200-01-01" id="date" value="${dateFilter}"></label>
-      ${btn("clear", t.clear, "", "link muted")}
     </div>
-    <div class="row"><button id="fresh" class="link" data-do="refreshList" hidden>${t.fresh}</button></div>
+    <div class="library-head">
+      <h2 id="firstDay" hidden></h2>
+      <button id="fresh" class="link" data-do="refreshList" hidden>${t.fresh}</button>
+      ${btn("clear", t.clear, "close", "link muted")}
+    </div>
     <div id="results"></div><div id="paging" aria-live="polite"></div>`
 }
 
@@ -1484,12 +1586,72 @@ content.addEventListener("error", e => {
 function clipCard(c) {
   return `<button class="clip" data-do="play" data-id="${c.id}">
     <span class="thumb"><img src="/api/poster/${c.id}" loading="lazy" alt="">
+      ${c.motion?.length ? motionTag() : ""}
       <span class="play">${icon("play")}</span><time>${elapsed(c.duration)}</time>
     </span>
     <span class="meta"><strong>${h(camera(c.camera)?.name || t.other)}</strong>
-      <small>${t.saved} ${localTime(c.saved)} · ${t[c.origin]}</small>
+      <time datetime="${new Date(c.saved).toISOString()}">${localTime(c.saved)}${c.origin === "upload" ? " · " + t.upload : ""}</time>
     </span>
   </button>`
+}
+
+function dayCard(items) {
+  const c = items[0]
+  if (c.origin !== "capture" || !Number.isSafeInteger(c.sequence)) return clipCard(c)
+  const line = timeline(items)
+  const range = localTime(line.from) + " – " + localTime(line.until)
+  const warnings = [(line.breaks.length || line.holds.length) && t.videoGaps, line.fill && t.audioFilled].filter(Boolean)
+  const state = warnings.length ? warnings.join(" · ") : line.estimated ? t.timingUnknown : line.sessions.length ? t.separateRuns : ""
+  return `<button class="clip recording-day" data-do="play" data-id="${c.id}">
+    <span class="thumb"><img src="/api/poster/${c.id}" loading="lazy" alt=""><span class="play">${icon("play")}</span>
+      ${line.marks.length ? motionTag() : ""}
+    </span>
+    <span class="meta">
+      <strong>${h(camera(c.camera)?.name || t.other)}</strong><time>${range}</time>
+      ${rail(line)}
+      ${state ? `<span class="day-note${warnings.length ? " incomplete" : ""}">${state}</span>` : ""}
+    </span>
+  </button>`
+}
+
+async function openDay(c, initial) {
+  const title = camera(c.camera)?.name || t.other
+  dialog(title, `<div class="screen">
+      <video id="movie" playsinline controls preload="metadata"></video>
+    </div>
+    <section class="day-player">
+      <div class="row"><span>${localDate(c.saved)}</span><strong id="playTime"></strong></div>
+      <div class="day-scrub">
+        <div class="scrub-rail"></div>
+        <input type="range" aria-label="${t.seekRecording}" id="timelineSeek" min="0" max="1" step="1" value="0" disabled>
+      </div>
+      <div class="row day-ends"><time id="firstTime"></time><time id="lastTime"></time></div>
+      <div class="day-controls">
+        <button id="daySound" type="button" aria-label="${t.soundControl}">${icon("volume")}</button>
+        <button id="dayBack" type="button" aria-label="${t.backTen}">${icon("rewind")}</button>
+        <button id="dayPlay" type="button" aria-label="${t.play}">${icon("play")}</button>
+        <button id="dayNext" type="button" aria-label="${t.nextTen}">${icon("forward")}</button>
+        <button id="dayFull" type="button" aria-label="${t.fullView}">${icon("expand")}</button>
+      </div>
+      <div id="coverageNote" class="coverage-note" hidden></div>
+      <div id="timelineStatus" role="status">${t.loading}</div>
+      <div class="event-list" role="group" aria-label="${t.motion}" hidden></div>
+      <button type="button" class="link" id="partDetails" disabled>${t.currentPart}${icon("chevron")}</button>
+    </section>`, {wide:true})
+  const controller = new AbortController()
+  clean = () => controller.abort()
+  const read = () => readDay(c,request,controller.signal)
+  try {
+    const line = await read()
+    if (controller.signal.aborted) return
+    $("#partDetails").disabled = $("#timelineSeek").disabled = false
+    playDay(panel,line,{t,localTime,read,initial,showFile:playClip,failed:showError,playSequence,signal:controller.signal})
+  } catch (e) {
+    if (!controller.signal.aborted) {
+      $("#timelineStatus").textContent = ""
+      showError(e)
+    }
+  }
 }
 
 function firstRecordingActions() {
@@ -1505,6 +1667,7 @@ async function list(append = false) {
     results.replaceChildren()
     clips = []
     $("#fresh").hidden = true
+    $("#firstDay").hidden = true
   }
   $("[data-do=clear]").hidden = !(dateFilter || cameraFilter)
   let from = 0
@@ -1518,27 +1681,33 @@ async function list(append = false) {
   const before = clips.at(-1)?.id || end
   paging.textContent = t.loading
   try {
-    const data = await request(`/api/clips/${cameraFilter}/${from}/${until}/${before}`)
-    if (version !== listRevision || !results.isConnected) return
-    let lastDay = clips.length ? localDate(clips.at(-1).saved) : null
+    const active = () => version === listRevision && results.isConnected
+    const data = await readRecordingPage(`/api/clips/${cameraFilter}/${from}/${until}/`,before,request,active)
+    if (!active()) return
+    const known = new Set(clips.map(c => c.id))
+    clips.push(...data.clips.filter(c => !known.has(c.id)))
+    let lastDay = null
     let next = ""
-    for (const clip of data.clips) {
-      const day = localDate(clip.saved)
+    for (const group of byDay(clips)) {
+      const day = localDate(group[0].saved)
       if (lastDay !== day) {
-        next += `<h2>${day === localDate(Date.now()) ? t.today : day}</h2>`
+        const label = day === localDate(Date.now()) ? t.today : day
+        if (lastDay === null) {
+          $("#firstDay").textContent = label
+          $("#firstDay").hidden = false
+        } else next += `<h2>${label}</h2>`
         lastDay = day
       }
-      next += clipCard(clip)
+      next += dayCard(group)
     }
-    results.insertAdjacentHTML("beforeend", next)
-    clips.push(...data.clips)
+    results.innerHTML = next
     paging.innerHTML = data.more ? btn("more", t.more) : ""
     const filtered = dateFilter || cameraFilter
     $(".filters").hidden = !clips.length && !filtered
     if (!clips.length) {
       results.innerHTML = `<section class="blank">${icon("recordings")}
         <h2>${filtered ? t.noResults : t.noClips}</h2>
-        ${filtered ? btn("clear", t.clear) : home.cameras.length
+        ${filtered ? "" : home.cameras.length
           ? `<p>${t.noClipsInfo}</p><a class="btn" href="#cameras">${t.cameras}</a>`
           : firstRecordingActions()}</section>`
     }
@@ -1554,12 +1723,31 @@ async function list(append = false) {
 function play(id) {
   const c = clips.find(c => c.id === +id) || home.cameras.find(c => c.latest?.id === +id)?.latest
   if (!c) throw Error("missing")
+  if (c.origin === "capture" && Number.isSafeInteger(c.sequence)) return openDay(c)
+  playClip(c)
+}
+
+function motionJumps(clip) {
+  if (!clip.motion?.length) return ""
+  const buttons = clip.motion.map(([ticks]) => {
+    const seconds = Math.floor(ticks / 9000) / 10
+    const stamp = Math.floor(seconds / 60) + ":" + (seconds % 60).toFixed(1).padStart(4, "0").replace(/\.0$/, "")
+    return `<button type="button" disabled aria-label="${t.playMotion} ${stamp}">${icon("play")}${stamp}</button>`
+  })
+  return `<div class="motion-jumps" role="group" aria-label="${t.argusMotion}">
+    <strong>${t.motion}</strong><div>${buttons.join("")}</div>
+  </div>`
+}
+
+function playClip(c) {
+  const id = c.id
   const name = camera(c.camera)?.name || t.other
   const url = `/api/media/${c.id}`
   const quality = `${c.width} × ${c.height} · ${c.codec === "h264" ? "H.264" : "HEVC"} · ${c.depth}-bit · ${size(c.bytes)}`
   dialog(name, `<div class="screen">
-      <video id="movie" controls autoplay playsinline preload="metadata" poster="/api/poster/${c.id}"></video>
+      <video id="movie" controls playsinline preload="metadata" poster="/api/poster/${c.id}"></video>
     </div><p id="format" class="warning" hidden>${t.unsupported}</p>
+    ${motionJumps(c)}
     <h3>${t.saved} ${stamp(c.saved)}</h3><small>${quality} · ${elapsed(c.duration)}</small>
     <div class="foot spread">
       ${square("delete", t.delete, "trash", c.id)}
@@ -1567,8 +1755,20 @@ function play(id) {
       <a class="btn primary" download="argus-${c.id}.mp4" href="${url}">${icon("download")}${t.download}</a>
     </div>`, { wide: true })
   const video = $("#movie")
+  const jumps = panel.querySelector(".motion-jumps")
+  if (jumps) video.onloadedmetadata = () => {
+    jumps.querySelectorAll("button").forEach((button,i) => {
+      const start = c.motion[i][0] / 90000
+      button.disabled = start >= video.duration
+      button.onclick = () => {
+        video.currentTime = start
+        video.play().catch(() => {})
+      }
+    })
+  }
   video.onerror = async () => {
     if (!video.isConnected) return
+    if (jumps) jumps.hidden = true
     let status
     try {
       const response = await fetch(url, {
@@ -1589,6 +1789,7 @@ function play(id) {
     hint.hidden = false
   }
   video.src = url
+  video.play().catch(() => {})
   $("[data-do=delete]").onclick = () => confirmation(t.delete, t.deleteConfirm, `${name} · ${stamp(c.saved)}`,
     `${endpoint(c.camera)}/clips/${id}`, () => play(id))
 }
@@ -1613,14 +1814,16 @@ async function check(id) {
 function record(id) {
   if (driveNotice(home.storage)) return locations()
   const c = camera(id)
-  const continuous = ["vivint", "other"].includes(c.brand) || c.mode === "continuous"
-  const rests = !continuous && ["eufy", "ring"].includes(c.brand)
+  const continuous = nativeRing(id) || ["vivint", "other"].includes(c.brand) || c.mode === "continuous"
+  const rests = !continuous && !nativeRing(id) && ["eufy", "ring"].includes(c.brand)
   const choices = [15, 30, 60, 120]
+  if (nativeRing(id)) choices.push(600)
   if (continuous) choices.push(0)
   dialog(c.name, `<form id="start"><label>${t.duration}
-    <select id="length">${choices.map(s => `<option value="${s}" ${s === 30 ? "selected" : ""}>${s ? s + " " + t.seconds : t.continuous}</option>`).join("")}</select>
+    <select id="length">${choices.map(s => `<option value="${s}" ${s === 30 ? "selected" : ""}>${s === 600 ? t.tenMinutes : s ? s + " " + t.seconds : t.continuous}</option>`).join("")}</select>
     </label>
-    ${continuous ? `<p class="aside" id="continuous" hidden>${t.continuousInfo}</p>` : ""}
+    ${nativeRing(id) ? `<p class="aside">${t.recordSound}</p>` : ""}
+    ${continuous ? `<p class="aside" id="continuous" hidden>${nativeRing(id) ? t.ringContinuous : t.continuousInfo}</p>` : ""}
     ${rests ? `<p>${c.mode === "events" ? t.eventInfo + " " : ""}${t.shortInfo}</p>` : ""}
     <div class="foot"><button class="btn primary">${icon("video")}${t.start}</button></div></form>`)
   if (continuous) $("#length").onchange = () => { $("#continuous").hidden = $("#length").value !== "0" }
@@ -1630,141 +1833,119 @@ function record(id) {
   }
 }
 
+const nativeRing = id => camera(id)?.method === "ringLive"
+const watchTime = id => nativeRing(id) ? 600 : 30
+
 async function start(id, seconds, watch = false) {
-  const handle = watch ? crypto.getRandomValues(new Uint32Array(1))[0] || 1 : undefined
-  const job = await request(endpoint(id) + "/start", { seconds, watch, viewer: handle })
-  if (!home) return
+  const revision = dialogRevision
+  const handle = watch || nativeRing(id) ? crypto.getRandomValues(new Uint32Array(1))[0] || 1 : undefined
+  const result = await request(endpoint(id) + "/start", { seconds, watch, viewer: handle }, "POST", undefined, watch && nativeRing(id))
+  const initial = result instanceof Response ? result : null
+  const job = initial ? JSON.parse(initial.headers.get("x-job")) : result
+  const joined = job.watch || job.live ? handle : undefined
+  if (!home || revision !== dialogRevision || document.hidden) {
+    initial?.body?.cancel().catch(() => {})
+    if (joined) leaveView(id,job.session,joined)
+    if (home && !document.hidden) await refresh()
+    return
+  }
   home.jobs[id] = job
-  preview(id, job.watch ? handle : undefined)
+  preview(id, joined, initial)
   await refresh()
 }
 
-function once(target, event, signal) {
-  return new Promise((resolve, reject) => {
-    function finish(e) {
-      target.removeEventListener(event, finish)
-      target.removeEventListener("error", finish)
-      signal.removeEventListener("abort", finish)
-      if (e.type === event) resolve()
-      else reject(Error(e.type))
-    }
-    target.addEventListener(event, finish)
-    target.addEventListener("error", finish)
-    signal.addEventListener("abort", finish, { once: true })
-    if (signal.aborted) finish({ type: "abort" })
-  })
-}
-
-async function follow(id, video, signal) {
-  let after = 0, src, buffer, previousMime
-  const Source = window.MediaSource || window.ManagedMediaSource
-  while (!signal.aborted && active(home.jobs[id])) {
-    const r = await fetch(`${endpoint(id)}/live/${after}`, { signal, cache: "no-store" })
-    if (r.status === 204) {
-      await delay(420)
-      continue
-    }
-    if (r.status === 403) throw expired()
-    if (!r.ok) throw Error("stream")
-    const mime = `video/mp4; codecs="${r.headers.get("x-codec")}"`
-    if (!Source?.isTypeSupported(mime)) throw Error("codec")
-    if (!src || previousMime !== mime) {
-      src = new Source()
-      const url = URL.createObjectURL(src)
-      signal.addEventListener("abort", () => URL.revokeObjectURL(url), { once: true })
-      video.disableRemotePlayback = true
-      video.src = url
-      await once(src, "sourceopen", signal)
-      buffer = src.addSourceBuffer(mime)
-      buffer.mode = "sequence"
-      previousMime = mime
-    }
-    const bytes = await r.arrayBuffer()
-    if (signal.aborted) return
-    if (video.currentTime > 20 && buffer.buffered.length && buffer.buffered.start(0) < video.currentTime - 15) {
-      buffer.remove(0, video.currentTime - 10)
-      await once(buffer, "updateend", signal)
-    }
-    buffer.appendBuffer(bytes)
-    await once(buffer, "updateend", signal)
-    const n = buffer.buffered.length
-    if (n && buffer.buffered.end(n - 1) - video.currentTime > 6) video.currentTime = buffer.buffered.end(n - 1) - 2
-    if (!after && !signal.aborted) video.play().catch(() => {})
-    after = +r.headers.get("x-part")
-    if (!signal.aborted && !video.hidden) $("#liveHint").textContent = home.jobs[id]?.watch ? t.viewLag : t.liveLag
+function viewerHeader(id) {
+  const choices = home.cameras.filter(c => c.method !== "files" && !(home.jobs[c.id]?.retry_after > home.now))
+  if (choices.length < 2) return
+  const title = $("#dialogTitle")
+  title.innerHTML = `<span>${h(camera(id).name)}</span>${icon("chevron")}
+    <select aria-label="${t.switchCamera}">${choices.map(c => `<option value="${c.id}">${h(c.name)}</option>`).join("")}</select>`
+  const input = title.querySelector("select")
+  input.value = String(id)
+  input.onchange = () => {
+    const next = input.value
+    input.value = String(id)
+    if (next === String(id) || locked) return
+    viewer.muteMic()
+    task(() => start(next,watchTime(next),true))
   }
-  if (!signal.aborted && src?.readyState === "open" && !buffer?.updating) src.endOfStream()
 }
 
-function preview(id, handle) {
-  const c = camera(id)
-  dialog(c.name, `<div class="screen">
-      <video id="live" muted autoplay playsinline controls></video>
-      <img id="still" hidden alt="${t.latest}">
-    </div>
-    <div id="liveStatus" class="row" role="status"></div>
-    <p id="liveHint" class="caption">${t.liveInfo}</p>
-    <p id="liveError" class="warning" hidden></p>
-    <div class="foot" id="liveActions"></div>`, { wide: true })
+function recentClips(id,signal) {
+  const location = camera(id)
+  if (!location?.latest) return
+  const recent = document.createElement("section")
+  recent.className = "recent"
+  recent.innerHTML = `<div class="row"><h3>${t.recent}</h3>
+      <button data-do="review" data-id="${location.id}">${t.seeAll}${icon("chevron")}</button></div>
+    <div class="recent-cards"></div>`
+  panel.append(recent)
+  function show(items) {
+    const cards = recent.querySelector(".recent-cards")
+    cards.replaceChildren(...byDay(items).slice(0,2).map(group => {
+      const clip = group[0]
+      const button = document.createElement("button")
+      const time = new Date(clip.saved).toLocaleTimeString(language,{hour:"numeric",minute:"2-digit"})
+      const day = localDate(clip.saved) === localDate(Date.now()) ? "" :
+        new Date(clip.saved).toLocaleDateString(language,{month:"short",day:"numeric"}) + " · "
+      button.innerHTML = `<span class="thumb"><img alt="" loading="lazy" src="/api/poster/${clip.id}">
+          ${clip.motion?.length ? motionTag() : ""}
+          <span class="play">${icon("play")}</span><time>${clip.sequence ? t.timeline : elapsed(clip.duration)}</time></span>
+        <span>${day}${time}</span>`
+      button.setAttribute("aria-label", [t.play,stamp(clip.saved),clip.motion?.length ? t.motion : ""].filter(Boolean).join(" · "))
+      button.onclick = () => {
+        if (locked) return
+        if (clip.origin === "capture" && Number.isSafeInteger(clip.sequence)) {
+          openDay(clip,clip.timing?.start_ms ?? clip.saved - clip.duration / 90)
+        } else playClip(clip)
+      }
+      return button
+    }))
+  }
+  show([location.latest])
+  if (location.count < 2) return
+  request(`/api/clips/${location.id}/0/${end}/${end}`).then(({clips}) => {
+    if (!signal.aborted && clips.length && !recent.matches(":focus-within")) show(clips)
+  }).catch(() => {})
+}
+
+function preview(id, handle, initial) {
+  const job = home.jobs[id]
+  const direct = Boolean(job.live && handle)
+  const session = job.session
+  const url = endpoint(id)
+  dialog(camera(id).name,liveScreen(icon,t,direct),{wide:true})
+  panel.classList.add("viewer")
   liveCamera = id
-  liveSession = home.jobs[id].session
+  liveSession = session
   viewHandle = handle
   stream = new AbortController()
-  const video = $("#live")
-  function fallback() {
-    if (video.isConnected) {
-      video.hidden = true
-      $("#still").hidden = false
-      $("#liveHint").textContent = t.livePost
+  const signal = stream.signal
+  viewerHeader(id)
+  recentClips(id,signal)
+  viewer = attachViewer({
+    panel,t,icon,elapsed,url,session,viewer:handle,direct,initial,request,signal,refresh,expired,error,
+    leave:close,
+    save:() => task(async () => {
+      const updated = await request(url+"/record",{session,viewer:handle})
+      if (signal.aborted) return
+      home.jobs[id] = updated
       liveStatus()
-    }
-  }
-  video.onerror = fallback
-  follow(id, video, stream.signal).catch(fallback)
+      await refresh()
+    }),
+    stop:() => actions.stop(id),
+    review:() => review(id),
+    restart:() => task(() => start(id,watchTime(id),true)),
+  })
   liveStatus()
 }
 
 function liveStatus() {
-  const id = liveCamera
-  if (!id) return
-  const job = home.jobs[id]
-  if (!job || job.session !== liveSession) return close()
-  const last = job.last
-  const on = active(job)
-  const still = $("#still")
-  if (!still.hidden && job.groups && still.dataset.id !== String(job.groups)) {
-    still.src = endpoint(id) + "/image?" + job.groups
-    still.dataset.id = job.groups
-  }
-  const errorBox = $("#liveError")
-  errorBox.hidden = !job.error && !job.interruptions
-  errorBox.textContent = job.error ? (job.saved && job.error === "stream" ? t.stoppedPartial : error(Error(job.error))) : t.recovered
-  const status = $("#liveStatus")
-  const phase = !on && job.watch && !job.error ? "notSaving" : job.phase
-  const limit = job.seconds ? " / " + elapsed(job.seconds * 90000) : " · " + t.continuous
-  const view = `${badge(phase)}<small>${job.duration ? elapsed(job.duration) : "0:00"}${on ? limit : ""}</small>`
-  if (status.dataset.view !== view) {
-    status.innerHTML = view
-    status.dataset.view = view
-  }
-  if (on && job.groups) {
-    const hint = $("#liveHint")
-    if (hint.dataset.part !== String(job.groups)) {
-      hint.dataset.at = String(home.now)
-      hint.dataset.part = String(job.groups)
-      if (hint.textContent === t.stale) hint.textContent = still.hidden ? (job.watch ? t.viewLag : t.liveLag) : t.livePost
-    } else if (home.now - Number(hint.dataset.at) > 8500) hint.textContent = t.stale
-  }
-  if (!on) $("#liveHint").textContent = job.watch ? t.viewDone : job.saved ? t.stopDone : t.noSaved
-  const actions = $("#liveActions")
-  const stop = job.watch ? btn("close", t.viewStop, "close") : btn("stop", t.stop, "stop", "btn red", id)
-  const again = job.retry_after > home.now ? `<small>${t.restInfo} ${localTime(job.retry_after)}</small>` : btn("record", t.record, "video", "btn", id)
-  const html = on ? `<small>${job.watch ? t.viewInfo : t.liveClose}</small>${job.phase === "stopping" ? "" : stop}`
-    : `${btn("manage", t.manage, "", "link", id)}${last ? primary("review", t.review, "recordings", id) : again}`
-  if (actions.dataset.html !== html) {
-    actions.innerHTML = html
-    actions.dataset.html = html
-  }
+  if (!liveCamera) return
+  const job = home.jobs[liveCamera]
+  if (job?.session !== liveSession) return close()
+  $("#liveMotion").hidden = !recentMotion(job)
+  viewer.update(job)
 }
 
 function adminSwitch() {
@@ -1785,7 +1966,7 @@ function setAdmin() {
 }
 
 function context(root) {
-  return { root, t, language, h, icon, device, size, stamp, brandName, request, dialog, close, task, refresh,
+  return { root, t, language, h, icon, device, size, stamp, brandName, choices, request, dialog, close, task, refresh,
     setup, probe, testButton, showNotice, getHome: () => home, getShared: () => shared, adminSwitch, expired, showError,
     onLeave: fn => { clean = fn }, add: actions.add, manage,
     linkStatus: () => linkIssue ? "offline" : home?.linked ? "ready" : "missing",
@@ -1823,7 +2004,7 @@ function render(force) {
   disposePage = null
   const changedPage = displayed !== where
   displayed = where
-  const ready = Object.values(home.jobs).map(j => j.retry_after > home.now)
+  const ready = Object.values(home.jobs).map(j => [j.retry_after > home.now, recentMotion(j), savingDelayed(j)])
   const key = JSON.stringify([page(), language, admin, shared, linkIssue, home.linked, home.cameras, home.jobs, home.storage.limit, home.storage.reserve, home.storage.bytes, home.storage.pending, home.storage.state, home.destination, home.drive_setup, where === "storage" && home.storage_task, where === "storage" ? Math.floor(home.storage.free / 1048576) : storageAlert(), home.lab, ready])
   if (!force && key === previous) return
   previous = key
@@ -1843,9 +2024,9 @@ function render(force) {
         const tpl = document.createElement("template")
         tpl.innerHTML = html
         const update = tpl.content.firstElementChild
-        update.dataset.version = html
-        card.replaceWith(update)
-        if (current) update.querySelector(`[data-do="${current}"]`)?.focus({ preventScroll: true })
+        updateCamera(card, update)
+        card.dataset.version = html
+        if (current && !card.contains(document.activeElement)) card.querySelector(`[data-do="${current}"]`)?.focus({ preventScroll: true })
       }
       $("#spaceAlert").innerHTML = storageAlert()
       applySearch()
@@ -1928,6 +2109,18 @@ async function refresh(force = false) {
     linkTime = Date.now()
   }
   home = result
+  if (first) renewAlerts(request)
+  updateAlerts(home, ids => {
+    if (panel.open) return
+    const id = ids.length === 1 ? ids[0] : ""
+    const name = camera(id)?.name
+    showNotice("")
+    const link = document.createElement("button")
+    link.textContent = name ? t.alertMotion + " · " + name : t.alertMotion
+    link.dataset.do = "review"
+    link.dataset.id = id
+    $("#notice").appendChild(link)
+  })
   if (home.storage_task && panel.open && !locked && lockStorageForm()) showError(Error("storage_busy"))
   render(force)
   if (page() === "storage") scanDrives()
@@ -1961,6 +2154,7 @@ function pickImport() {
 
 const actions = {
   close,
+  alerts: () => alertSettings({ dialog, t, request, task }),
   appearance: () => appearance.open({ dialog, t, icon }),
   language: () => {
     language = language === "en" ? "vi" : "en"
@@ -1990,7 +2184,11 @@ const actions = {
     manage(id)
   },
   manage,
-  edit: id => setup(camera(id).brand, camera(id)),
+  edit: id => {
+    const current = camera(id)
+    if (current.brand === "ring" && home.ring) return toolsForDevice("ringSettings",current)
+    setup(current.brand,current)
+  },
   remove: id => confirmation(t.remove, t.removeConfirm, camera(id).name, endpoint(id), () => manage(id)),
   quota,
   locations,
@@ -2004,8 +2202,8 @@ const actions = {
   play,
   check,
   record,
-  preview: id => home.jobs[id]?.watch ? task(() => start(id, 30, true)) : preview(id),
-  watch: id => task(() => start(id, 30, true)),
+  preview: id => home.jobs[id]?.watch || home.jobs[id]?.live ? task(() => start(id, watchTime(id), true)) : preview(id),
+  watch: id => task(() => start(id, watchTime(id), true)),
   stop: id => task(async () => {
     const session = liveCamera ? liveSession : home.jobs[id]?.session
     if (!session) return
@@ -2045,13 +2243,18 @@ function openLink() {
   const m = location.hash.match(/^#add\/(eufy|vivint|nest|ring|other)(?:\/([A-Za-z]{1,12}))?$/)
   if (!m) return false
   history.replaceState(null, "", "#cameras")
+  if (m[1] === "ring" && !m[2] && home.ring) {
+    remember()
+    toolsForDevice("connect","ring")
+    return true
+  }
   remember([m[1], ...stepPath(m[2])])
   resumeSetup()
   if (!panel.open) setup(m[1])
   return true
 }
 
-window.addEventListener("pagehide", endView)
+window.addEventListener("pagehide", () => { if (liveCamera) close() })
 window.addEventListener("hashchange", () => {
   if (!locked) close()
   if (home) render(true)
@@ -2061,7 +2264,7 @@ window.addEventListener("hashchange", () => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     clearTimeout(timer)
-    if (liveCamera) close()
+    viewer?.background()
   } else if (!locked) refresh()
   else schedule(1000)
 })

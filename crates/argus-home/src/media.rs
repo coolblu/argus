@@ -1,11 +1,12 @@
 mod import;
 mod pack;
+pub(crate) mod sound;
 
 use crate::fault::{Fault, Result};
 use axum::body::Bytes;
 use std::ops::Range;
 
-pub(super) use import::parse;
+pub(super) use import::{parse, recorded};
 
 pub(super) const LIMIT: usize = 192 * 1024 * 1024;
 pub(super) const MAX_FRAME: usize = 4 * 1024 * 1024;
@@ -25,6 +26,7 @@ pub(super) struct Format {
     pub(super) matrix: [u32; 9],
 }
 
+#[derive(Clone)]
 pub(super) struct Frame {
     pub(super) time: i64,
     pub(super) key: bool,
@@ -37,6 +39,7 @@ pub(super) struct Movie {
     pub(super) scale: u32,
     pub(super) lengths: Vec<u32>,
     pub(super) groups: Vec<Range<usize>>,
+    pub(super) sound: Option<sound::Sound>,
     total: u32,
     offsets: Vec<i32>,
     ranks: Vec<i32>,
@@ -110,10 +113,19 @@ impl Movie {
             scale,
             lengths,
             groups,
+            sound: None,
             total,
             offsets,
             ranks,
         })
+    }
+
+    pub(super) fn codecs(&self) -> String {
+        let mut name = self.format.mime();
+        if self.sound.is_some() {
+            name.push_str(",opus");
+        }
+        name
     }
 
     pub(super) fn duration(&self) -> u64 {
@@ -122,6 +134,47 @@ impl Movie {
 }
 
 impl Format {
+    pub(super) fn h264(sps: &[u8], pps: &[u8]) -> Result<Self> {
+        use h264_reader::{
+            nal::sps::SeqParameterSet,
+            rbsp::{BitReader, decode_nal},
+        };
+        if sps.len() < 4 || sps[0] & 0x9f != 7 || pps.len() < 2 || pps[0] & 0x9f != 8 {
+            return Err(BAD);
+        }
+        let sps_len = u16::try_from(sps.len())?;
+        let pps_len = u16::try_from(pps.len())?;
+        let bits = decode_nal(sps).map_err(|_| BAD)?;
+        let parsed = SeqParameterSet::from_bits(BitReader::new(bits.as_ref())).map_err(|_| BAD)?;
+        let (width, height) = parsed.pixel_dimensions().map_err(|_| BAD)?;
+        let mut config = vec![1, sps[1], sps[2], sps[3], 255, 225];
+        config.extend(sps_len.to_be_bytes());
+        config.extend(sps);
+        config.push(1);
+        config.extend(pps_len.to_be_bytes());
+        config.extend(pps);
+        Self::video(width.try_into()?, height.try_into()?, "h264", config)
+    }
+
+    fn video(width: u16, height: u16, codec: &'static str, config: Vec<u8>) -> Result<Self> {
+        if width == 0
+            || height == 0
+            || width > 4096
+            || height > 2160
+            || width % 2 != 0
+            || height % 2 != 0
+        {
+            return Err(Fault("dimensions"));
+        }
+        Ok(Self {
+            width,
+            height,
+            codec,
+            config,
+            matrix: IDENTITY,
+        })
+    }
+
     pub(super) fn mime(&self) -> String {
         if self.codec == "h264" {
             format!(
