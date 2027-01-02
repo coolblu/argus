@@ -748,6 +748,7 @@ impl Continuity {
         };
         library::Timing {
             start_ms: library::now().saturating_sub(observe::millis(arrived.elapsed())),
+            end_ms: None,
             before_ms: if self.video_end.is_some_and(|end| start < end) {
                 0
             } else {

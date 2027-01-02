@@ -71,6 +71,8 @@ pub(super) struct Totals {
 #[derive(serde::Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub(super) struct Timing {
     pub(super) start_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) end_ms: Option<u64>,
     pub(super) before_ms: u64,
     pub(super) interrupted: bool,
     pub(super) fill_ms: u64,
@@ -97,6 +99,9 @@ impl Timing {
                 if previous.silent != current.silent {
                     return Err(Fault("changed_profile"));
                 }
+                previous.end_ms = Some(current.end_ms.unwrap_or_else(|| {
+                    current.start_ms.saturating_add(part.duration.div_ceil(90))
+                }));
                 previous.fill_ms = previous.fill_ms.saturating_add(current.fill_ms);
                 for &[start, end] in &current.holds {
                     if start >= end || end > part.duration {

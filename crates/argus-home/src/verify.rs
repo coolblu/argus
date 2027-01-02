@@ -4,7 +4,7 @@ use crate::{
     motion, observe,
 };
 use axum::body::Bytes;
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{Encoder, ImageBuffer, JpegColorType};
 use rustix::fs::{MemfdFlags, memfd_create};
 use std::{
     fs::File,
@@ -22,6 +22,74 @@ fn channel(v: u8, center: i32, extent: i32) -> u8 {
     u8::try_from(((i32::from(v) - center) * 255 / extent + base).clamp(0, 255)).unwrap_or_default()
 }
 
+fn channel_levels(center: i32, extent: i32) -> [u8; 256] {
+    let mut table = [0; 256];
+    for v in 0..=u8::MAX {
+        table[usize::from(v)] = channel(v, center, extent);
+    }
+    table
+}
+
+struct Thumbnail<'a> {
+    pixels: &'a [u8],
+    area: usize,
+    ten: bool,
+    width: u16,
+    height: u16,
+    luma: [u8; 256],
+    chroma: [u8; 256],
+    columns: Vec<(usize, usize)>,
+    rows: Vec<(usize, usize)>,
+}
+
+impl Thumbnail<'_> {
+    fn line<const TEN: bool>(&self, row: usize, buffers: &mut [Vec<u8>; 4]) {
+        let (top, uv) = self.rows[row];
+        let sample = |i: usize| {
+            usize::from(if TEN {
+                self.pixels[2 * i] >> 2 | self.pixels[2 * i + 1] << 6
+            } else {
+                self.pixels[i]
+            })
+        };
+        let [ys, cb, cr, _] = buffers;
+        ys.extend(
+            self.columns
+                .iter()
+                .map(|&(x, _)| self.luma[sample(top + x)]),
+        );
+        cb.extend(
+            self.columns
+                .iter()
+                .map(|&(_, x)| self.chroma[sample(self.area + uv + x)]),
+        );
+        cr.extend(
+            self.columns
+                .iter()
+                .map(|&(_, x)| self.chroma[sample(self.area + self.area / 4 + uv + x)]),
+        );
+    }
+}
+
+impl ImageBuffer for Thumbnail<'_> {
+    fn get_jpeg_color_type(&self) -> JpegColorType {
+        JpegColorType::Ycbcr
+    }
+    fn width(&self) -> u16 {
+        self.width
+    }
+    fn height(&self) -> u16 {
+        self.height
+    }
+    fn fill_buffers(&self, row: u16, buffers: &mut [Vec<u8>; 4]) {
+        if self.ten {
+            self.line::<true>(usize::from(row), buffers);
+        } else {
+            self.line::<false>(usize::from(row), buffers);
+        }
+    }
+}
+
 fn thumbnail(
     pixels: &[u8],
     width: u16,
@@ -35,44 +103,42 @@ fn thumbnail(
     if area == 0 || pixels.len() != area * 3 / 2 * if ten { 2 } else { 1 } {
         return Err(FAILED);
     }
-    let sample = |index: usize| {
-        if ten {
-            pixels[index * 2] >> 2 | (pixels[index * 2 + 1] << 6)
-        } else {
-            pixels[index]
-        }
-    };
     let [xx, xy, _, yx, yy, _, _, _, _] = *matrix;
-    let (dw, dh) = if xx == 0 { (h, w) } else { (w, h) };
+    let rotated = xx == 0;
+    let (dw, dh, across, down) = if rotated {
+        (h, w, yx, xy)
+    } else {
+        (w, h, xx, yy)
+    };
     let ow = dw.min(640).min(720 * dw / dh).max(1);
     let oh = (dh * ow / dw).clamp(1, 720);
-    let axis = |col, row, v1, v2, len| {
-        let (p, sign) = if v1 == 0 { (row, v2) } else { (col, v1) };
-        if sign == 65536 { p } else { len - 1 - p }
+    let axis = |count: usize, length: usize, sign: u32, vertical: bool| {
+        (0..count)
+            .map(|i| {
+                let p = i * length / count;
+                let p = if sign == 65536 { p } else { length - 1 - p };
+                if vertical {
+                    (p * w, p / 2 * (w / 2))
+                } else {
+                    (p, p / 2)
+                }
+            })
+            .collect()
     };
-    let mut packed = Vec::with_capacity(ow * oh * 3);
-    for row in 0..oh {
-        let dy = row * dh / oh;
-        for col in 0..ow {
-            let dx = col * dw / ow;
-            let x = axis(dx, dy, xx, xy, w);
-            let y = axis(dx, dy, yx, yy, h);
-            let ci = area + (y / 2) * (w / 2) + (x / 2);
-            packed.extend([
-                channel(sample(y * w + x), 16, 219),
-                channel(sample(ci), 128, 224),
-                channel(sample(ci + area / 4), 128, 224),
-            ]);
-        }
-    }
+    let image = Thumbnail {
+        pixels,
+        area,
+        ten,
+        width: u16::try_from(ow)?,
+        height: u16::try_from(oh)?,
+        luma: channel_levels(16, 219),
+        chroma: channel_levels(128, 224),
+        columns: axis(ow, dw, across, rotated),
+        rows: axis(oh, dh, down, !rotated),
+    };
     let mut jpeg = Vec::new();
     Encoder::new(&mut jpeg, 84)
-        .encode(
-            &packed,
-            u16::try_from(ow)?,
-            u16::try_from(oh)?,
-            ColorType::Ycbcr,
-        )
+        .encode_image(image)
         .map_err(|_| FAILED)?;
     Ok(jpeg)
 }
@@ -257,6 +323,24 @@ mod tests {
         assert_eq!(combined, poster);
         assert_eq!(&samples[..1296], &[80; 1296]);
         assert_eq!(&samples[1296..], &[12; 1296]);
+        Ok(())
+    }
+
+    #[test]
+    fn thumbnail_preserves_the_limited_range_conversion_and_chroma_orientation() -> Result<()> {
+        for (center, extent, offset) in [(16, 219, 0), (128, 224, 128)] {
+            for (i, v) in channel_levels(center, extent).into_iter().enumerate() {
+                let expected = ((i32::try_from(i)? - center) * 255 / extent + offset).clamp(0, 255);
+                assert_eq!(i32::from(v), expected);
+            }
+        }
+        let pixels = [16, 235, 126, 17, 36, 122, 203, 56, 42, 83, 132, 218];
+        let turned = [36, 16, 122, 235, 203, 126, 56, 17, 42, 83, 132, 218];
+        let rotate = [0, 65536, 0, 0xffff_0000, 0, 0, 0, 0, 0x4000_0000];
+        assert_eq!(
+            thumbnail(&pixels, 4, 2, false, &rotate)?,
+            thumbnail(&turned, 2, 4, false, &crate::media::IDENTITY)?
+        );
         Ok(())
     }
 

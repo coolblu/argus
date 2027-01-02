@@ -19,6 +19,7 @@ const messages = {
   timingUnknown: ["Timing estimated","Thời gian ước tính"],
   frozen: ["No new picture","Không có hình ảnh mới"],
   separateRuns: ["Separate sessions","Các phiên riêng biệt"],
+  betweenRuns: ["Between sessions","Giữa các phiên"],
   gapSkipped: ["Gap in recording. Playing from the next available frame.","Bản ghi bị gián đoạn. Đang phát từ khung hình tiếp theo."],
   currentPart: ["Current file","Tệp hiện tại"],
   appearance: ["Appearance","Giao diện"],

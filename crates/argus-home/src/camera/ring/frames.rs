@@ -1707,7 +1707,8 @@ mod tests {
                 };
                 let mut checked = preview.archive(&group.movie)?;
                 checked.timing = Some(crate::library::Timing {
-                    start_ms: 1000 + u64::try_from(n)? * 200,
+                    start_ms: 1000 + u64::try_from(n)? * 185,
+                    end_ms: None,
                     before_ms: if n == 0 { 325 } else { 0 },
                     interrupted: n == 0,
                     fill_ms: 0,
@@ -1733,6 +1734,7 @@ mod tests {
             assert_eq!(timing.holds, [[27_000, 31_500]]);
             assert_eq!(timing.before_ms, 325);
             assert_eq!(timing.start_ms, 1000);
+            assert_eq!(timing.end_ms, Some(1570));
             let (_, movie) = library.confirmed(merged)?;
             assert_eq!(movie.duration(), 54_000);
             assert_eq!(movie.frames.len(), 6);

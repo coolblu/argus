@@ -814,6 +814,7 @@ def local_motion(app):
         assert clip["duration"] == 360000 and done["recorded"] == 360000
         assert "timing" in clip, "consolidation lost recording clock"
         assert active["began"] <= clip["timing"]["start_ms"] <= clip["saved"]
+        assert active["began"] <= clip["timing"]["end_ms"] - 1000 <= clip["saved"]
         assert clip["timing"]["before_ms"] == 0
         assert not clip["timing"]["interrupted"]
         assert len(clip["motion"]) == 1, clip

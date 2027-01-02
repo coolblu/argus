@@ -236,6 +236,10 @@ does not end the recording.
   scrub across files, jump ten seconds or choose a motion time. Use
   **Current file** for individual file actions. Imports stay separate.
   The timeline marks measured gaps, held pictures and separate sessions.
+  The time between sessions is an estimate from the last saved group
+  and the first group of the next session. It is shown separately from
+  gaps on the same camera clock. Clock labels use the recorder's arrival
+  times. Seeking and playback use the original media durations.
   Supported browsers read ahead across files using the same decoder. Argus
   remuxes verified groups in memory without re-encoding or writing a second
   copy. Two replay readers can run at once. Other viewers, incompatible

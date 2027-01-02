@@ -1599,7 +1599,7 @@ function dayCard(items) {
   const c = items[0]
   if (c.origin !== "capture" || !Number.isSafeInteger(c.sequence)) return clipCard(c)
   const line = timeline(items)
-  const range = localTime(line.from) + " – " + localTime(line.from + line.end)
+  const range = localTime(line.from) + " – " + localTime(line.until)
   const warnings = [(line.breaks.length || line.holds.length) && t.videoGaps, line.fill && t.audioFilled].filter(Boolean)
   const state = warnings.length ? warnings.join(" · ") : line.estimated ? t.timingUnknown : line.sessions.length ? t.separateRuns : ""
   return `<button class="clip recording-day" data-do="play" data-id="${c.id}">

@@ -12,19 +12,43 @@ export function byDay(clips) {
   return [...groups.values()]
 }
 
+function spanIndex(spans,ms) {
+  let lo=0, hi=spans.length-1
+  while (lo<hi) {
+    const mid=(lo+hi)>>>1
+    if (spans[mid].end>ms) hi=mid
+    else lo=mid+1
+  }
+  return lo
+}
+
+function clockTime(span,ms) {
+  if (ms < span.at) return span.start - (span.at-ms)
+  return span.start + (ms-span.at) * (span.until-span.start) / (span.end-span.at)
+}
+
+function seekTime(line,time) {
+  const span = line.spans.findLast(s=>s.start<=time)
+  if (!span) return 0
+  if (time >= span.until) return span.end
+  return span.at + (time-span.start) * (span.end-span.at) / (span.until-span.start)
+}
+
 export function timeline(clips) {
   const spans = [], marks = [], breaks = [], holds = [], sessions = []
   let end = 0, fill = 0, estimated = false
   const ordered = [...clips].sort((a,b) => a.id - b.id)
   const from = began(ordered[0])
   for (const c of ordered) {
-    const previous = spans.at(-1)?.clip
+    const previous = spans.at(-1)
     const timing = c.timing
+    const start = began(c)
+    const until = timing?.end_ms > start ? timing.end_ms : start + c.duration/90
     estimated ||= !timing
-    const restart = previous && previous.sequence !== c.sequence
+    const restart = previous && previous.clip.sequence !== c.sequence
     let gap = timing?.before_ms || 0
     if (restart) {
-      gap = Math.max(0, began(c) - (from + end))
+      gap = Math.max(0, start - previous.until)
       sessions.push({at:end, gap})
     } else if (timing?.interrupted || gap) {
       breaks.push({at:end, gap:previous ? gap : 0})
@@ -32,16 +56,17 @@ export function timeline(clips) {
     const at = end + (previous ? gap : 0)
     end = at + c.duration / 90
     fill += timing?.silent ? c.duration/90 : timing?.fill_ms || 0
-    spans.push({clip:c,at,end})
+    const span = {clip:c,at,end,start,until}
+    spans.push(span)
     for (const [a,b] of timing?.holds || []) {
       if (a>=0 && b>a && b<=c.duration) holds.push({at:at+a/90,gap:(b-a)/90})
     }
     for (const [start] of c.motion || []) {
       const pos = at + start/90
-      if (!marks.length || pos-marks.at(-1)>1000) marks.push(pos)
+      if (!marks.length || pos-marks.at(-1).at>1000) marks.push({at:pos,time:clockTime(span,pos)})
     }
   }
-  return {spans,marks,breaks,holds,sessions,fill,estimated,from,end}
+  return {spans,marks,breaks,holds,sessions,fill,estimated,from,until:spans.at(-1).until,end}
 }
 
 export function rail(line) {
@@ -49,7 +74,7 @@ export function rail(line) {
   const bar = (kind,start,stop,width) =>
     `<rect class="${kind}" x="${x(start)}" width="${Math.max(width,+x(stop-start))}" y="1" height="10" rx="1"/>`
   return `<svg class="time-rail" aria-hidden="true" viewBox="0 0 1000 12" preserveAspectRatio="none">
-    ${line.marks.map(at=>bar("activity-mark",at,at,7)).join("")}
+    ${line.marks.map(({at})=>bar("activity-mark",at,at,7)).join("")}
     ${line.sessions.map(b=>bar("session-mark",b.at,b.at+b.gap,4)).join("")}
     ${line.holds.map(b=>bar("hold-mark",b.at,b.at+b.gap,5)).join("")}
     ${line.breaks.map(b=>bar("break-mark",b.at,b.at+b.gap,5)).join("")}
@@ -114,13 +139,13 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial,play
     direct = true
     move(cursor,!video.paused || Boolean(video.error))
   }
-  function clock(ms) {
-    position.textContent = localTime(line.from + ms)
+  function clock(ms,span=line.spans[index]) {
+    position.textContent = localTime(clockTime(span,ms))
     seek.setAttribute("aria-valuetext",position.textContent)
   }
   function move(ms,play) {
     const target = Math.min(Math.max(0,ms),line.end-1)
-    const next = line.spans.findIndex(s=>s.end>target)
+    const next = spanIndex(line.spans,target)
     const span = line.spans[next]
     const offset = Math.max(0,target-span.at)/1000
     const crossed = target < span.at || (next===index+1 && line.spans[index].end<span.at)
@@ -128,8 +153,8 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial,play
     status.textContent = crossed ? t.gapSkipped : ""
     cursor = span.at + offset*1000
     seek.value = String(cursor)
-    clock(cursor)
     index = next
+    clock(cursor)
     sequence?.close()
     sequence = null
     video.onloadedmetadata = null
@@ -161,24 +186,25 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial,play
     seek.max = String(Math.ceil(line.end))
     root.querySelector(".scrub-rail").innerHTML = rail(line)
     root.querySelector("#firstTime").textContent = localTime(line.from)
-    root.querySelector("#lastTime").textContent = localTime(line.from+line.end)
+    root.querySelector("#lastTime").textContent = localTime(line.until)
     const notes = []
     const lost = line.breaks.reduce((total,b)=>total+b.gap,0)
     if (line.breaks.length) notes.push(t.videoGaps+(lost ? " · "+sec(lost) : ""))
     if (line.holds.length) notes.push(t.frozen+" · "+sec(line.holds.reduce((n,b)=>n+b.gap,0)))
-    if (line.sessions.length) notes.push(t.separateRuns)
+    const between = line.sessions.reduce((total,b)=>total+b.gap,0)
+    if (line.sessions.length) notes.push(between ? t.betweenRuns+" · ≈"+sec(between) : t.separateRuns)
     if (line.fill) notes.push(t.audioFilled+" · "+sec(line.fill))
     if (line.estimated) notes.push(t.timingUnknown)
     note.textContent = notes.join("  /  ")
     note.hidden = !notes.length
     events.replaceChildren()
     events.hidden = !line.marks.length
-    for (const ms of line.marks) {
+    for (const {at,time} of line.marks) {
       const btn = document.createElement("button")
       btn.type = "button"
-      btn.textContent = localTime(line.from+ms)
+      btn.textContent = localTime(time)
       btn.setAttribute("aria-label",t.playMotion+" "+btn.textContent)
-      btn.onclick = () => move(ms,true)
+      btn.onclick = () => move(at,true)
       events.append(btn)
     }
   }
@@ -204,7 +230,7 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial,play
   sound.onclick = () => { video.muted = !video.muted }
   root.querySelector("#dayBack").onclick = () => {
     const at = Math.max(0,cursor-10000)
-    const gap = line.spans.findIndex(s=>s.end>at)
+    const gap = spanIndex(line.spans,at)
     const point = gap>0 && at<line.spans[gap].at ? Math.max(0,line.spans[gap-1].end-10000) : at
     move(point,!video.paused)
   }
@@ -241,7 +267,8 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial,play
   seek.oninput = () => {
     if (!scrubbing) resume = !video.paused
     scrubbing = true
-    clock(+seek.value)
+    const ms = Math.min(+seek.value,line.end)
+    clock(ms,line.spans[spanIndex(line.spans,ms)])
   }
   seek.onchange = () => {
     move(+seek.value,scrubbing ? resume : !video.paused)
@@ -261,7 +288,7 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial,play
     if (!live() || restoring || !video.hasAttribute("src")) return
     if (sequence) return fallback()
     const id = change
-    const time = line.from+cursor
+    const time = clockTime(line.spans[index],cursor)
     const previous = line.spans[index].clip.id
     restoring = true
     try {
@@ -271,7 +298,7 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial,play
       line = updated
       index = 0
       draw()
-      move(time-line.from,true)
+      move(seekTime(line,time),true)
     } catch(e) {
       if (live() && id===change) failed(e)
     } finally {
@@ -279,5 +306,5 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial,play
     }
   }
   draw()
-  move(initial == null ? 0 : initial - line.from,true)
+  move(initial == null ? 0 : seekTime(line,initial),true)
 }

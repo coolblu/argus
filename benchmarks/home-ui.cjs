@@ -1337,3 +1337,27 @@ test("A shared browser renews only the active member and cannot re-enable a remo
   assert.deepEqual(result,[["renew","key","subscribe","renew","remove"],["false","true","false"],false])
   assert.deepEqual(errors,[])
 })
+
+test("A session boundary uses the adjacent recording clocks after drift and consolidation", async()=>{
+  const errors=[]
+  const page=await open(errors)
+  const result=await page.evaluate(async()=>{
+    const {timeline}=await import("/timeline.js")
+    const part=(id,sequence,start_ms,duration,end_ms)=>({
+      id, camera:1, sequence, origin:"capture", duration:90*duration, saved:start_ms+duration+250,
+      timing:{start_ms,end_ms,before_ms:0}
+    })
+    const start=part(1,1,10000,60000)
+    const last=part(2,1,65000,10000,73500)
+    const first=part(3,2,77152,2000)
+    first.motion=[[45000,90000]]
+    const a=timeline([first,start,last])
+    const earlier=timeline([part(1,1,10000,1000),part(2,1,15000,1000),part(3,2,16100,1000)])
+    const overlap=timeline([last,part(3,2,73400,2000)])
+    return {gap:a.sessions[0].gap,end:a.end,until:a.until,marker:a.marks[0],crossings:a.breaks,
+      adjacent:earlier.sessions[0].gap,overlap:overlap.sessions[0].gap,total:overlap.end}
+  })
+  assert.deepEqual(result,{gap:3652,end:75652,until:79152,marker:{at:74152,time:77652},
+    crossings:[],adjacent:100,overlap:0,total:12000})
+  assert.deepEqual(errors,[])
+})
