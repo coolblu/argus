@@ -1,8 +1,13 @@
+mod account;
 mod audio;
+pub(super) mod eufy;
+mod https;
 mod live;
 pub(super) use live::Part;
 pub(super) mod ring;
 pub(super) mod talk;
+mod vault;
+pub(super) mod vivint;
 
 use crate::{
     fault::{Fault, Result},
@@ -189,7 +194,9 @@ async fn run_attempt<R: Future<Output = Result<()>>>(
 
 fn retry_after(error: Fault, ring: bool, previous: u64, progress: u64) -> Option<u64> {
     match error.0 {
-        "stream" | "timeout" | "loss" => Some(retry_delay(previous, progress)),
+        "stream" | "timeout" | "loss" | "vivint_unavailable" => {
+            Some(retry_delay(previous, progress))
+        }
         "ring_ended" | "ring_unavailable" if ring => Some(retry_delay(previous, progress)),
         "slow" | "busy" if ring => Some(retry_delay(previous, 0)),
         _ => None,
@@ -543,6 +550,39 @@ impl Group {
     }
 }
 
+type Route = (Url, Option<Credentials>);
+
+/// Opens the first address that plays. Only the last one gets the full wait.
+async fn open(routes: Vec<Route>, group: &Arc<SessionGroup>) -> Result<Demuxed> {
+    let mut failure = LINK;
+    let last = routes.len().saturating_sub(1);
+    for (index, (url, credentials)) in routes.into_iter().enumerate() {
+        let wait = Duration::from_secs(if index == last { 14 } else { 6 });
+        match timeout(wait, connect(url, credentials, group.clone())).await {
+            Ok(Ok(media)) => return Ok(media),
+            Ok(Err(error)) => failure = error,
+            Err(_) => failure = Fault("timeout"),
+        }
+    }
+    Err(failure)
+}
+
+async fn routes(service: &Service, raw: &str) -> Result<(Vec<Route>, Option<vivint::Link>)> {
+    if !raw.starts_with("vivint:") {
+        return Ok((vec![endpoint(raw, service.access.laboratory())?], None));
+    }
+    let found = service.vivint.routes(raw).await?;
+    let routes = found.addresses.iter().map(|a| endpoint(a, false));
+    Ok((routes.collect::<Result<_>>()?, Some(found.link)))
+}
+
+async fn unlinked(link: &mut Option<vivint::Link>) {
+    match link {
+        Some(link) => link.removed().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn receive(
     service: &Service,
     raw: &str,
@@ -556,14 +596,17 @@ async fn receive(
     }
     let preview = matches!(purpose, Purpose::Preview);
     drop(purpose.begin().await);
-    let (url, creds) = endpoint(raw, service.access.laboratory())?;
+    let (routes, mut link) = tokio::select! {
+        _=stop.wait_for(|v|*v)=>return Ok(()),
+        found=routes(service,raw)=>found?,
+    };
     let group = Arc::new(SessionGroup::default());
     let mut pending = Group::default();
     let capture = async {
         let opening = observe::start("connect");
         let mut media = tokio::select! {
             _=stop.wait_for(|v|*v)=>return Ok(()),
-            result=timeout(Duration::from_secs(14),connect(url,creds,group.clone()))=>opening.result(result.unwrap_or(Err(Fault("timeout"))))?,
+            result=open(routes,&group)=>opening.result(result)?,
         };
         let mut first = Some(observe::start("first_keyframe"));
         let timer = sleep(limit.unwrap_or(Duration::from_hours(24)));
@@ -573,6 +616,7 @@ async fn receive(
             tokio::select! {
                 biased;
                 _=stop.changed()=>break,
+                ()=unlinked(&mut link)=>return pending.finish(&tx,None).and(Err(Fault("vivint_expired"))),
                 ()=&mut timer, if limit.is_some()=>break,
                 item=tokio::time::timeout_at(deadline,media.next())=>{
                     match item {
@@ -1076,6 +1120,8 @@ impl Service {
         }
         if brand == "ring" && method == "ringLive" && raw.starts_with("ring:") {
             self.ring.connected()?;
+        } else if brand == "vivint" && method == "vivintLive" && raw.starts_with("vivint:") {
+            self.vivint.linked()?;
         } else {
             validate(brand, method, raw, self.access.laboratory())?;
         }
@@ -1519,6 +1565,43 @@ mod tests {
         gate.notify_one();
         let (source, _) = attempt.await?;
         source
+    }
+
+    #[tokio::test]
+    async fn the_next_address_is_tried_when_the_first_cannot_play() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listen = || tokio::net::TcpListener::bind("127.0.0.1:0");
+        let (missing, guarded) = (listen().await?, listen().await?);
+        let mut routes = Vec::new();
+        for server in [&missing, &guarded] {
+            routes.push(endpoint(
+                &format!("rtsp://{}/live", server.local_addr()?),
+                true,
+            )?);
+        }
+        let answer = |server: tokio::net::TcpListener, status: &'static str| async move {
+            let (mut socket, _) = server.accept().await?;
+            let mut request = [0; 1024];
+            let size = socket.read(&mut request).await?;
+            assert!(request[..size].starts_with(b"DESCRIBE "));
+            let reply = format!("RTSP/1.0 {status}\r\nCSeq: 1\r\n\r\n");
+            socket.write_all(reply.as_bytes()).await?;
+            Ok::<_, Fault>(())
+        };
+        let group = Arc::new(SessionGroup::default());
+        let exchange = async {
+            tokio::join!(
+                answer(missing, "404 Not Found"),
+                answer(guarded, "403 Forbidden"),
+                open(routes, &group),
+            )
+        };
+        let (first, second, opened) = timeout(Duration::from_secs(5), exchange)
+            .await
+            .map_err(|_| Fault("test_second_address_not_tried"))?;
+        first.and(second)?;
+        assert!(matches!(opened, Err(Fault("denied"))));
+        Ok(())
     }
 
     #[tokio::test]

@@ -120,11 +120,12 @@ nav [aria-current] { color: var(--accent); background: var(--pale); }
 .discovery-fields { display: grid; grid-template-columns: minmax(85px, 1fr) minmax(120px, 2fr); gap: 14px; }
 .discovery-fields input { min-width: 0; }
 #foundCamera > .discovery-fields { margin-top: 14px; }
-#ringLogin label + label { margin-top: 16px; }
-#ringLogin .bridge-check input { min-height: 19px; }
-#ringLogin .foot button { width: 100%; }
-#ringLogin .block { margin-left: 29px; }
-#ringCode { font-variant-numeric: tabular-nums; letter-spacing: .24em; }
+#accountLogin label + label { margin-top: 16px; }
+#accountLogin .bridge-check input { min-height: 19px; }
+#accountLogin .foot button { width: 100%; }
+#accountLogin .block { margin-left: 29px; }
+#accountImage { display: block; width: 100%; max-width: 260px; margin: 12px auto; border-radius: 10px; background: #fff; }
+#accountCode { font-variant-numeric: tabular-nums; letter-spacing: .24em; }
 .bridge-check { display: flex; gap: 10px; align-items: center; }
 .bridge-check input { flex: none; width: 19px; height: 19px; margin: 0; accent-color: var(--accent); }
 .btn, .link, .square { display: inline-flex; align-items: center; justify-content: center; gap: 8px; line-height: 1.3; font-weight: 580; text-decoration: none; font-size: .93rem; color: var(--accent); min-height: 44px; }

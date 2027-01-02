@@ -47,7 +47,9 @@ checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
 name = "argus-home"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
+ "base64 0.22.1",
  "futures",
  "getrandom 0.2.17",
  "h264-reader",
@@ -55,6 +57,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jpeg-encoder",
+ "md-5",
  "openssl",
  "percent-encoding",
  "qrcode",
