@@ -80,7 +80,11 @@ impl Grid {
         let mut peaks = [0_u8; 16];
         for (row, base) in image.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
             for i in 0..16 {
-                peaks[i] = peaks[i].max(row[i].abs_diff(base[i]));
+                peaks[i] = peaks[i].max(
+                    row[i]
+                        .saturating_sub(base[i])
+                        .max(base[i].saturating_sub(row[i])),
+                );
             }
         }
         if peaks.into_iter().max().unwrap_or_default() <= THRESHOLD {
@@ -105,8 +109,8 @@ impl Grid {
         let mut sign_match = [0_u8; CELLS];
         let prev = &mut self.previous[..CELLS];
         let mut current = [0_u8; CELLS];
-        let mut counts = [0_u8; 16];
-        for i in (0..CELLS).step_by(16) {
+        let mut counts = [0_u8; WIDTH];
+        for i in (0..CELLS).step_by(WIDTH) {
             for (j, lane) in counts.iter_mut().enumerate() {
                 let k = i + j;
                 let v = image[k];
@@ -129,14 +133,14 @@ impl Grid {
             }
         }
         let count = counts.iter().map(|&v| usize::from(v)).sum::<usize>();
-        let was = self.active;
-        self.active =
-            (3..=CELLS / 2).contains(&count) && strong(&current.map(|v| u8::from(v != 0)));
-        let check = self.active && was;
-        if check && strong(&sign_match) {
+        let region = (3..=CELLS / 2).contains(&count);
+        if region && self.active && strong(&sign_match) {
             prev.copy_from_slice(&current);
             return true;
         }
+        let was = self.active;
+        self.active = region && strong(&current.map(|v| u8::from(v != 0)));
+        let check = self.active && was;
         if check {
             for r in (0..CELLS).step_by(WIDTH) {
                 for i in 1..WIDTH - 1 {
