@@ -1,4 +1,5 @@
 pub(super) mod devices;
+pub(super) mod notifications;
 pub(super) mod storage;
 use crate::{
     fault::{Fault, Result},
@@ -67,8 +68,55 @@ pub(super) struct Totals {
     state: &'static str,
 }
 
+#[derive(serde::Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub(super) struct Timing {
+    pub(super) start_ms: u64,
+    pub(super) before_ms: u64,
+    pub(super) interrupted: bool,
+    pub(super) fill_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) holds: Vec<[u64; 2]>,
+    #[serde(default)]
+    pub(super) silent: bool,
+}
+
+impl Timing {
+    fn combine(parts: &[Clip]) -> Result<Option<Self>> {
+        let first = parts.first().ok_or(Fault("missing"))?;
+        let mut timing = first.timing.clone();
+        let mut offset = first.duration;
+        for part in parts.iter().skip(1) {
+            if part
+                .timing
+                .as_ref()
+                .is_some_and(|t| t.interrupted || t.before_ms > 0)
+            {
+                return Err(Fault("timing"));
+            }
+            if let (Some(previous), Some(current)) = (&mut timing, &part.timing) {
+                if previous.silent != current.silent {
+                    return Err(Fault("changed_profile"));
+                }
+                previous.fill_ms = previous.fill_ms.saturating_add(current.fill_ms);
+                for &[start, end] in &current.holds {
+                    if start >= end || end > part.duration {
+                        return Err(Fault("timing"));
+                    }
+                    previous.holds.push([offset + start, offset + end]);
+                }
+            } else {
+                timing = None;
+            }
+            offset += part.duration;
+        }
+        Ok(timing)
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub(super) struct Clip {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) timing: Option<Timing>,
     pub(super) id: i64,
     pub(super) camera: i64,
     pub(super) saved: u64,
@@ -106,7 +154,11 @@ fn clip(row: &Row<'_>) -> rusqlite::Result<Clip> {
                 .all(|&[start, end]| start < end && end <= duration)
                 && events.windows(2).all(|w| w[0][1] <= w[1][0])
         });
+    let timing = row
+        .get::<_, Option<String>>("timing")?
+        .and_then(|value| serde_json::from_str::<Timing>(&value).ok());
     Ok(Clip {
+        timing,
         motion,
         id: row.get("id")?,
         camera: row.get("camera")?,
@@ -230,6 +282,13 @@ impl Library {
             |row| row.get::<_, bool>(0),
         )? {
             db.execute_batch("ALTER TABLE clips ADD COLUMN motion TEXT")?;
+        }
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='timing')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute_batch("ALTER TABLE clips ADD COLUMN timing TEXT")?;
         }
         drives.activate(&db)?;
         let library = Self {
@@ -436,19 +495,20 @@ impl Library {
         from: u64,
         until: u64,
         before: i64,
+        limit: usize,
     ) -> Result<Vec<Clip>> {
         if camera < 0 || before <= 0 || from >= until || until > i64::MAX.unsigned_abs() {
             return Err(Fault("range"));
         }
         let db = self.connection()?;
         let query = if camera == 0 {
-            "SELECT * FROM clips WHERE ?1=0 AND saved>=?2 AND saved<?3 AND id<?4 ORDER BY id DESC LIMIT 49"
+            "SELECT * FROM clips WHERE ?1=0 AND saved>=?2 AND saved<?3 AND id<?4 ORDER BY id DESC LIMIT ?5"
         } else {
-            "SELECT * FROM clips WHERE camera=?1 AND saved>=?2 AND saved<?3 AND id<?4 ORDER BY id DESC LIMIT 49"
+            "SELECT * FROM clips WHERE camera=?1 AND saved>=?2 AND saved<?3 AND id<?4 ORDER BY id DESC LIMIT ?5"
         };
         let mut stmt = db.prepare(query)?;
         Ok(stmt
-            .query_map(params![camera, from, until, before], clip)?
+            .query_map(params![camera, from, until, before, limit + 1], clip)?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -589,7 +649,9 @@ impl Library {
             return Err(Fault("verification"));
         }
         let poster = self.poster(first.id)?;
+        let timing = Timing::combine(parts)?;
         let checked = Checked {
+            timing,
             motion: events,
             video: data,
             poster,
@@ -688,9 +750,15 @@ impl Library {
             .motion
             .as_ref()
             .and_then(|values| serde_json::to_string(values).ok());
+        let timing = checked
+            .timing
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| Fault("timing"))?;
         let item=tx.query_row(
-            "INSERT INTO clips(camera,saved,origin,session,duration,frames,width,height,codec,depth,bytes,preview,hash,poster_hash,name,location,motion) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *",
-            params![id,now(),origin,session,checked.duration,checked.frames,checked.width,checked.height,checked.codec,checked.depth,checked.video.len(),checked.poster.len(),fingerprint.as_slice(),poster_hash.as_slice(),name,location,markers],
+            "INSERT INTO clips(camera,saved,origin,session,duration,frames,width,height,codec,depth,bytes,preview,hash,poster_hash,name,location,motion,timing) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *",
+            params![id,now(),origin,session,checked.duration,checked.frames,checked.width,checked.height,checked.codec,checked.depth,checked.video.len(),checked.poster.len(),fingerprint.as_slice(),poster_hash.as_slice(),name,location,markers,timing],
             clip).map_err(unique)?;
         let files = observe::start("file_sync");
         let result = (|| -> Result<()> {

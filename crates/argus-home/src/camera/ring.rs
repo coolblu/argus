@@ -475,11 +475,14 @@ impl Connection {
         sound: bool,
         duplex: bool,
     ) -> Result<(Call, watch::Receiver<Status>)> {
-        let (camera, ticket, mut linked) = self.ticket(source).await?;
+        self.connected()?;
+        let (ticket, channel) = tokio::join!(self.ticket(source), Call::channel());
+        let (camera, ticket, mut linked) = ticket?;
+        let channel = channel?;
         tokio::select! {
             biased;
             _=linked.changed()=>Err(EXPIRED),
-            call=Call::open(camera,ticket,sound,duplex)=>Ok((call?,linked)),
+            call=Call::open(channel,camera,ticket,sound,duplex)=>Ok((call?,linked)),
         }
     }
 
@@ -533,7 +536,7 @@ impl Connection {
         {
             output.video.finish(&output.tx)
         } else {
-            Ok(())
+            output.video.finish_recovery(&output.tx, None)
         };
         let (drained, closed) =
             tokio::join!(output.video.group.drain(output.tx), input.call.close());
@@ -607,6 +610,7 @@ impl Connection {
             if meter.result(aligned).is_ok() {
                 next.call.note_handoff(&current.call);
                 next.stream_start = current.stream_start;
+                next.picture.patience = current.picture.patience;
                 retiring = Some(std::mem::replace(current, next).call);
                 attempt = 0;
             } else {
@@ -628,6 +632,8 @@ fn renewal_delay(attempt: u8) -> Option<Duration> {
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Termination {
     pub(super) category: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) close_code: Option<u8>,
     pub(super) at_ms: u64,
     pub(super) input_ms: u64,
     pub(super) stream_ms: u64,
@@ -637,8 +643,58 @@ pub(super) struct Termination {
     pub(super) since_pong_ms: Option<u64>,
 }
 
+#[derive(Default)]
+struct PictureWatch {
+    key: Option<i64>,
+    patience: Option<Duration>,
+    refresh: Option<Instant>,
+    counts: (u64, u64),
+}
+
+impl PictureWatch {
+    fn received(&mut self, now: Instant, key: Option<i64>, counts: (u64, u64)) -> Duration {
+        if let Some(at) = key
+            && let Some(last) = self.key.replace(at)
+            && at > last
+        {
+            let ms = at.abs_diff(last).div_ceil(90);
+            if (250..=6000).contains(&ms) {
+                self.patience = Some(Duration::from_millis((2 * ms + 500).clamp(4500, 12_000)));
+            }
+        }
+        self.arm(now, counts);
+        self.patience.unwrap_or(Duration::from_secs(12))
+    }
+
+    fn interrupted(&mut self, now: Instant, counts: (u64, u64)) {
+        self.key = None;
+        self.arm(now, counts);
+    }
+
+    fn arm(&mut self, now: Instant, counts: (u64, u64)) {
+        self.counts = counts;
+        self.refresh = Some(now + Duration::from_secs(1));
+    }
+
+    fn due(&mut self, now: Instant, counts: (u64, u64)) -> Option<&'static str> {
+        if now < self.refresh? {
+            return None;
+        }
+        let code = if counts.0 > self.counts.0 {
+            "waiting_for_key"
+        } else if counts.1 > self.counts.1 {
+            "audio_only"
+        } else {
+            "no_media"
+        };
+        self.interrupted(now, counts);
+        Some(code)
+    }
+}
+
 struct Input {
     call: Call,
+    picture: PictureWatch,
     began: tokio::time::Instant,
     stream_start: tokio::time::Instant,
     ping: tokio::time::Interval,
@@ -656,6 +712,7 @@ impl Input {
             call,
             began,
             stream_start: began,
+            picture: PictureWatch::default(),
             ping,
             buf: vec![0; 65536],
             buffer: handoff::Window::default(),
@@ -666,8 +723,20 @@ impl Input {
     async fn receive(&mut self, feed: Option<&live::Feed>) -> Result<handoff::Sample> {
         let call = &mut self.call;
         loop {
+            let video = call.peer.video;
+            if let Some(code) = self
+                .picture
+                .due(Instant::now(), (video.frames, video.audio_packets))
+            {
+                if let Some(feed) = feed {
+                    feed.note_recovery(video);
+                }
+                observe::incident("ring_refresh", code, None);
+                call.peer.request_picture();
+            }
             match call.peer.poll()? {
                 peer::Next::Wait(wake) => {
+                    let wake = self.picture.refresh.map_or(wake, |at| wake.min(at));
                     let wake = if let Some(feed) = feed {
                         call.voice(feed, wake).await?
                     } else {
@@ -762,7 +831,15 @@ impl Output {
 
     async fn next_sample(&mut self, input: &mut Input) -> Result<handoff::Sample> {
         let mut next = std::pin::pin!(timeout_at(self.deadline, input.next(self.feed.as_ref())));
-        if let Some((until, _, _)) = self.video.group.delayed.as_ref() {
+        if let Some(until) = self.video.recovery_deadline() {
+            tokio::select! {
+                sample=&mut next=>sample,
+                ()=tokio::time::sleep_until(until)=>{
+                    self.video.finish_recovery(&self.tx,None)?;
+                    next.await
+                }
+            }
+        } else if let Some((until, _, _)) = self.video.group.delayed.as_ref() {
             tokio::select! {
                 sample=&mut next=>sample,
                 ()=tokio::time::sleep_until((*until).into())=>{
@@ -813,6 +890,10 @@ impl Output {
                     "clock_gap"
                 };
                 observe::incident("ring_peer", code, None);
+                let video = input.call.peer.video;
+                input
+                    .picture
+                    .interrupted(Instant::now(), (video.frames, video.audio_packets));
                 if step.is_err() {
                     input.call.peer.request_picture();
                     continue;
@@ -824,7 +905,20 @@ impl Output {
                     if let Some(watch) = self.first.take() {
                         watch.end(None, 0);
                     }
-                    self.deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+                    let key = self
+                        .video
+                        .group
+                        .frames
+                        .last()
+                        .filter(|f| f.key)
+                        .map(|f| f.time);
+                    let video = input.call.peer.video;
+                    let patience = input.picture.received(
+                        Instant::now(),
+                        key,
+                        (video.frames, video.audio_packets),
+                    );
+                    self.deadline = tokio::time::Instant::now() + patience;
                 }
                 Step::Preview => return Ok(()),
             }
@@ -965,6 +1059,64 @@ mod tests {
         assert_eq!(sessions[0]["key_wait_ms"], 200);
         assert_eq!(sessions[0]["blocked_frames"], 4);
         Ok(())
+    }
+
+    #[test]
+    fn missing_pictures_retry_feedback_then_allow_two_full_key_intervals() {
+        let mut watch = PictureWatch::default();
+        let at = Instant::now();
+        let sec = Duration::from_secs;
+        assert!(watch.due(at, (0, 0)).is_none());
+        assert_eq!(watch.received(at, Some(0), (1, 1)), sec(12));
+        assert_eq!(
+            watch.received(at + sec(2), Some(180_000), (41, 34)),
+            Duration::from_millis(4500)
+        );
+        watch.interrupted(at + sec(2), (42, 34));
+        assert_eq!(watch.due(at + Duration::from_millis(2999), (49, 44)), None);
+        assert_eq!(watch.due(at + sec(3), (50, 45)), Some("waiting_for_key"));
+        assert_eq!(watch.due(at + sec(3), (50, 45)), None);
+        assert_eq!(watch.due(at + sec(4), (50, 50)), Some("audio_only"));
+        assert_eq!(watch.due(at + sec(5), (50, 50)), Some("no_media"));
+        assert_eq!(
+            watch.received(at + sec(6), Some(540_000), (80, 60)),
+            Duration::from_millis(4500)
+        );
+        assert_eq!(watch.due(at + Duration::from_millis(6100), (82, 64)), None);
+        assert_eq!(
+            watch.received(at + sec(12), Some(1_080_000), (140, 99)),
+            sec(12)
+        );
+    }
+
+    #[test]
+    fn a_stall_cannot_train_the_next_picture_deadline() {
+        let now = Instant::now();
+        let normal = Duration::from_millis(4500);
+        for explicit_loss in [false, true] {
+            let mut watch = PictureWatch::default();
+            watch.received(now, Some(0), (1, 1));
+            assert_eq!(
+                watch.received(now + Duration::from_secs(2), Some(180_000), (41, 34)),
+                normal
+            );
+            if explicit_loss {
+                watch.interrupted(now + Duration::from_millis(2200), (43, 37));
+            } else {
+                assert_eq!(
+                    watch.due(now + Duration::from_secs(3), (41, 46)),
+                    Some("audio_only")
+                );
+            }
+            assert_eq!(
+                watch.received(now + Duration::from_secs(6), Some(540_000), (42, 100)),
+                normal
+            );
+            assert_eq!(
+                watch.received(now + Duration::from_secs(10), Some(900_000), (122, 167)),
+                Duration::from_millis(8500)
+            );
+        }
     }
 
     #[test]

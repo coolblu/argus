@@ -2,6 +2,7 @@ mod delivery;
 mod devices;
 mod discovery;
 mod linked;
+mod notifications;
 mod onboarding;
 
 use crate::{
@@ -40,6 +41,7 @@ pub(super) struct Service {
     pub(super) jobs: Jobs,
     pub(super) ring: camera::ring::Connection,
     pub(super) monitor: observe::Monitor,
+    pub(super) alerts: crate::push::Alerts,
     reader: PathBuf,
     link: linked::Connection,
     decode: Semaphore,
@@ -113,6 +115,7 @@ impl Service {
             access,
             jobs: Jobs::default(),
             monitor: observe::Monitor::default(),
+            alerts: crate::push::Alerts::default(),
             reader,
             decode: Semaphore::new(2),
             storage_task: Mutex::default(),
@@ -134,6 +137,7 @@ impl Service {
     }
 
     pub(super) fn begin(self: &Arc<Self>) -> io::Result<library::storage::drives::Restore> {
+        self.alerts.start(self);
         let plan = self
             .library
             .restore_plan()
@@ -203,6 +207,7 @@ async fn guard(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let entered = std::time::Instant::now();
     let gate = observe::start("access");
     let path = req.uri().path();
     let fresh = (req.method() == axum::http::Method::POST
@@ -211,7 +216,10 @@ async fn guard(
                 && (path.ends_with("/start")
                     || path.ends_with("/stop")
                     || path.ends_with("/record")))
-            || matches!(path, "/api/ring" | "/api/setup/preview" | "/api/cameras")))
+            || matches!(
+                path,
+                "/api/alerts" | "/api/ring" | "/api/setup/preview" | "/api/cameras"
+            )))
         || (req.method() == axum::http::Method::PATCH && path.starts_with("/api/cameras/"));
     let Some(viewer) = s
         .access
@@ -249,6 +257,7 @@ async fn guard(
         p if p.starts_with("/api/") => "control",
         _ => "assets",
     };
+    let accepted = std::time::Instant::now();
     let timer = observe::start(route);
     let mut res = next.run(req).await;
     let reason = if res.status().is_success() || res.status().is_redirection() {
@@ -265,6 +274,13 @@ async fn guard(
     };
     timer.end(reason, 0);
     let h = res.headers_mut();
+    if route == "live_wait" && reason.is_none() {
+        let check = accepted.saturating_duration_since(entered).as_millis();
+        let wait = accepted.elapsed().as_millis();
+        if let Ok(timing) = HeaderValue::from_str(&format!("access;dur={check}, live;dur={wait}")) {
+            h.append("server-timing", timing);
+        }
+    }
     h.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
@@ -495,6 +511,7 @@ fn live_part(part: camera::Part, talk: &'static str) -> Response {
     (
         [
             ("content-type", "video/mp4".to_owned()),
+            ("server-timing", part.pacing(std::time::Instant::now())),
             ("x-codec", part.codec),
             ("x-part", part.sequence.to_string()),
             ("x-sync", u8::from(part.independent).to_string()),
@@ -636,11 +653,18 @@ async fn quota(State(s): State<App>, body: Bytes) -> Result<StatusCode> {
 
 async fn clips(
     State(s): State<App>,
+    uri: axum::http::Uri,
     Id((id, from, until, before)): Id<(i64, u64, u64, i64)>,
 ) -> Result<Json<Value>> {
-    let mut items = s.library.clips(id, from, until, before)?;
-    let more = items.len() > 48;
-    items.truncate(48);
+    let limit = if uri.query() == Some("timeline") {
+        512
+    } else {
+        48
+    };
+    let mut items =
+        spawn_blocking(move || s.library.clips(id, from, until, before, limit)).await??;
+    let more = items.len() > limit;
+    items.truncate(limit);
     Ok(Json(json!({"clips":items,"more":more})))
 }
 
@@ -752,6 +776,8 @@ pub(super) fn routes(service: App) -> Router {
         .route("/home.css", get(delivery::style))
         .route("/appearance.js", get(delivery::appearance))
         .route("/home.js", get(delivery::script))
+        .route("/timeline.js", get(delivery::timeline))
+        .route("/alerts.js", get(delivery::alerts))
         .route("/live.js", get(delivery::live))
         .route("/talk.js", get(delivery::talk))
         .route("/pcm.js", get(delivery::pcm))
@@ -763,6 +789,10 @@ pub(super) fn routes(service: App) -> Router {
         .route("/icon.svg", get(delivery::icon))
         .route("/touch.png", get(delivery::touch))
         .route("/api/home", get(overview))
+        .route(
+            "/api/alerts",
+            post(notifications::control).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/api/ring", post(ring).layer(DefaultBodyLimit::max(8192)))
         .route("/api/connections", get(linked::list))
         .route(

@@ -158,3 +158,36 @@ python3 -B benchmarks/compare_recording.py
 ```
 
 [Individual trials (CSV)](recording.csv) · [Compare machines](methodology.md#comparing-machines) · [Earlier results](https://github.com/coolblu/argus/tree/f115b9c489fecb21774317c3064b9f588471cf75/benchmarks) · [Documentation](../docs/README.md)
+
+## Motion detection
+
+Run this comparison on a single idle Linux core. The reference executable
+uses C++20, OpenCV 4 (core, imgproc and video) and libyuv. These are benchmark
+dependencies only. Run from the repository root with an unused temporary
+directory and an available core in `$core`.
+
+```sh
+out=$(mktemp -d)
+rustc --edition 2024 -C opt-level=3 benchmarks/motion.rs -o "$out/argus"
+g++ -O3 -std=c++20 -march=native -I/usr/include/opencv4 benchmarks/motion_reference.cpp \
+  -lopencv_video -lopencv_imgproc -lopencv_core -lyuv -o "$out/reference"
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 taskset -c "$core" \
+  python3 -IB benchmarks/motion.py --rust "$out/argus" --reference "$out/reference" \
+  --rounds 8 --passes 20 --seed 3827
+```
+
+For a CPU-specific comparison, also build the Rust executable with
+`-C target-cpu=native`. To include an earlier detector built with the same
+harness, pass its executable with `--baseline`. Keep all versions, flags and
+seeds with the results. The harness uses seeded 48 by 27 brightness grids.
+It starts a fresh background per scene and checks that the frame decisions
+match when timed one at a time and in groups of 40.
+
+Each JSON line gives median and p95 wall time in ns per call (one frame
+or one entire group) and process CPU microseconds per frame, including
+the warm-up, I/O and startup. The first pass supplies the decisions and
+is excluded from wall-time quantiles. Timings omit video decoding, grid
+extraction, archiving and notifications. Compare hit and false-event
+counts as well as frame precision, recall and detection delay. The energy
+test is only a change threshold. It has no spatial or temporal filter.
+Synthetic motion and nuisance cases cannot establish field accuracy.

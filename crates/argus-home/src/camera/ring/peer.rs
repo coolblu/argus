@@ -67,8 +67,11 @@ pub(in crate::camera) struct VideoReport {
     rtx: bool,
     max_frame_packets: u64,
     max_assembly_ms: u64,
-    frames: u64,
+    pub(super) frames: u64,
     breaks: u64,
+    pub(super) audio_packets: u64,
+    audio_breaks: u64,
+    audio_wait_ms: u64,
     packets: Option<u64>,
     nacks: Option<u64>,
     plis: Option<u64>,
@@ -102,25 +105,7 @@ pub(super) enum Next {
     Audio(Packet),
 }
 
-pub(super) fn endpoint(address: SocketAddr) -> bool {
-    let SocketAddr::V4(addr) = address else {
-        return false;
-    };
-    let ip = addr.ip();
-    (addr.port() == 443 || addr.port() >= 1024)
-        && !ip.is_private()
-        && !ip.is_loopback()
-        && !ip.is_link_local()
-        && !ip.is_documentation()
-        && !matches!(
-            ip.octets(),
-            [0 | 224..=255, ..]
-                | [100, 64..=127, ..]
-                | [192, 0, 0, _]
-                | [192, 88, 99, _]
-                | [198, 18 | 19, ..]
-        )
-}
+pub(super) use crate::outbound::endpoint;
 
 #[cfg(any(test, not(feature = "ring-openssl")))]
 fn portable(version: DtlsVersion) -> RtcConfig {
@@ -369,6 +354,13 @@ impl Peer {
                         report.max_assembly_ms = report.max_assembly_ms.max(elapsed);
                         report.frames += 1;
                         report.breaks += u64::from(!data.contiguous);
+                    } else {
+                        let report = &mut self.video;
+                        report.audio_packets += 1;
+                        report.audio_breaks += u64::from(!data.contiguous);
+                        report.audio_wait_ms = report
+                            .audio_wait_ms
+                            .max(observe::millis(data.network_time.elapsed()));
                     }
                     let rate = if video { 90_000 } else { 48_000 };
                     if data.time.denom() != rate {

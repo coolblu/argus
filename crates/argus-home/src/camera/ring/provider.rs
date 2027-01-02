@@ -1,20 +1,12 @@
-use super::{BLOCKED, Fault, Result, UNAVAILABLE, peer::endpoint};
+use super::{BLOCKED, Fault, Result, UNAVAILABLE};
 use axum::body::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, StatusCode, client::conn::http1, header};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
-use tokio::{
-    net::{TcpStream, lookup_host},
-    time::timeout,
-};
-use tokio_rustls::{
-    TlsConnector,
-    client::TlsStream,
-    rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName},
-};
+use std::time::Duration;
+use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) const USER_AGENT: &str = concat!("Argus-Home/", env!("CARGO_PKG_VERSION"), " (Linux)");
@@ -24,27 +16,10 @@ const SIGNAL: &str = "prd-api-us.prd.rings.solutions";
 const CLIENT: &str = "ring_official_android";
 const MAX: usize = 2 * 1024 * 1024;
 
-pub(super) type Channel = TlsStream<TcpStream>;
+pub(super) use crate::outbound::Channel;
 
 pub(super) async fn tls(host: &'static str) -> Result<Channel> {
-    let address = lookup_host((host, 443))
-        .await
-        .map_err(|_| UNAVAILABLE)?
-        .find(|addr| endpoint(*addr))
-        .ok_or(UNAVAILABLE)?;
-    let socket = TcpStream::connect(address).await.map_err(|_| UNAVAILABLE)?;
-    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| UNAVAILABLE)?
-        .with_root_certificates(RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        ))
-        .with_no_client_auth();
-    let server = ServerName::try_from(host).map_err(|_| UNAVAILABLE)?;
-    TlsConnector::from(Arc::new(config))
-        .connect(server, socket)
-        .await
-        .map_err(|_| UNAVAILABLE)
+    crate::outbound::tls(host).await.ok_or(UNAVAILABLE)
 }
 
 fn status(code: StatusCode, login: bool) -> Result<()> {

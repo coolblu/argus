@@ -14,6 +14,7 @@ pub(super) struct Video {
     pps: Vec<u8>,
     held: VecDeque<Packet>,
     held_bytes: usize,
+    recovery: Option<(tokio::time::Instant, Box<Group>)>,
     pub(super) live: Option<live::Stream>,
 }
 
@@ -54,7 +55,7 @@ impl Video {
             output.advance(now);
         }
         let frame = self.held.front()?;
-        if !self.group.frames.is_empty()
+        if (!self.group.frames.is_empty() || self.recovery.is_some())
             && self.held.len() < 12
             && self.held_bytes < MAX_FRAME
             && now.saturating_duration_since(frame.stamp.arrived)
@@ -80,16 +81,45 @@ impl Video {
                     .group
                     .frames
                     .last()
-                    .is_none_or(|last| time.saturating_sub(last.time) <= 90_000));
-        let result = self.accept(&frame.data, time, contiguous, preview, tx);
-        let step = if !preview && !contiguous && result == Err(Fault("loss")) {
+                    .is_none_or(|last| time.saturating_sub(last.time) <= 900_000));
+        let backwards = self
+            .group
+            .frames
+            .last()
+            .is_some_and(|last| time <= last.time);
+        let preserve = !preview
+            && !contiguous
+            && !backwards
+            && self.group.frames.len() >= 2
+            && self.group.audio.has_clock();
+        let result = if preserve {
+            self.group.release(tx, None)?;
+            let mut prefix = std::mem::take(&mut self.group);
+            self.group.audio = std::mem::take(&mut prefix.audio);
+            self.group.interrupted = true;
+            self.recovery = Some((
+                tokio::time::Instant::now() + Duration::from_secs(4),
+                Box::new(prefix),
+            ));
+            Err(Fault("loss"))
+        } else {
+            self.accept(&frame.data, time, contiguous, preview, tx)
+        };
+        let step = if !preview && result == Err(Fault("loss")) {
             let mut fresh = Self::default();
             fresh.group.interrupted = true;
             if fresh.accept(&frame.data, time, true, false, tx) != Ok(Step::Frame) {
                 self.group.blocked = fresh.group.blocked;
                 return result;
             }
+            self.finish_recovery(tx, Some(time))?;
             fresh.group.audio = std::mem::take(&mut self.group.audio);
+            if backwards {
+                fresh.group.audio.reset_video();
+                if let Some(output) = &mut self.live {
+                    output.audio.reset_video();
+                }
+            }
             self.group = fresh.group;
             self.sps = fresh.sps;
             self.pps = fresh.pps;
@@ -98,6 +128,7 @@ impl Video {
             result?
         };
         if matches!(step, Step::Frame | Step::Recovered) {
+            self.finish_recovery(tx, Some(time))?;
             self.group.audio.video(frame.stamp);
             if self.group.frames.len() == 1 {
                 self.group.began = Some(frame.stamp.arrived);
@@ -166,21 +197,50 @@ impl Video {
         Ok(picture)
     }
 
-    fn publish_tail(&mut self, tx: &mpsc::Sender<Pending>) -> Result<bool> {
+    pub(super) fn recovery_deadline(&self) -> Option<tokio::time::Instant> {
+        self.recovery.as_ref().map(|(deadline, _)| *deadline)
+    }
+
+    pub(super) fn finish_recovery(
+        &mut self,
+        tx: &mpsc::Sender<Pending>,
+        before: Option<i64>,
+    ) -> Result<()> {
+        let Some((_, mut prefix)) = self.recovery.take() else {
+            return Ok(());
+        };
+        prefix.audio = std::mem::take(&mut self.group.audio);
+        let result = prefix.publish(tx, None, true, Some(before.unwrap_or(i64::MAX)));
+        self.group.audio = prefix.audio;
+        self.group.audio.discontinuity();
+        self.group.unsent = prefix.unsent;
+        let end = result?;
+        if let Some(output) = &mut self.live {
+            output.reset(end);
+        }
+        Ok(())
+    }
+
+    fn publish_tail(&mut self, tx: &mpsc::Sender<Pending>, before: Option<i64>) -> Result<bool> {
         let Some(last) = self.group.frames.last().map(|frame| frame.time) else {
             return Ok(false);
         };
-        let cutoff = self.group.publish(tx, None, true)?;
+        let cutoff = self.group.publish(tx, None, true, before)?;
         if let Some(output) = &mut self.live {
             output.reset(cutoff.or_else(|| last.checked_add(self.group.hint?)));
         }
         Ok(cutoff.is_some())
     }
 
-    fn interrupt(&mut self, preview: bool, tx: &mpsc::Sender<Pending>) -> Result<Step> {
+    fn interrupt(
+        &mut self,
+        preview: bool,
+        tx: &mpsc::Sender<Pending>,
+        before: Option<i64>,
+    ) -> Result<Step> {
         self.group.release(tx, None)?;
         if !preview && self.group.frames.len() >= 2 {
-            self.publish_tail(tx)?;
+            self.publish_tail(tx, before)?;
         } else if let Some(output) = &mut self.live {
             output.reset(self.group.frames.first().map(|frame| frame.time));
         }
@@ -204,7 +264,7 @@ impl Video {
         }
         let started = !self.group.frames.is_empty();
         if !contiguous && started {
-            return self.interrupt(preview, tx);
+            return self.interrupt(preview, tx, None);
         }
         let picture = self.picture(data)?;
         if picture.changed && started && picture.key != Some(true) {
@@ -234,7 +294,17 @@ impl Video {
             {
                 return Ok(Step::Waiting);
             }
-            return self.interrupt(false, tx);
+            return self.interrupt(false, tx, None);
+        }
+        if !preview
+            && key
+            && self
+                .group
+                .frames
+                .last()
+                .is_some_and(|last| time.saturating_sub(last.time) > 90_000)
+        {
+            return self.interrupt(false, tx, Some(time));
         }
         if preview && started && (key || self.group.enough(time)) {
             self.group.finish(tx, Some(time))?;
@@ -242,7 +312,7 @@ impl Video {
         }
         let mut step = Step::Frame;
         if key {
-            if let Some(end) = self.group.publish(tx, Some(time), !preview)? {
+            if let Some(end) = self.group.publish(tx, Some(time), !preview, None)? {
                 if let Some(output) = &mut self.live {
                     output.reset(Some(end));
                 }
@@ -264,7 +334,8 @@ impl Video {
                 Ok(_) => {}
             }
         }
-        if self.publish_tail(tx)? || loss {
+        self.finish_recovery(tx, None)?;
+        if self.publish_tail(tx, None)? || loss {
             return Err(Fault("loss"));
         }
         Ok(())
@@ -624,6 +695,106 @@ mod tests {
     }
 
     #[test]
+    fn video_loss_keeps_the_real_audio_until_resync_without_inventing_pictures() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let now = Instant::now();
+        for (key, sound, expected, voice) in [
+            (Some(27_000), 20, 27_000, 14_400),
+            (Some(27_000), 11, 19_800, 10_560),
+            (None, 12, 21_600, 11_520),
+            (Some(27_000), 7, 13_500, 6_720),
+        ] {
+            let (tx, mut rx) = mpsc::channel(3);
+            let mut video = Video::default();
+            let stamp = |time| Anchor {
+                time,
+                arrived: now,
+                sender: None,
+            };
+            let pic = |time, independent, contiguous| Packet {
+                stamp: stamp(time),
+                data: if independent { FIRST } else { NEXT }.into(),
+                contiguous,
+            };
+            for i in 0..3 {
+                assert_eq!(
+                    video.process(&pic(i * 4500, i == 0, true), false, &tx)?,
+                    Step::Frame
+                );
+            }
+            for i in 0..7u8 {
+                video
+                    .group
+                    .audio
+                    .packet(stamp(i64::from(i) * 960), &[0xf8, i])?;
+            }
+            assert_eq!(
+                video.process(&pic(18_000, false, false), false, &tx),
+                Err(Fault("loss"))
+            );
+            for i in 7..sound {
+                video
+                    .group
+                    .audio
+                    .packet(stamp(i64::from(i) * 960), &[0xf8, i])?;
+            }
+            assert_eq!(
+                video.process(&pic(22_500, false, true), false, &tx)?,
+                Step::Waiting
+            );
+            if let Some(key) = key {
+                assert_eq!(
+                    video.process(&pic(key, true, true), false, &tx)?,
+                    Step::Frame
+                );
+                assert_eq!(
+                    video.process(&pic(key + 4500, false, true), false, &tx)?,
+                    Step::Frame
+                );
+            }
+            video.finish(&tx)?;
+            let prefix = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
+            prefix.waiting.end(None, 0);
+            assert_eq!(prefix.movie.frames.len(), 3);
+            assert_eq!(prefix.movie.duration(), expected);
+            assert_eq!(prefix.source_audio, voice);
+            assert_eq!(
+                u64::from(prefix.movie.sound.as_ref().ok_or(Fault("audio"))?.ticks()),
+                voice
+            );
+            assert_eq!(
+                prefix.holds,
+                if expected > 13_500 {
+                    vec![[13_500, expected]]
+                } else {
+                    Vec::new()
+                }
+            );
+            if let Some(key) = key {
+                let next = rx.try_recv().map_err(|_| Fault("tail"))?;
+                next.waiting.end(None, 0);
+                assert!(next.interrupted);
+                assert_eq!(next.start, key);
+                assert_eq!(next.movie.lengths, [4500; 2]);
+                if sound == 20 {
+                    assert_eq!(
+                        next.movie
+                            .sound
+                            .ok_or(Fault("audio"))?
+                            .packets
+                            .iter()
+                            .map(|b| b[1])
+                            .collect::<Vec<u8>>(),
+                        [15, 16, 17, 18, 19]
+                    );
+                }
+            }
+            assert!(rx.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_lost_frame_preserves_the_complete_prefix_and_splits_the_next_recording() -> Result<()> {
         let (tx, mut rx) = mpsc::channel(2);
         let mut video = Video::default();
@@ -672,7 +843,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_trimmed_group_drains_only_the_valid_prefix_for_an_existing_viewer() -> Result<()> {
+    async fn a_clock_stall_keeps_every_contiguous_picture_for_an_existing_viewer() -> Result<()> {
         for outlier in [FIRST, NEXT] {
             let feed = live::Feed::default();
             let mut video = Video::new(Some(feed.clone()));
@@ -703,7 +874,7 @@ mod tests {
             let step = push(&mut video, 103_500, outlier)?;
             let last = if outlier == NEXT {
                 assert_eq!(step, Step::Frame);
-                assert_eq!(push(&mut video, 108_000, FIRST)?, Step::Recovered);
+                assert_eq!(push(&mut video, 108_000, FIRST)?, Step::Frame);
                 108_000
             } else {
                 assert_eq!(step, Step::Recovered);
@@ -711,10 +882,24 @@ mod tests {
             };
             let saved = rx.try_recv().map_err(|_| Fault("missing"))?;
             saved.waiting.end(None, 0);
-            assert_eq!(saved.movie.lengths, [4500; 14]);
-            assert!(feed.opening().is_none());
+            if outlier == NEXT {
+                assert_eq!(
+                    saved.movie.lengths,
+                    [vec![4500; 13], vec![45000, 4500]].concat()
+                );
+                assert_eq!(saved.holds, [[63_000, 103_500]]);
+                assert!(feed.opening().is_some());
+            } else {
+                assert_eq!(saved.holds, Vec::<[u64; 2]>::new());
+                assert_eq!(saved.movie.lengths, [4500; 14]);
+                assert!(feed.opening().is_none());
+            }
             let mut seq = opening.sequence;
-            let sizes: &[usize] = if outlier == NEXT { &[4, 4] } else { &[4, 4, 2] };
+            let sizes: &[usize] = if outlier == NEXT {
+                &[4, 4, 2, 1]
+            } else {
+                &[4, 4, 2]
+            };
             for count in sizes {
                 let part = futures::FutureExt::now_or_never(feed.read(seq))
                     .flatten()
@@ -728,7 +913,12 @@ mod tests {
             assert!(futures::poll!(std::pin::pin!(feed.read(seq))).is_pending());
             assert_eq!(push(&mut video, last + 18_000, NEXT)?, Step::Frame);
             let next = feed.read(seq).await.ok_or(Fault("missing"))?;
-            assert!(next.independent && next.sequence > seq + 1);
+            assert!(next.independent);
+            if outlier == NEXT {
+                assert_eq!(next.sequence, seq + 1);
+            } else {
+                assert!(next.sequence > seq + 1);
+            }
         }
         Ok(())
     }
@@ -971,19 +1161,25 @@ mod tests {
                     assert_eq!(result?, Step::Frame);
                     assert_eq!(push(&mut video, at + 4500, NEXT)?, Step::Frame);
                     assert!(rx.is_empty());
-                    assert_eq!(push(&mut video, at + 9000, FIRST)?, Step::Recovered);
+                    assert_eq!(push(&mut video, at + 9000, FIRST)?, Step::Frame);
                     at + 9000
                 };
                 let first = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
                 first.waiting.end(None, 0);
-                assert_eq!(first.movie.lengths, [4500; 4]);
+                if next == NEXT {
+                    assert_eq!(first.movie.lengths, [4500, 4500, 4500, 22500, 4500, 4500]);
+                    assert_eq!(first.holds, [[18000, 36000]]);
+                } else {
+                    assert_eq!(first.movie.lengths, [4500; 4]);
+                    assert_eq!(first.holds, Vec::<[u64; 2]>::new());
+                }
                 assert!(!first.interrupted);
                 assert_eq!(video.group.frames[0].time, key_time);
                 assert_eq!(push(&mut video, key_time + 4500, NEXT)?, Step::Frame);
                 video.finish(&tx)?;
                 let last = rx.try_recv().map_err(|_| Fault("missing"))?;
                 last.waiting.end(None, 0);
-                assert!(last.interrupted);
+                assert_eq!(last.interrupted, next == FIRST);
                 assert_eq!(last.movie.lengths, [4500; 2]);
                 assert!(rx.is_empty());
             }
@@ -992,7 +1188,91 @@ mod tests {
     }
 
     #[test]
-    fn a_camera_clock_gap_preserves_both_complete_sides_without_filling_the_hole() -> Result<()> {
+    fn sound_preserved_at_a_late_key_stops_at_the_next_picture_the_last_packet_or_the_limit()
+    -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let now = Instant::now();
+        for (key, packets, kept, until) in [
+            (8, 4, 4, 21_600),
+            (8, 6, 6, 32_400),
+            (8, 10, 8, 43_200),
+            (25, 25, 25, 135_000),
+            (100, 90, 71, 381_600),
+        ] {
+            let (tx, mut rx) = mpsc::channel(2);
+            let mut video = Video::default();
+            let picture = |at: i64, key: bool| Packet {
+                stamp: Anchor {
+                    time: at * 5400,
+                    arrived: now + Duration::from_millis(at.unsigned_abs() * 60),
+                    sender: Some(at * 2880),
+                },
+                data: if key { FIRST } else { NEXT }.into(),
+                contiguous: true,
+            };
+            for n in 0..4 {
+                assert_eq!(video.process(&picture(n, n == 0), false, &tx)?, Step::Frame);
+            }
+            for n in 0..packets {
+                let time = i64::from(n) * 2880;
+                video.group.audio.packet(
+                    Anchor {
+                        time,
+                        arrived: now + Duration::from_millis(u64::from(n) * 60),
+                        sender: Some(time),
+                    },
+                    &[0x18, n],
+                )?;
+            }
+            assert_eq!(
+                video.process(&picture(key, true), false, &tx)?,
+                Step::Recovered
+            );
+            let prefix = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
+            prefix.waiting.end(None, 0);
+            assert_eq!(prefix.movie.frames.len(), 4);
+            assert_eq!(prefix.movie.duration(), until);
+            assert_eq!(
+                prefix.holds,
+                if until > 21_600 {
+                    vec![[21_600, until]]
+                } else {
+                    Vec::new()
+                }
+            );
+            let sound = prefix.movie.sound.ok_or(Fault("audio"))?;
+            assert_eq!(prefix.source_audio, u64::from(kept) * 2880);
+            assert_eq!(
+                sound.packets.iter().map(|p| p[1]).collect::<Vec<_>>(),
+                (0..kept).collect::<Vec<u8>>()
+            );
+            if packets == 10 {
+                assert_eq!(
+                    video.process(&picture(key + 1, false), false, &tx)?,
+                    Step::Frame
+                );
+                video.finish(&tx)?;
+                let next = rx.try_recv().map_err(|_| Fault("tail"))?;
+                next.waiting.end(None, 0);
+                assert!(next.interrupted);
+                assert_eq!(
+                    next.movie
+                        .sound
+                        .ok_or(Fault("audio"))?
+                        .packets
+                        .iter()
+                        .map(|p| p[1])
+                        .collect::<Vec<u8>>(),
+                    [8, 9]
+                );
+            }
+            assert!(rx.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_camera_clock_gap_preserves_sound_and_marks_the_missing_pictures() -> Result<()> {
         use crate::camera::audio::Anchor;
         let now = Instant::now();
         let stamp = |time| Anchor {
@@ -1024,17 +1304,35 @@ mod tests {
             assert_eq!(push(&mut video, 0, FIRST)?, Step::Frame);
             assert_eq!(push(&mut video, 4500, NEXT)?, Step::Frame);
             let boundary = push(&mut video, 135_000, next);
-            let first = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
-            first.waiting.end(None, 0);
-            assert!(!first.interrupted);
-            assert_eq!(first.movie.lengths, [4500, 4500]);
-            assert_eq!(first.source_audio, 4800);
             if next == NEXT {
-                assert_eq!(boundary, Err(Fault("loss")));
-                assert_eq!(push(&mut video, 139_500, NEXT)?, Step::Waiting);
+                assert_eq!(boundary?, Step::Frame);
+                assert_eq!(push(&mut video, 139_500, NEXT)?, Step::Frame);
+                video.finish(&tx)?;
+                let part = rx.try_recv().map_err(|_| Fault("missing"))?;
+                part.waiting.end(None, 0);
+                assert_eq!(part.movie.lengths, [4500, 130_500, 4500, 4500]);
+                assert_eq!(part.holds, [[9000, 135_000]]);
+                assert_eq!(part.source_audio, 76_800);
                 assert!(rx.is_empty());
                 continue;
             }
+            let first = rx.try_recv().map_err(|_| Fault("lost_prefix"))?;
+            first.waiting.end(None, 0);
+            assert!(!first.interrupted);
+            assert_eq!(first.movie.lengths, [4500, 130_500]);
+            assert_eq!(first.holds, [[9000, 135_000]]);
+            assert_eq!(first.source_audio, 72_000);
+            assert_eq!(
+                first
+                    .movie
+                    .sound
+                    .ok_or(Fault("audio"))?
+                    .packets
+                    .iter()
+                    .map(|b| b[1])
+                    .collect::<Vec<_>>(),
+                (0..75).collect::<Vec<u8>>()
+            );
             assert_eq!(boundary?, Step::Recovered);
             assert_eq!(push(&mut video, 139_500, NEXT)?, Step::Frame);
             video.finish(&tx)?;
@@ -1050,6 +1348,102 @@ mod tests {
             );
             assert!(rx.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_stall_does_not_extend_the_last_frame_at_disconnect() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut video = Video::default();
+        video.accept(FIRST, 0, true, false, &tx)?;
+        video.accept(NEXT, 4500, true, false, &tx)?;
+        video.accept(NEXT, 112_500, true, false, &tx)?;
+        video.finish(&tx)?;
+        let p = rx.try_recv().map_err(|_| Fault("missing"))?;
+        p.waiting.end(None, 0);
+        assert_eq!(p.movie.lengths, [4500, 108_000, 4500]);
+        assert_eq!(p.holds, [[9000, 112_500]]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_clock_reset_at_an_independent_picture_starts_a_fresh_decodable_run() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let (tx, mut rx) = mpsc::channel(3);
+        let mut video = Video::default();
+        let mut push = |time, data: &'static [u8]| {
+            video.process(
+                &Packet {
+                    stamp: Anchor {
+                        time,
+                        arrived: Instant::now(),
+                        sender: None,
+                    },
+                    data: data.into(),
+                    contiguous: true,
+                },
+                false,
+                &tx,
+            )
+        };
+        assert_eq!(push(90_000, FIRST)?, Step::Frame);
+        assert_eq!(push(94_500, NEXT)?, Step::Frame);
+        assert_eq!(push(0, FIRST)?, Step::Recovered);
+        assert_eq!(push(4500, NEXT)?, Step::Frame);
+        video.finish(&tx)?;
+        let mut kept = Vec::new();
+        while let Ok(p) = rx.try_recv() {
+            p.waiting.end(None, 0);
+            kept.push((p.interrupted, p.start, p.movie.frames.len()));
+        }
+        assert_eq!(kept, [(false, 90_000, 2), (true, 0, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_contiguous_delivery_after_a_clock_stall_preserves_the_dependent_frames_and_sound()
+    -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let (tx, mut rx) = mpsc::channel(3);
+        let mut video = Video::default();
+        let now = Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        for i in 0..100u8 {
+            video
+                .group
+                .audio
+                .packet(stamp(i64::from(i) * 960), &[0xf8, i])?;
+        }
+        let mut push = |time, data: &'static [u8]| {
+            video.process(
+                &Packet {
+                    stamp: stamp(time),
+                    data: data.into(),
+                    contiguous: true,
+                },
+                false,
+                &tx,
+            )
+        };
+        assert_eq!(push(0, FIRST)?, Step::Frame);
+        for at in [4500, 9000, 13_500, 121_500, 126_000, 130_500] {
+            assert_eq!(push(at, NEXT)?, Step::Frame);
+        }
+        assert_eq!(push(135_000, FIRST)?, Step::Frame);
+        let p = rx.try_recv().map_err(|_| Fault("missing"))?;
+        p.waiting.end(None, 0);
+        assert_eq!(p.movie.frames.len(), 7);
+        assert_eq!(
+            p.movie.lengths,
+            [4500, 4500, 4500, 108_000, 4500, 4500, 4500]
+        );
+        assert_eq!(p.source_audio, 72_000);
+        assert_eq!(p.holds, [[18_000, 121_500]]);
+        assert!(rx.is_empty());
         Ok(())
     }
 
@@ -1124,6 +1518,9 @@ mod tests {
             video.accept(NEXT, 144_000, true, false, &tx)?,
             Step::Waiting
         );
+        let prefix = rx.try_recv().map_err(|_| Fault("missing"))?;
+        prefix.waiting.end(None, 0);
+        assert_eq!(prefix.movie.lengths, [9000, 9000]);
         assert!(rx.is_empty());
         assert_eq!(video.accept(FIRST, 153_000, true, false, &tx)?, Step::Frame);
         assert_eq!(video.group.frames[0].time, 153_000);
@@ -1238,7 +1635,19 @@ mod tests {
                     poster: b"thumbnail".as_slice().into(),
                     depth: 8,
                 };
-                let checked = preview.archive(&group.movie)?;
+                let mut checked = preview.archive(&group.movie)?;
+                checked.timing = Some(crate::library::Timing {
+                    start_ms: 1000 + u64::try_from(n)? * 200,
+                    before_ms: if n == 0 { 325 } else { 0 },
+                    interrupted: n == 0,
+                    fill_ms: 0,
+                    silent: false,
+                    holds: if n == 1 {
+                        vec![[9000, 13500]]
+                    } else {
+                        Vec::new()
+                    },
+                });
                 parts.push(library.store(Target::Capture(id, session), &checked, &[])?);
             }
             merged = library.consolidate(&parts)?.ok_or(Fault("unmerged"))?.id;
@@ -1246,6 +1655,14 @@ mod tests {
         }
         {
             let library = Library::open(&root, true)?;
+            let row = library
+                .clips(0, 0, 9_000_000_000_000, i64::MAX, 1)?
+                .pop()
+                .ok_or(Fault("missing"))?;
+            let timing = row.timing.ok_or(Fault("missing"))?;
+            assert_eq!(timing.holds, [[27_000, 31_500]]);
+            assert_eq!(timing.before_ms, 325);
+            assert_eq!(timing.start_ms, 1000);
             let (_, movie) = library.confirmed(merged)?;
             assert_eq!(movie.duration(), 54_000);
             assert_eq!(movie.frames.len(), 6);

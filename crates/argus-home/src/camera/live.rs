@@ -11,6 +11,20 @@ pub(crate) struct Part {
     pub(crate) codec: String,
     pub(crate) bytes: Bytes,
     pub(crate) sound: bool,
+    published: std::time::Instant,
+    spacing: Option<Duration>,
+}
+
+impl Part {
+    pub(crate) fn pacing(&self, now: std::time::Instant) -> String {
+        let age = now.saturating_duration_since(self.published).as_millis();
+        if let Some(spacing) = self.spacing {
+            let spacing = spacing.as_millis();
+            format!("part-age;dur={age}, part-interval;dur={spacing}")
+        } else {
+            format!("part-age;dur={age}")
+        }
+    }
 }
 
 #[derive(Default)]
@@ -31,7 +45,10 @@ impl Queue {
         if self.closed {
             return;
         }
-        self.published = Some(std::time::Instant::now());
+        part.spacing = self
+            .published
+            .replace(part.published)
+            .and_then(|when| part.published.checked_duration_since(when));
         self.sequence += 1;
         part.sequence = self.sequence;
         self.bytes += part.bytes.len();
@@ -121,6 +138,13 @@ impl Feed {
     pub(super) fn coverage(&self) -> (super::audio::Coverage, u64, super::ring::VideoReport) {
         let queue = self.queue.borrow();
         (queue.audio, queue.ticks, queue.video)
+    }
+
+    pub(super) fn note_recovery(&self, video: super::ring::VideoReport) {
+        self.queue.send_if_modified(|q| {
+            q.video = video;
+            false
+        });
     }
 
     pub(super) fn note_end(&self, end: super::ring::Termination) {
@@ -356,7 +380,7 @@ impl Stream {
             .map(|(t, f)| {
                 u32::try_from(t.saturating_sub(f.time))
                     .ok()
-                    .filter(|d| (1..=90_000).contains(d))
+                    .filter(|d| (1..=900_000).contains(d))
                     .ok_or(Fault("timing"))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -382,6 +406,8 @@ impl Stream {
         self.decode.0 = self.decode.0.checked_add(length).ok_or(Fault("timing"))?;
         self.decode.1 = self.decode.1.checked_add(ticks).ok_or(Fault("timing"))?;
         let part = Part {
+            published: std::time::Instant::now(),
+            spacing: None,
             sequence: 0,
             end,
             independent,
@@ -692,7 +718,10 @@ mod tests {
     #[test]
     fn waiting_viewers_can_drain_before_a_break_without_replaying_it_on_join() -> Result<()> {
         let mut q = Queue::default();
-        let part = |byte, independent| Part {
+        let origin = std::time::Instant::now();
+        let part = |byte: u8, independent| Part {
+            published: origin + Duration::from_millis(u64::from(byte) * 200),
+            spacing: None,
             sequence: 0,
             end: 0,
             independent,
@@ -702,6 +731,18 @@ mod tests {
         };
         q.push(part(1, true));
         q.push(part(2, false));
+        assert_eq!(
+            q.next(0)
+                .ok_or(Fault("missing"))?
+                .pacing(origin + Duration::from_millis(401)),
+            "part-age;dur=201"
+        );
+        assert_eq!(
+            q.next(1)
+                .ok_or(Fault("missing"))?
+                .pacing(origin + Duration::from_millis(412)),
+            "part-age;dur=12, part-interval;dur=200"
+        );
         q.sequence += 1;
         assert_eq!(q.next(1).ok_or(Fault("missing"))?.bytes.as_ref(), [2]);
         assert!(q.next(0).is_none());
@@ -725,6 +766,8 @@ mod tests {
             .enumerate()
         {
             q.push(Part {
+                published: std::time::Instant::now(),
+                spacing: None,
                 sequence: 0,
                 end: 0,
                 independent: sync,
@@ -753,6 +796,8 @@ mod tests {
         let send = |flag| {
             feed.queue.send_modify(|q| {
                 q.push(Part {
+                    published: std::time::Instant::now(),
+                    spacing: None,
                     sequence: 0,
                     end: 0,
                     independent: flag,

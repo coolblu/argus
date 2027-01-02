@@ -60,6 +60,11 @@ def check_snapshot(doc, slot):
                     row = row.copy()
                     if "last_ring_end" in row:
                         end = row.pop("last_ring_end")
+                        if isinstance(end, dict) and "close_code" in end:
+                            end = end.copy()
+                            code = end.pop("close_code")
+                            if type(code) is not int or not 0 <= code < 64 or not str(end.get("category", "")).startswith("close_"):
+                                raise ValueError("end code")
                         fields(end, "category at_ms input_ms stream_ms since_ping_ms since_pong_ms same_session talk_negotiated")
                         if type(end["talk_negotiated"]) is not bool:
                             raise ValueError("audio direction")
@@ -80,7 +85,11 @@ def check_snapshot(doc, slot):
                             raise ValueError("stream timing")
                     peer = row.pop("ring_video")
                     gaps = "video_gap_ms key_wait_ms blocked_frames clock_reversals retries reconnections reconnect_ms"
+                    if "video_hold_ms" in row:
+                        gaps += " video_hold_ms missing_audio_ms"
                     required = "max_frame_packets max_assembly_ms frames breaks"
+                    if isinstance(peer, dict) and "audio_packets" in peer:
+                        required += " audio_packets audio_breaks audio_wait_ms"
                     optional = "packets nacks plis jitter_ms rtt_ms"
                     if isinstance(peer, dict) and "ice_rtt_ms" in peer:
                         optional += " ice_rtt_ms"

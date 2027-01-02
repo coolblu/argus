@@ -280,6 +280,7 @@ dialog .handoff { margin-top: 18px; }
 .error i { background: var(--danger); }
 .thumb, .screen { background: #101115; aspect-ratio: 16 / 9; position: relative; width: 100%; display: grid; place-items: center; overflow: hidden; }
 .thumb:focus-visible { outline-offset: -4px; }
+.thumb img[data-incoming] { opacity: 0; }
 .thumb.enter > span {
   position: absolute;
   display: inline-flex;
@@ -301,6 +302,9 @@ dialog .handoff { margin-top: 18px; }
 .cambody .door-actions .btn { flex: 0 0 auto; min-width: 42%; }
 .cambody .door-actions .link { gap: 7px; font-size: .92rem; }
 .cambody .door-actions .i { width: 18px; height: 18px; }
+.cambody .gaps, .save-delay { color: var(--alert); }
+.save-delay { display: flex; align-items: center; gap: 7px; font-size: .9rem; margin-top: 12px; }
+.save-delay .i { width: 18px; height: 18px; }
 .empty { background: var(--quiet); }
 .empty .device { width: 62%; }
 .thumb img, .screen img, video { display: block; width: 100%; height: 100%; position: absolute; object-fit: contain; }
@@ -867,4 +871,73 @@ dialog.viewer .dhead { flex: none; height: 64px; margin: 0; padding: 0 16px 0 24
   .recent-cards .i { width: 16px; }
   .recent-cards .thumb time { font-size: .7rem; bottom: 6px; right: 6px; }
   .viewer:has(.recent) #liveActions { padding-block: 20px; }
+}
+
+.recording-day {
+  grid-column: 1 / -1;
+  position: relative;
+  display: grid;
+  grid-template-columns: clamp(94px,24%,210px) minmax(0,1fr);
+  gap: clamp(12px,2vw,20px);
+  align-items: center;
+  padding: 12px;
+  text-align: left;
+}
+.recording-day .thumb { border-radius: 10px; }
+.recording-day .meta { padding: 3px 0; gap: 5px; }
+.recording-day .meta strong { min-width: 0; overflow-wrap: anywhere; }
+.recording-day .meta time { font-size: .825rem; }
+.day-note, .day-ends, .day-player .row { font-size: .84rem; color: var(--sub); }
+.day-note.incomplete, .coverage-note, #timelineStatus { color: var(--alert); }
+.day-player { font-variant-numeric: tabular-nums; }
+@media (min-width: 650px) {
+  dialog.wide:has(.day-player) { width: clamp(540px, calc((90dvh - 374px) * 16 / 9 + 56px), min(900px, 94vw)); }
+  dialog.wide:has(.day-player) .screen { margin-bottom: 14px; max-height: max(180px,90dvh - 374px); }
+}
+.day-player .row { justify-content: space-between; gap: 10px; }
+.day-player strong { color: var(--ink); font-size: 1rem; }
+.day-controls { display: flex; align-items: center; justify-content: space-between; gap: 2px; max-width: 325px; margin: 10px auto; }
+.day-controls button { min-height: 44px; min-width: 44px; display: grid; place-items: center; border-radius: 50%; }
+.day-controls .i { width: 23px; height: 23px; }
+#dayPlay { background: var(--ink); color: var(--surface); }
+#dayPlay .i { width: 20px; height: 20px; }
+@media (hover:hover) { .day-controls button:hover:not(#dayPlay) { background: var(--quiet); } }
+@media (prefers-reduced-motion:no-preference) {
+  .day-controls button { transition: transform .15s var(--ease), background-color .15s var(--ease); }
+  .day-controls button:active { transform: scale(.93); }
+}
+.time-rail { display: block; width: 100%; height: 7px; color: var(--accent); background: var(--edge); border-radius: 4px; margin-block: 6px; }
+.activity-mark { fill: var(--success); }
+.break-mark, .hold-mark { fill: var(--danger); }
+.session-mark { fill: var(--sub); }
+.day-scrub { position: relative; display: flex; align-items: center; min-height: 44px; }
+.scrub-rail { width: 100%; }
+.scrub-rail .time-rail { height: 12px; }
+.day-scrub input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: transparent; box-shadow: none; cursor: pointer; appearance: none; }
+.day-scrub input::-webkit-slider-thumb { appearance: none; border: 2px solid var(--surface); width: 12px; height: 28px; background: var(--ink); border-radius: 6px; box-shadow: 0 1px 5px #0003; }
+.day-scrub input::-moz-range-thumb { border: 2px solid var(--surface); width: 10px; height: 26px; background: var(--ink); border-radius: 6px; }
+.event-list { display: flex; gap: 8px; overflow-x: auto; padding-block: 8px; }
+.event-list button { display: flex; align-items: center; gap: 7px; white-space: nowrap; font-size: .86rem; min-height: 44px; border-radius: 12px; padding-inline: 12px; background: var(--quiet); }
+.event-list button::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
+.coverage-note, #timelineStatus:not(:empty) { font-size: .86rem; margin-block: 10px; }
+@media (max-width:520px) {
+  .recording-day { grid-template-columns: 30% minmax(0,1fr); padding: 10px; gap: 10px; }
+  .recording-day .meta strong { font-size: .98rem; }
+  .recording-day .meta time, .day-note { font-size: .77rem; }
+  .recording-day .play { width: 28px; height: 28px; }
+}
+
+#notice button { color: inherit; font-weight: 600; overflow-wrap: anywhere; }
+.alert-option i { display: flex; align-items: center; padding: 3px; width: 42px; height: 25px; border-radius: 40px; background: var(--sub); }
+.alert-option i::before { content: ""; width: 19px; height: 19px; border-radius: 50%; background: var(--surface); }
+.alert-option[aria-pressed=true] i { background: var(--success); }
+.alert-option[aria-pressed=true] i::before { transform: translateX(17px); }
+.alert-help, #alertStatus { font-size: .9rem; margin: 14px 0 0; line-height: 1.5; }
+#alertStatus:empty { display: none; }
+@media (prefers-reduced-motion:no-preference) {
+  .alert-option i::before { transition: transform .2s var(--ease); }
+}
+@media (max-width: 350px) {
+  .bar .wordmark { font-size: 1.21rem; gap: 6px; }
+  .bar .wordmark img { width: 27px; height: 27px; }
 }

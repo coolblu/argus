@@ -43,3 +43,21 @@ self.addEventListener("fetch", event => {
     offline
   ))
 })
+
+self.addEventListener("push", event => {
+  if (event.data?.text() !== "motion") return
+  const body = self.navigator.language.startsWith("vi") ? "Phát hiện chuyển động" : "Motion detected"
+  event.waitUntil(self.registration.showNotification("Argus", {
+    body, icon: "/app-192.png", tag: "argus-motion", renotify: true,
+  }))
+})
+
+self.addEventListener("notificationclick", event => {
+  event.notification.close()
+  event.waitUntil((async () => {
+    const target = new URL("/#recordings", self.location.origin).href
+    const open = await self.clients.matchAll({type:"window", includeUncontrolled:true})
+    const found = open.find(client => client.url === target)
+    return found ? found.focus() : self.clients.openWindow(target)
+  })())
+})

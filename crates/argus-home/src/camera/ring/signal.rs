@@ -90,10 +90,14 @@ struct Signals {
     pong: Option<Instant>,
     same_session: Option<bool>,
     ended: Option<&'static str>,
+    close_code: Option<u8>,
 }
 
 impl Signals {
     fn end(&mut self, category: &'static str) -> Fault {
+        if !category.starts_with("close_") {
+            self.close_code = None;
+        }
         self.ended = Some(category);
         observe::incident("ring_end", category, None);
         Fault("ring_ended")
@@ -108,6 +112,7 @@ impl Signals {
         let age = |t: Instant| observe::millis(t.elapsed());
         Some(super::Termination {
             category: self.ended?,
+            close_code: self.close_code,
             at_ms: crate::library::now(),
             input_ms: observe::millis(elapsed),
             stream_ms: observe::millis(stream),
@@ -258,6 +263,10 @@ impl Dialog {
             "ping" if self.session.is_some() => return Ok(Some(self.command("pong"))),
             "close" => {
                 let reason = &body["reason"];
+                self.signals.close_code = reason["code"]
+                    .as_u64()
+                    .filter(|v| *v < 64)
+                    .and_then(|v| u8::try_from(v).ok());
                 let category = match reason["code"].as_u64() {
                     Some(0) => "close_normal",
                     Some(5) => "close_auth_or_session",
@@ -310,13 +319,17 @@ pub(super) struct Call {
 }
 
 impl Call {
+    pub(super) async fn channel() -> Result<Channel> {
+        observe::start("ring_signal_tls").result(tls(HOST).await)
+    }
+
     pub(super) async fn open(
+        channel: Channel,
         camera: u64,
         ticket: Zeroizing<String>,
         sound: bool,
         duplex: bool,
     ) -> Result<Self> {
-        let channel = observe::start("ring_signal_tls").result(tls(HOST).await)?;
         let IpAddr::V4(ip) = channel
             .get_ref()
             .0
@@ -736,6 +749,7 @@ mod tests {
             ("close", json!(6), "close_timeout"),
             ("close", json!(5), "close_auth_or_session"),
             ("close", json!(0), "close_normal"),
+            ("close", json!(11), "close_other"),
             ("close", json!(111_222), "close_other"),
             ("close", json!(null), "close_unspecified"),
             ("error", json!(6), "provider_error"),
@@ -749,6 +763,12 @@ mod tests {
                 "missing category {label}"
             );
             assert_eq!(dialog.signals.ended, Some(label));
+            let numeric = if method == "close" {
+                code.as_u64().filter(|v| *v < 64)
+            } else {
+                None
+            };
+            assert_eq!(dialog.signals.close_code.map(u64::from), numeric);
             dialog.signals.ended = None;
         }
         Ok(())

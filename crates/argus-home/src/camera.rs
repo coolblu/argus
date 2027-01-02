@@ -191,7 +191,7 @@ fn retry_after(error: Fault, ring: bool, previous: u64, progress: u64) -> Option
     match error.0 {
         "stream" | "timeout" | "loss" => Some(retry_delay(previous, progress)),
         "ring_ended" | "ring_unavailable" if ring => Some(retry_delay(previous, progress)),
-        "slow" if ring => Some(retry_delay(previous, 0)),
+        "slow" | "busy" if ring => Some(retry_delay(previous, 0)),
         _ => None,
     }
 }
@@ -259,7 +259,14 @@ struct Pending {
     began: Instant,
     movie: Movie,
     source_audio: u64,
+    holds: Vec<[u64; 2]>,
     waiting: observe::Watch,
+}
+
+struct FrameIntervals {
+    lengths: Vec<u32>,
+    holds: Vec<[u64; 2]>,
+    trimmed: bool,
 }
 
 #[derive(Default)]
@@ -297,19 +304,14 @@ impl Group {
     }
 
     fn finish(&mut self, tx: &mpsc::Sender<Pending>, boundary: Option<i64>) -> Result<()> {
-        self.publish(tx, boundary, false).map(|_| ())
+        self.publish(tx, boundary, false, None).map(|_| ())
     }
 
-    fn publish(
+    fn intervals(
         &mut self,
-        tx: &mpsc::Sender<Pending>,
         boundary: Option<i64>,
         keep_ordered_prefix: bool,
-    ) -> Result<Option<i64>> {
-        self.release(tx, None)?;
-        if self.frames.is_empty() {
-            return Ok(None);
-        }
+    ) -> Result<FrameIntervals> {
         let mut times = self.frames.iter().map(|f| f.time).collect::<Vec<_>>();
         times.sort_unstable();
         if let Some(end) = boundary {
@@ -325,18 +327,31 @@ impl Group {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut sorted = lengths.clone();
-        let mid = sorted.len() / 2;
+        let mid = if keep_ordered_prefix {
+            sorted.len().saturating_sub(1) / 2
+        } else {
+            sorted.len() / 2
+        };
         let typical = if sorted.is_empty() {
             self.hint
                 .and_then(|d| u32::try_from(d).ok())
                 .filter(|&d| d > 0)
                 .ok_or(Fault("timing"))?
         } else {
-            *sorted.select_nth_unstable(mid).1
+            let nominal = *sorted.select_nth_unstable(mid).1;
+            if keep_ordered_prefix && nominal > 90_000 {
+                self.hint
+                    .and_then(|d| u32::try_from(d).ok())
+                    .filter(|v| (1..=90_000).contains(v))
+                    .unwrap_or(1)
+            } else {
+                nominal
+            }
         };
-        let gap = lengths
-            .iter()
-            .position(|&d| d > 90_000 || d > typical.saturating_mul(4));
+        let gap = lengths.iter().enumerate().position(|(index, &d)| {
+            let dependent = keep_ordered_prefix && index + 1 < self.frames.len();
+            d > 900_000 || (!dependent && (d > 90_000 || d > typical.saturating_mul(4)))
+        });
         if let Some(index) = gap {
             if !keep_ordered_prefix
                 || typical > 90_000
@@ -353,15 +368,65 @@ impl Group {
         if boundary.is_none() || gap.is_some() {
             lengths.push(typical);
         }
+        let mut holds = Vec::new();
+        if keep_ordered_prefix {
+            let mut at = 0u64;
+            for &duration in &lengths {
+                let next = at + u64::from(duration);
+                if duration > 90_000 || duration > typical.saturating_mul(4) {
+                    holds.push([at + u64::from(typical), next]);
+                }
+                at = next;
+            }
+        }
         self.hint = Some(i64::from(typical));
+        Ok(FrameIntervals {
+            lengths,
+            holds,
+            trimmed: gap.is_some(),
+        })
+    }
+
+    fn publish(
+        &mut self,
+        tx: &mpsc::Sender<Pending>,
+        boundary: Option<i64>,
+        keep_ordered_prefix: bool,
+        audio_until: Option<i64>,
+    ) -> Result<Option<i64>> {
+        self.release(tx, None)?;
+        if self.frames.is_empty() {
+            return Ok(None);
+        }
+        let FrameIntervals {
+            mut lengths,
+            mut holds,
+            trimmed,
+        } = self.intervals(boundary, keep_ordered_prefix)?;
         let start = self.frames[0].time;
+        let mut live_end = None;
+        let sound_limit = if trimmed { boundary } else { audio_until };
+        if let Some(limit) = sound_limit {
+            let ticks = lengths.iter().map(|&n| u64::from(n)).sum::<u64>();
+            let end = start.checked_add_unsigned(ticks).ok_or(Fault("timing"))?;
+            let last = lengths.last_mut().ok_or(Fault("timing"))?;
+            let extra = self
+                .audio
+                .available_after(end, limit.min(end.saturating_add(360_000)))
+                .min(900_000u32.saturating_sub(*last));
+            if extra > 0 {
+                *last += extra;
+                holds.push([ticks, ticks + u64::from(extra)]);
+            }
+            live_end = Some(end);
+        }
         let movie = Movie::new(
             self.format.take().ok_or(STREAM)?,
             std::mem::take(&mut self.frames),
             90_000,
             lengths,
         )?;
-        let cutoff = if gap.is_some() {
+        let cutoff = if trimmed {
             Some(
                 start
                     .checked_add(i64::try_from(movie.duration())?)
@@ -378,10 +443,11 @@ impl Group {
             began: self.began.take().ok_or(INTERRUPTED)?,
             movie,
             source_audio: 0,
+            holds,
             waiting: observe::start("archive_audio"),
         };
         if keep_ordered_prefix
-            && gap.is_none()
+            && !trimmed
             && let Some(end) = boundary
             && self.audio.awaiting_packet(end)
         {
@@ -394,11 +460,11 @@ impl Group {
             self.attach_sound(&mut part)?;
             self.send(tx, part)?;
         }
-        if gap.is_some() {
+        if trimmed {
             self.audio.discontinuity();
             self.interrupted = true;
         }
-        Ok(cutoff)
+        Ok(live_end.or(cutoff))
     }
 
     fn attach_sound(&mut self, part: &mut Pending) -> Result<()> {
@@ -586,6 +652,8 @@ pub(super) struct State {
     recorded: u64,
     recorded_audio_ticks: u64,
     recorded_fill_ticks: u64,
+    recorded_hold_ticks: u64,
+    recorded_no_audio_ticks: u64,
     last_motion_ms: Option<u64>,
     last: Option<i64>,
     error: Option<&'static str>,
@@ -594,7 +662,7 @@ pub(super) struct State {
     live: bool,
     #[serde(skip)]
     audio_bytes: u64,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     last_group_ms: Option<u64>,
     #[serde(skip)]
     frames: u64,
@@ -607,6 +675,22 @@ pub(super) struct State {
 }
 
 impl State {
+    fn archive(&mut self, clip: &library::Clip, movie: &Movie, source_audio: u64) {
+        self.recorded += movie.duration();
+        if let Some(timing) = &clip.timing {
+            self.recorded_hold_ticks += timing.holds.iter().map(|[a, b]| b - a).sum::<u64>();
+            if timing.silent {
+                self.recorded_no_audio_ticks += movie.duration();
+            }
+            self.interruptions += usize::from(!timing.holds.is_empty());
+        }
+        let sound = movie.sound.as_ref().map_or(0, |s| u64::from(s.ticks()));
+        self.recorded_audio_ticks += source_audio;
+        self.recorded_fill_ticks += sound.saturating_sub(source_audio);
+        self.last = Some(clip.id);
+        self.saved += 1;
+    }
+
     fn progress(
         &mut self,
         movie: &Movie,
@@ -651,6 +735,29 @@ impl Continuity {
     fn retry(&mut self) {
         self.retries += 1;
         self.video_end = None;
+    }
+
+    fn boundary(&self, start: i64, arrived: Instant, lost: bool) -> library::Timing {
+        let (before_ms, interrupted) = match (self.video_end, self.arrival_end) {
+            (Some(end), _) => (start.abs_diff(end).div_ceil(90), start != end || lost),
+            (_, Some(end)) => (
+                observe::millis(arrived.saturating_duration_since(end)),
+                true,
+            ),
+            _ => (0, lost),
+        };
+        library::Timing {
+            start_ms: library::now().saturating_sub(observe::millis(arrived.elapsed())),
+            before_ms: if self.video_end.is_some_and(|end| start < end) {
+                0
+            } else {
+                before_ms
+            },
+            interrupted,
+            fill_ms: 0,
+            holds: Vec::new(),
+            silent: false,
+        }
     }
 
     fn group(&mut self, start: i64, ticks: u64, arrived: Instant, blocked: Option<Blocked>) {
@@ -879,6 +986,8 @@ impl Jobs {
                 if let Some(feed) = &job.feed {
                     let continuity = &job.continuity;
                     row["video_gap_ms"] = (continuity.gap_ticks / 90).into();
+                    row["video_hold_ms"]=(s.recorded_hold_ticks/90).into();
+                    row["missing_audio_ms"]=(s.recorded_no_audio_ticks/90).into();
                     row["key_wait_ms"] = (continuity.key_wait_ticks / 90).into();
                     row["blocked_frames"] = continuity.blocked_frames.into();
                     row["clock_reversals"] = continuity.clock_reversals.into();
@@ -1173,99 +1282,118 @@ impl Service {
         stop: watch::Receiver<bool>,
         mut previous: Vec<library::Clip>,
     ) -> Result<(Result<()>, Vec<library::Clip>)> {
-        let (tx, mut rx) = mpsc::channel(3);
+        let (tx, rx) = mpsc::channel(3);
         let feed = self.jobs.guard()?.get(&id).ok_or(INTERRUPTED)?.feed.clone();
         let read = |ready| {
             let purpose = Purpose::Capture { ready, feed };
             Box::pin(receive(self, raw, limit, stop, tx, purpose))
         };
-        let store = async {
-            let mut detector = crate::motion::Detector::default();
-            let mut parts = Vec::new();
-            let mut profile = None;
-            let (mut size, mut ticks) = (0, 0);
-            while let Some(Pending {
-                start,
-                blocked,
-                interrupted,
-                movie,
-                source_audio,
-                waiting,
-                began: started,
-            }) = rx.recv().await
-            {
-                waiting.end(None, 0);
-                let queued = rx.len() + 1;
-                let len = movie.frames.iter().map(|f| f.data.len()).sum::<usize>();
-                let audio_bytes = movie
-                    .sound
-                    .as_ref()
-                    .map_or(0, crate::media::sound::Sound::bytes);
-                let audio = audio_bytes > 0;
-                if interrupted
-                    || size + len + audio_bytes > 64 * 1024 * 1024
-                    || ticks + movie.duration() > 120 * 90000
-                    || parts.len() >= 300
-                    || profile.as_ref().is_some_and(|(format, has_sound)| {
-                        *format != movie.format || *has_sound != audio
-                    })
-                {
-                    self.finish_clip(id, &mut parts).await?;
-                    profile = None;
-                    size = 0;
-                    ticks = 0;
-                }
-                profile.get_or_insert_with(|| (movie.format.clone(), audio));
-                size += len + audio_bytes;
-                ticks += movie.duration();
-                let began = std::time::Instant::now();
-                let preview = self.examine(&movie, true).await?;
-                let verify_us = began.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
-                let (motion, last_motion) = detector.group(
-                    &movie,
-                    &preview.samples,
-                    start,
-                    started,
-                    interrupted || blocked.is_some(),
-                );
-                let packet = Bytes::from(observe::start("live_pack").result(movie.stream())?);
-                let codec = movie.codecs();
-                let stored = if let Some(target) = self.jobs.capture_target(id, started)? {
-                    let mut checked = preview.archive(&movie)?;
-                    checked.motion = motion;
-                    Some(self.publish(target, checked).await?)
-                } else {
-                    None
-                };
-                let mut jobs = self.jobs.guard()?;
-                let job = jobs.get_mut(&id).ok_or(INTERRUPTED)?;
-                if job.state.live {
-                    job.continuity
-                        .group(start, movie.duration(), started, blocked);
-                }
-                job.state
-                    .progress(&movie, len, audio_bytes, verify_us, queued, last_motion);
-                job.state.interruptions += usize::from(interrupted);
-                if let Some(clip) = stored {
-                    job.state.recorded += movie.duration();
-                    let sound = movie.sound.as_ref().map_or(0, |s| u64::from(s.ticks()));
-                    job.state.recorded_audio_ticks += source_audio;
-                    job.state.recorded_fill_ticks += sound.saturating_sub(source_audio);
-                    job.state.last = Some(clip.id);
-                    job.state.saved += 1;
-                    parts.push(clip);
-                }
-                job.state.error = None;
-                job.recent = Some(Segment {
-                    id: job.state.groups,
-                    codec,
-                    bytes: packet,
-                    poster: preview.poster,
-                });
-            }
-            Ok(parts)
-        };
+        let store = self.save_groups(id, raw, rx);
         run_attempt(read, self.finish_clip(id, &mut previous), store).await
+    }
+
+    async fn save_groups(
+        self: &Arc<Self>,
+        id: i64,
+        raw: &str,
+        mut rx: mpsc::Receiver<Pending>,
+    ) -> Result<Vec<library::Clip>> {
+        let mut detector = crate::motion::Detector::default();
+        let mut parts = Vec::new();
+        let mut profile = None;
+        let (mut size, mut ticks) = (0, 0);
+        while let Some(part) = rx.recv().await {
+            let start = part.start;
+            let started = part.began;
+            let movie = part.movie;
+            let interrupted = part.interrupted;
+            part.waiting.end(None, 0);
+            let queued = rx.len() + 1;
+            let len = movie.frames.iter().map(|f| f.data.len()).sum::<usize>();
+            let audio_bytes = movie
+                .sound
+                .as_ref()
+                .map_or(0, crate::media::sound::Sound::bytes);
+            let audio = audio_bytes > 0;
+            let mut timing = self
+                .jobs
+                .guard()?
+                .get(&id)
+                .ok_or(INTERRUPTED)?
+                .continuity
+                .boundary(start, started, interrupted || part.blocked.is_some());
+            if !part.holds.is_empty() {
+                observe::incident("ring_peer", "clock_hold", Some(id));
+            }
+            if timing.interrupted
+                || size + len + audio_bytes > 64 * 1024 * 1024
+                || ticks + movie.duration() > 120 * 90000
+                || parts.len() >= 300
+                || profile.as_ref().is_some_and(|(format, has_sound)| {
+                    *format != movie.format || *has_sound != audio
+                })
+            {
+                self.finish_clip(id, &mut parts).await?;
+                profile = None;
+                size = 0;
+                ticks = 0;
+            }
+            profile.get_or_insert_with(|| (movie.format.clone(), audio));
+            size += len + audio_bytes;
+            ticks += movie.duration();
+            let began = std::time::Instant::now();
+            let preview = self.examine(&movie, true).await?;
+            let verify_us = began.elapsed().as_micros().try_into().unwrap_or(u64::MAX);
+            let (motion, last_motion) = detector.group(
+                &movie,
+                &preview.samples,
+                start,
+                started,
+                interrupted || part.blocked.is_some(),
+                &part.holds,
+            );
+            let packet = Bytes::from(observe::start("live_pack").result(movie.stream())?);
+            let codec = movie.codecs();
+            let stored = if let Some(target) = self.jobs.capture_target(id, started)? {
+                let mut checked = preview.archive(&movie)?;
+                checked.motion = motion;
+                timing.fill_ms = movie.sound.as_ref().map_or(0, |s| {
+                    u64::from(s.ticks())
+                        .saturating_sub(part.source_audio)
+                        .div_ceil(48)
+                });
+                timing.holds = part.holds;
+                timing.silent = raw.starts_with("ring:") && !audio;
+                checked.timing = Some(timing);
+                Some(self.publish(target, checked).await?)
+            } else {
+                None
+            };
+            let mut jobs = self.jobs.guard()?;
+            let job = jobs.get_mut(&id).ok_or(INTERRUPTED)?;
+            if job.state.live {
+                job.continuity
+                    .group(start, movie.duration(), started, part.blocked);
+            }
+            job.state
+                .progress(&movie, len, audio_bytes, verify_us, queued, last_motion);
+            job.state.interruptions += usize::from(interrupted);
+            if let Some(clip) = stored {
+                job.state.archive(&clip, &movie, part.source_audio);
+                if last_motion.is_some() {
+                    self.alerts.motion(id);
+                }
+                parts.push(clip);
+            }
+            job.state.error = None;
+            job.recent = Some(Segment {
+                id: job.state.groups,
+                codec,
+                bytes: packet,
+                poster: preview.poster,
+            });
+        }
+        Ok(parts)
     }
 
     pub(super) fn stop(&self, id: i64, expected: i64, viewer: Option<u64>) -> Result<()> {
@@ -1339,6 +1467,21 @@ mod tests {
             feed: Some(live::Feed::default()),
             continuity: Continuity::default(),
             save_from: None,
+        }
+    }
+
+    #[test]
+    fn a_busy_ring_account_defers_recording_but_a_revoked_one_stops() {
+        assert_eq!(retry_after(Fault("busy"), true, 0, 90_000 * 90), Some(2));
+        assert_eq!(retry_after(Fault("busy"), true, 2, 0), Some(4));
+        for reason in [
+            "ring_expired",
+            "ring_blocked",
+            "ring_owner",
+            "storage",
+            "capacity",
+        ] {
+            assert_eq!(retry_after(Fault(reason), true, 0, 0), None);
         }
     }
 
@@ -1430,11 +1573,18 @@ mod tests {
         let capture = &mut job.continuity;
         capture.group(90_000, 18_000, now, None);
         capture.group(108_000, 9_000, now + Duration::from_millis(400), None);
+        let missed = capture.boundary(130_500, now + Duration::from_millis(520), false);
+        assert_eq!(missed.before_ms, 150);
+        assert!(missed.interrupted);
+        assert!(!capture.boundary(117_000, now, false).interrupted);
+        assert!(capture.boundary(116_000, now, false).interrupted);
+        assert_eq!(capture.boundary(116_000, now, false).before_ms, 0);
         capture.group(130_500, 4500, now + Duration::from_millis(520), None);
         capture.group(100, 9000, now + Duration::from_millis(700), None);
         let feed = job.feed.as_ref().ok_or(STREAM)?;
         feed.note_end(ring::Termination {
             category: "close_timeout",
+            close_code: Some(6),
             at_ms: 812_000,
             input_ms: 700_000,
             stream_ms: 700_000,
@@ -1446,6 +1596,9 @@ mod tests {
         feed.interrupt();
         capture.retry();
         capture.retry();
+        let reopened = capture.boundary(900_000_000, now + Duration::from_millis(2450), false);
+        assert_eq!(reopened.before_ms, 1650);
+        assert!(reopened.interrupted);
         capture.group(900_000_000, 9000, now + Duration::from_millis(2450), None);
         capture.group(900_009_000, 9000, now + Duration::from_millis(2700), None);
         jobs.guard()?.insert(7, job);
@@ -1455,7 +1608,7 @@ mod tests {
         assert_eq!(row["reconnect_ms"], 1650);
         assert_eq!(
             row["last_ring_end"],
-            serde_json::json!({"category":"close_timeout","at_ms":812_000,"input_ms":700_000,"stream_ms":700_000,
+            serde_json::json!({"category":"close_timeout","close_code":6,"at_ms":812_000,"input_ms":700_000,"stream_ms":700_000,
                 "since_ping_ms":540, "since_pong_ms":null,"same_session":null,"talk_negotiated":true})
         );
         assert_eq!(row["clock_reversals"], 1);

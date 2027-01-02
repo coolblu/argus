@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS clips (
     location TEXT NOT NULL DEFAULT '',
     hash BLOB NOT NULL,
     poster_hash BLOB NOT NULL,
-    motion TEXT
+    motion TEXT,
+    timing TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS camera_history ON clips(camera,id);
 CREATE UNIQUE INDEX IF NOT EXISTS unique_upload ON clips(camera,hash) WHERE origin='upload';
@@ -75,3 +76,14 @@ WHEN OLD.camera IS NOT NULL AND NEW.camera IS NULL AND OLD.revision=NEW.revision
 BEGIN
     UPDATE devices SET revision=revision+1 WHERE id=NEW.id;
 END;
+CREATE TABLE IF NOT EXISTS alert_identity (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    material TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS alert_devices (
+    endpoint TEXT PRIMARY KEY,
+    record TEXT NOT NULL,
+    peer TEXT NOT NULL,
+    member TEXT NOT NULL,
+    renewed INTEGER NOT NULL
+) STRICT;

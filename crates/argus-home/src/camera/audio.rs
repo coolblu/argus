@@ -39,6 +39,7 @@ pub(super) struct Audio {
     played_until: Option<i64>,
     last_mapping: Option<(i64, i64)>,
     video: Option<Anchor>,
+    video_origin_fixed: bool,
     clock: Option<Anchor>,
     first: Option<(i64, i64)>,
     written: i64,
@@ -64,7 +65,7 @@ fn delta(a: Instant, b: Instant) -> i64 {
 impl Audio {
     pub(super) fn video(&mut self, stamp: Anchor) {
         let origin = self.video.get_or_insert(stamp);
-        if self.first.is_none()
+        if !self.video_origin_fixed
             && let Some(packet) = self.queue.back()
             && stamp.time > origin.time
             && stamp.arrived > origin.arrived
@@ -160,7 +161,14 @@ impl Audio {
         )
     }
 
+    pub(super) fn reset_video(&mut self) {
+        self.discontinuity();
+        self.video = None;
+        self.video_origin_fixed = false;
+    }
+
     pub(super) fn discontinuity(&mut self) {
+        self.played_until = None;
         self.last_mapping = None;
         self.first = None;
         self.written = 0;
@@ -174,6 +182,29 @@ impl Audio {
         let half = self.queue.back().map_or(0, |p| i64::from(p.ticks / 2));
         let missing = target.saturating_sub(through);
         missing > half && missing.unsigned_abs() <= MAX_WAIT_MS * 48
+    }
+
+    pub(super) fn has_clock(&self) -> bool {
+        self.clock.is_some() && self.video.is_some()
+    }
+
+    pub(super) fn available_after(&self, time: i64, limit: i64) -> u32 {
+        let Some(start) = self
+            .first
+            .map(|(first, origin)| origin.saturating_add(at_rate(time.saturating_sub(first))))
+            .or_else(|| self.position(time))
+        else {
+            return 0;
+        };
+        let end = start.saturating_add(at_rate(limit.saturating_sub(time)));
+        let Some(last) = self.queue.iter().rev().find(|p| {
+            let center = p.at.saturating_add(i64::from(p.ticks / 2));
+            (start..end).contains(&center)
+        }) else {
+            return 0;
+        };
+        let through = last.at.saturating_add(i64::from(last.ticks)).min(end);
+        u32::try_from(through.saturating_sub(start).saturating_mul(15) / 8).unwrap_or_default()
     }
 
     pub(super) fn covers(&self, time: i64) -> bool {
@@ -249,6 +280,7 @@ impl Audio {
         {
             silence(&mut audio, audio_end.saturating_sub(cursor))?;
         }
+        self.video_origin_fixed = true;
         self.written += i64::from(audio.ticks());
         Ok(Some(audio))
     }
@@ -279,6 +311,68 @@ fn silence(sound: &mut Sound, gap: i64) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_recovery_keeps_the_established_sound_origin_until_the_video_clock_resets() -> Result<()>
+    {
+        let now = Instant::now();
+        for delay in [0, 251, 750, 1405, 1999] {
+            let stamp = |time, ms| Anchor {
+                time,
+                arrived: now + Duration::from_millis(ms),
+                sender: None,
+            };
+            let mut audio = Audio::default();
+            audio.video(stamp(0, delay));
+            for n in 0..=200_u8 {
+                audio.packet(
+                    stamp(i64::from(n) * 960, delay.max(u64::from(n) * 20)),
+                    &[0xf8, n],
+                )?;
+                if n == 99 {
+                    let start = audio.take(0, 180_000)?.ok_or(Fault("audio"))?;
+                    assert_eq!(start.ticks(), 96_000);
+                    audio.discontinuity();
+                }
+                if n == 100 {
+                    audio.video(stamp(180_000, 2_000));
+                }
+            }
+            let recovered = audio.take(180_000, 180_000)?.ok_or(Fault("audio"))?;
+            assert_eq!(recovered.ticks(), 96_000);
+            assert_eq!(
+                recovered.packets.iter().map(|p| p[1]).collect::<Vec<_>>(),
+                (100..200).collect::<Vec<u8>>(),
+                "delay={delay}"
+            );
+            assert_eq!(audio.coverage.used, 192_000);
+            audio.reset_video();
+            audio.video(stamp(0, delay + 5_405));
+            audio.video(stamp(180_000, delay + 6_000));
+            let aligned = audio.take(0, 1_800)?.ok_or(Fault("audio"))?;
+            assert_eq!(aligned.packets[0].as_ref(), &[0xf8, 200]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_timeline_does_not_count_late_sound_from_the_old_cursor() -> Result<()> {
+        let now = Instant::now();
+        let stamp = |time| Anchor {
+            time,
+            arrived: now,
+            sender: None,
+        };
+        let mut audio = Audio::default();
+        audio.video(stamp(0));
+        audio.packet(stamp(0), &[0xf8, 1])?;
+        assert!(audio.take(0, 18_000)?.is_some());
+        audio.discontinuity();
+        audio.packet(stamp(960), &[0xf8, 2])?;
+        assert_eq!(audio.coverage.late, 0);
+        assert_eq!(audio.coverage.gap, 0);
+        Ok(())
+    }
 
     #[test]
     fn independent_rtp_clocks_keep_gaps_and_discard_pre_roll() -> Result<()> {

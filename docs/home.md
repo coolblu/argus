@@ -176,8 +176,10 @@ download it. Check permissions and inform people who may be recorded.
   When a large video frame arrives late, Argus can send earlier complete
   frames with their sound first. Existing viewers can finish the valid
   part before a break. New viewers wait for fresh, decodable video.
-  After missing video, the player resumes at a complete key frame. A
-  recording keeps verified footage on each side as separate clips.
+  When a direct Ring stream changes H.264 quality, compatible browsers
+  keep playing queued video and sound during the switch. Older players
+  may need to reload. After missing video, playback resumes at a complete
+  key frame. The timeline marks the break between the saved portions.
   It tries short fragments first. If the browser cannot play
   them, it tries complete groups with more delay, then still pictures.
   Pictures marked **Last image** can be old. A live preview is not proof
@@ -228,17 +230,26 @@ does not end the recording.
   must be available, and Ring needs a saved connection to resume.
   Allow two minutes between successful sessions on Ring bridges and
   non-continuous eufy feeds.
-- **Motion** marks local visual changes on direct Ring and RTSP video.
-  A badge on the camera or viewer indicates recent activity. Open a marked
-  recording and tap a time to play from that point. Times are relative to
-  the clip. Argus groups activity within one second. It checks video after
-  each group has been verified, so the marker may trail Live View.
-  No additional camera session is opened. This works while Argus is
-  receiving video. It does not start a recording, identify people or send
-  push notifications. No marker during a gap means activity is unknown.
-  Lighting, shadows and weather can cause false detections, and brief or
-  distant movement may be missed. Imported clips and older recordings
-  have no markers.
+- **Recordings** groups camera footage by local date saved. Open a day to
+  scrub across files, jump ten seconds or choose a motion time. Use
+  **Current file** for individual file actions. Imports stay separate.
+  The timeline marks measured gaps, held pictures and separate sessions.
+  A direct Ring camera shows **Saving delayed** if no new group has
+  been saved for over six seconds during active recording. **Review gaps**
+  opens the camera's recordings after a reported interruption.
+  File times for older recordings are estimates. Missing timing information
+  cannot establish continuous coverage.
+- **Motion** marks changes in verified Ring and RTSP pictures. A marker
+  can trail Live View by a group. The detector combines nearby changes
+  across consecutive pictures and groups activity within one second.
+  It opens no extra camera connection. Lighting and weather can cause
+  false detections. Brief or distant movement can be missed. Activity
+  during a video gap is unknown. There is no person recognition.
+- Use the bell to choose in-app notices or opt in to background alerts
+  on this browser. On iPhone, add Argus to your Home Screen, open it there
+  and allow notifications when prompted. Alerts require a running
+  recording. They never start one. Each member manages their own devices.
+  A notification opens Recordings and requires access to Argus.
 - For **Until stopped**, Argus starts a replacement Ring call after nine
   minutes. It checks the overlapping video and, when present, audio against
   the current stream before switching. Only one call supplies the recording
@@ -264,7 +275,12 @@ does not end the recording.
   import slot and bounded queues. A slow reader or a transport gap is
   reported. Complete verified groups can survive a disconnect. Compatible
   groups are combined without crossing a known interruption. Missing video
-  remains unknown.
+  remains unknown. Short groups are written promptly for recovery, then
+  joined into files of up to two minutes within the payload and format
+  limits. The recording timeline spans those files. During Ring video
+  loss or a jump to a later keyframe, the recorder can keep up to four
+  seconds of available sound. It marks the held picture and excludes it from
+  motion detection. A playing file can still contain a video or audio gap.
 - Local streams use a single H.264 or HEVC video track with a 90 kHz
   RTP clock over RTSP/TCP. Direct Ring uses WebRTC. Imports accept supported,
   unencrypted, self-contained MP4, M4V and MOV files. Limit each to
@@ -346,8 +362,32 @@ capture and playback checks. Neither has an `FFmpeg` fallback. See
 The home service runs a separate, resource-limited native reader via
 `/usr/bin/prlimit`. For camera groups, Home requests a 48 by 27 brightness
 grid for each decoded frame from the same reader. The samples stay in
-memory. Home adds a nullable motion column to the clip catalog and stores
-only detected intervals, in 90 kHz ticks. The video and audio are unchanged.
+memory. The catalog stores detected intervals and timing metadata, including
+held-picture ranges in 90 kHz ticks. Camera media is remuxed without
+re-encoding. Where possible the recorder uses marked silence to preserve
+sound timing.
+
+### Background alerts
+
+Production Home creates a private Web Push identity on the first setup
+request. Treat the catalog and backups as private. Device registrations
+include the subscription, the Tailscale member and the peer address.
+Access is checked again before delivery. The recorder sends an encrypted
+generic motion message through the browser's Apple, Google or Mozilla
+push service. It excludes footage, camera names and home addresses.
+The provider can observe delivery timing and network addresses. No
+inbound public port, relay account or Argus cloud service is required.
+The laboratory server cannot register or send notifications.
+
+There is room for 32 registrations. Open Argus on each opted-in device at
+least once every 30 days to renew. On a shared browser, only the registered
+member can renew. If someone else explicitly turns on alerts in that
+browser, the registration moves to them. Each browser profile has a
+single subscription. Disable alerts on that device to remove it. Browser settings and device power policies can delay or suppress
+delivery. Updates are limited to once per camera per 20 seconds. An
+unavailable provider or a full notification queue can drop a notice
+while recording continues.
+
 Production authorization uses
 `/usr/bin/tailscale whois --json`. The private library belongs to one
 existing Linux account. Anyone controlling that account, the system

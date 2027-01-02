@@ -446,13 +446,12 @@ test("Ring opens a muted, session-bound viewer and closes only this phone's view
   assert.deepEqual(errors,[])
 })
 
-async function cameraSample(page,t) {
-  const codec = "avc1.42E01E,opus"
-  const sample = await page.evaluate(async codec => {
+async function cameraSample(page,t,side=64,codec="avc1.42E01E,opus") {
+  const sample = await page.evaluate(async ({codec,side}) => {
     const mimeType = `video/mp4;codecs="${codec}"`
     if (!window.MediaRecorder?.isTypeSupported(mimeType) || !window.MediaSource?.isTypeSupported(mimeType)) return null
     const canvas = document.createElement("canvas")
-    canvas.width = canvas.height = 64
+    canvas.width = canvas.height = side
     const pen = canvas.getContext("2d")
     const stream = canvas.captureStream(15)
     const audio = new AudioContext({sampleRate:48000})
@@ -474,7 +473,7 @@ async function cameraSample(page,t) {
       recorder.start()
       for (let i = 0; i < 14; i++) {
         pen.fillStyle = i%2 ? "blue" : "gray"
-        pen.fillRect(0,0,64,64)
+        pen.fillRect(0,0,side,side)
         await new Promise(done => setTimeout(done,67))
       }
       recorder.stop()
@@ -483,7 +482,7 @@ async function cameraSample(page,t) {
       for (const track of stream.getTracks()) track.stop()
       await audio.close()
     }
-  }, codec)
+  }, {codec,side})
   if (!sample) {
     t.skip("This Chromium needs MP4 recording and H.264/Opus playback")
     return
@@ -685,6 +684,146 @@ test("Live View keeps one player during an audio gap and a missing video segment
   assert.deepEqual(errors,[])
 })
 
+test("A live H.264 quality change drains queued video and falls back if the browser cannot switch", async t => {
+  const errors = []
+  const page = await open(errors, () => {
+    window.loads = 0
+    document.addEventListener("loadstart",e=>{if(e.target.id==="live") window.loads++},true)
+  })
+  if (!await page.evaluate(()=>typeof window.SourceBuffer?.prototype.changeType === "function")) {
+    t.skip("This browser needs SourceBuffer.changeType for in-place changes")
+    return
+  }
+  const small = await cameraSample(page,t)
+  const large = await cameraSample(page,t,128,"avc1.42E01F,opus")
+  if (!small || !large) return
+  const camera = {id:2,name:"Gate",brand:"ring",method:"ringLive",count:0}
+  const job = {session:8,phase:"recording",watch:false,seconds:0,live:true,groups:10,saved:1}
+  let allow=1,viewer
+  await page.route(origin+"/api/home",r=>r.fulfill({json:{
+    cameras:[camera],jobs:{2:job},storage:{state:"ready",available:5e9,limit:1e10},destination:{choices:1},now:Date.now(),
+  }}))
+  await page.route(origin+"/api/cameras/2/**",r=>{
+    const req = r.request()
+    const action = new URL(req.url()).pathname.split("/").at(-1)
+    const data = req.postDataJSON()
+    if (action==="start" && data.watch) {
+      viewer=data.viewer
+      return r.fulfill({json:job})
+    }
+    if (data.session!==8 || data.viewer!==viewer) errors.push("Wrong viewer")
+    if (action==="stop") return r.fulfill({status:202})
+    if (action!=="view" || data.output) {
+      errors.push("Unexpected fallback")
+      return r.fulfill({status:409})
+    }
+    if (data.after>=allow) return r.fulfill({status:204})
+    const {body,codec} = data.after===1 ? large : small
+    return r.fulfill({body,contentType:"video/mp4",headers:{
+      "x-part":String(data.after+1),"x-codec":codec,"x-sync":"1","x-audio":"1",
+    }})
+  })
+  await page.reload()
+  await page.locator(".camera .thumb").tap()
+  const video=page.locator("#live")
+  await page.waitForFunction(()=>document.querySelector("#live")?.currentTime>.56)
+  const before=await video.evaluate(v=>({src:v.src,end:v.buffered.end(v.buffered.length-1)}))
+  allow=2
+  await page.waitForFunction(()=>document.querySelector("#live")?.videoWidth===128)
+  const after=await video.evaluate(v=>({same:v.currentTime>.75,src:v.src,end:v.buffered.end(v.buffered.length-1),loads:window.loads}))
+  assert.equal(after.loads,1,"Switching quality discarded the previous media source")
+  assert.equal(after.src,before.src)
+  assert(after.same && after.end>before.end+.5)
+  await page.evaluate(()=>{SourceBuffer.prototype.changeType=()=>{throw new DOMException("Unsupported","NotSupportedError")}})
+  allow=3
+  await page.waitForFunction(()=>document.querySelector("#live")?.videoWidth===64 && window.loads===2)
+  assert(await video.evaluate(v=>v.muted && !v.error))
+  const leave = page.waitForRequest(origin + "/api/cameras/2/stop")
+  await page.locator("#leave").tap()
+  await leave
+  assert.deepEqual(errors,[])
+})
+
+test("A camera keeps its last decoded preview and controls through slow and failed updates",async()=>{
+  const errors=[]
+  const page=await open(errors)
+  let resume
+  const pending = new Promise(resolve=>{resume=resolve})
+  const now=Date.now()
+  const camera={id:1,name:"Gate",brand:"ring",method:"ringLive",count:10,latest:{id:10,saved:now,duration:180000}}
+  const job={session:12,phase:"recording",live:true,seconds:0,watch:false,groups:10,last_group_ms:now}
+  await page.route(origin+"/api/home",route=>route.fulfill({json:{
+    now,cameras:[camera],jobs:{1:job},storage:{state:"ready",limit:1e10,available:5e9},destination:{choices:1},
+  }}))
+  await page.route(origin+"/api/poster/*",async route=>{
+    const id=Number(route.request().url().split("/").at(-1))
+    if(id===11) await pending
+    if(id===12) return route.fulfill({status:404})
+    return route.fulfill({contentType:"image/svg+xml",body:'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="9"><rect width="16" height="9" fill="navy"/></svg>'})
+  })
+  await page.reload()
+  const current=id=>page.waitForFunction(id=>{
+    const images=document.querySelectorAll(".camera .thumb img")
+    return images.length===1 && images[0].naturalWidth>0 && images[0].src.endsWith("/"+id)
+  },id)
+  const advance=id=>{
+    camera.latest={...camera.latest,id,saved:now+id*100}
+    camera.count++
+    job.groups++
+    return page.waitForRequest(origin+"/api/poster/"+id)
+  }
+  await current(10)
+  const entry=page.locator(".camera .thumb")
+  await entry.focus()
+  const handle=await entry.elementHandle()
+  const visible=()=>page.evaluate(()=>[...document.querySelectorAll(".camera .thumb img")].some(el=>el.naturalWidth>0&&getComputedStyle(el).opacity==="1"))
+  try {
+    await advance(11)
+    assert(await visible(),"previous frame disappeared before the replacement decoded")
+    assert(await handle.evaluate(el=>el===document.activeElement&&el.isConnected))
+  } finally {
+    resume()
+  }
+  await current(11)
+  await advance(12)
+  await current(11)
+  await advance(13)
+  await current(13)
+  assert(await handle.evaluate(el=>el===document.activeElement&&el.isConnected))
+  assert.deepEqual(errors,[])
+})
+
+test("A continuous camera shows one timeline and reports a delayed save even without a job change",async()=>{
+  const errors=[]
+  const page=await open(errors)
+  const last=Date.now()
+  let now=last+1500
+  const camera={id:2,name:"Entry",brand:"ring",method:"ringLive",count:4300}
+  const job={session:7,phase:"recording",live:true,seconds:0,watch:false,groups:507,recorded:900000,last_group_ms:last,interruptions:0}
+  await page.route(origin+"/api/home",route=>route.fulfill({json:{
+    now,cameras:[camera],jobs:{2:job},storage:{state:"ready",limit:1e10,available:5e9},destination:{choices:1},
+  }}))
+  await page.reload()
+  const card=page.locator("[data-card='2']")
+  const review=card.locator("[data-do=review]")
+  await review.waitFor()
+  assert.equal((await review.innerText()).trim(),"Timeline")
+  const notice=card.getByRole("status")
+  assert.equal(await notice.count(),0)
+  now=last+8000
+  await notice.waitFor()
+  assert.equal((await notice.innerText()).trim(),"Saving delayed")
+  job.last_group_ms=now
+  job.interruptions=1
+  await notice.waitFor({state:"detached"})
+  assert.equal((await review.innerText()).trim(),"Review gaps")
+  assert(await card.locator("[data-do=stop]").isVisible())
+  await review.click()
+  await page.locator("#filter").waitFor()
+  assert.equal(await page.locator("#filter").inputValue(),"2")
+  assert.deepEqual(errors,[])
+})
+
 test("Switching cameras keeps the recording and releases only the previous viewer", async () => {
   const errors = []
   const page = await open(errors, () => {
@@ -811,5 +950,251 @@ test("Local motion expires per camera and only marked recordings offer a jump", 
   await jump.tap()
   await page.waitForFunction(()=>document.querySelector("#movie")?.dataset.sought)
   assert(await movie.evaluate(v=>Math.abs(Number(v.dataset.sought)-0.5)<0.05 && !v.paused && !v.error))
+  assert.deepEqual(errors,[])
+})
+
+test("Recording timeline joins camera parts, preserves breaks and advances without another tap", async t => {
+  const errors = []
+  const page = await open(errors)
+  const sample = await cameraSample(page,t)
+  if (!sample) return
+  const start = new Date(2026,2,8,12).getTime()
+  const rows = [3,2,1].map(id => ({
+    id, camera:1, sequence:7, origin:"capture", duration:90000, saved:start+id*1000+(id===3?2300:0),
+    timing:{start_ms:start+(id-1)*1000+(id===3?2300:0),before_ms:id===3?2300:0,
+      interrupted:id===3,fill_ms:id===1?60:0},motion:id===2?[[18000,45000]]:[],
+    width:64,height:64,depth:8,codec:"h264",bytes:sample.body.length,
+  }))
+  const outside = {...rows[2],id:4,camera:2,sequence:9}
+  const upload = {...rows[2],id:5,origin:"upload",sequence:null}
+  const cameras = [1,2].map(id=>({id,name:"Entry "+id,brand:"other",method:"direct",count:3}))
+  let indexed = false
+  await page.route(origin + "/api/home",r=>r.fulfill({json:{now:start+6000,cameras,jobs:{},
+    storage:{state:"ready",limit:2e9},destination:{choices:1}}}))
+  await page.route(origin + "/api/clips/**",r=>{
+    const id = +new URL(r.request().url()).pathname.split("/")[3]
+    const clips = id ? rows.filter(c=>c.camera===id) : [upload,outside,...rows]
+    indexed = true
+    return r.fulfill({json:{clips,more:false}})
+  })
+  await page.route(origin+"/api/poster/*",r=>r.fulfill({status:204}))
+  const media = []
+  await page.route(origin+"/api/media/*",r=>{
+    media.push(+new URL(r.request().url()).pathname.split("/").at(-1))
+    return r.fulfill({contentType:"video/mp4",body:sample.body})
+  })
+  await page.goto(origin + "/#recordings")
+  await page.reload()
+  await page.locator(".clip").first().waitFor()
+  assert(indexed)
+  assert.equal(await page.locator("#results .clip").count(),3,"separate files in a continuous run flooded Recordings")
+  assert.equal(await page.locator(".recording-day").count(),2)
+  const card = page.locator(".recording-day").filter({hasText:"Entry 1"})
+  for (const width of [320,390,1024]) {
+    await page.setViewportSize({width,height:770})
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+    assert.equal(await card.locator(".break-mark").count(),1)
+    const badge=await card.locator(".motion-tag").boundingBox()
+    const thumb=await card.locator(".thumb").boundingBox()
+    assert(badge.x>=thumb.x&&badge.x+badge.width<=thumb.x+thumb.width&&badge.y>=thumb.y&&badge.y+badge.height<=thumb.y+thumb.height,"Motion badge must fit inside the thumbnail")
+  }
+  await card.click()
+  await page.locator("#timelineSeek").waitFor()
+  await page.waitForFunction(()=>document.querySelector("#movie")?.readyState>=2)
+  assert(media.includes(1))
+  assert.equal(await page.locator("#movie").evaluate(v=>v.controls),false)
+  await page.locator("#movie").evaluate(v=>v.pause())
+  await page.locator("#dayPlay").click()
+  assert.equal(await page.locator("#movie").evaluate(v=>v.paused),false)
+  await page.locator("#dayPlay").click()
+  assert.equal(await page.locator("#movie").evaluate(v=>v.paused),true)
+  await page.locator("#daySound").click()
+  assert.equal(await page.locator("#movie").evaluate(v=>v.muted),true)
+  for (const width of [320,390,1024]) {
+    await page.setViewportSize({width,height:750})
+    for(const control of ["#dayPlay","#daySound","#dayBack","#dayNext"]) {
+      const b=await page.locator(control).boundingBox()
+      assert(b&&b.width>=44&&b.height>=44&&b.x>=0&&b.x+b.width<=width)
+    }
+  }
+  assert.equal(await page.locator(".event-list button").count(),1)
+  assert.match(await page.locator("#coverageNote").innerText(),/2\.3/)
+  assert.match(await page.locator("#coverageNote").innerText(),/audio/i)
+  await page.locator("#movie").evaluate(video=>{video.currentTime=video.duration-0.05;return video.play()})
+  await page.waitForFunction(()=>document.querySelector("#movie").src.endsWith("/2"))
+  await page.locator("#timelineSeek").evaluate(control=>{
+    control.value="3000"
+    control.dispatchEvent(new Event("input",{bubbles:true}))
+    control.dispatchEvent(new Event("change",{bubbles:true}))
+  })
+  await page.waitForFunction(()=>document.querySelector("#movie").src.endsWith("/3"))
+  assert.match(await page.locator("#timelineStatus").innerText(),/gap/i)
+  await page.locator(".event-list button").first().click()
+  await page.waitForFunction(()=>document.querySelector("#movie").src.endsWith("/2"))
+  await page.keyboard.press("Escape")
+  assert(!await page.locator("#movie").count())
+  assert.deepEqual(errors,[])
+})
+
+test("motion alerts require this browser to opt in and can be removed", async()=>{
+  const errors=[]
+  const page=await open(errors,()=>{
+    let current=null
+    window.questionCount=0
+    const permission={permission:"default",requestPermission:async()=>{
+      window.questionCount++
+      return permission.permission="granted"
+    }}
+    const pushManager={getSubscription:async()=>current,subscribe:async opts=>{
+      const bytes=opts.applicationServerKey
+      if(!opts.userVisibleOnly||bytes.length!==65||bytes[0]!==4||!bytes.slice(1).every(x=>x===255))throw Error()
+      return current={endpoint:"https://web.push.apple.com/example",toJSON(){return {endpoint:this.endpoint,keys:{p256dh:"fixture",auth:"fixture"}}},
+        unsubscribe:async()=>{current=null;return true}}
+    }}
+    Object.defineProperty(window,"Notification",{value:permission})
+    Object.defineProperty(window,"PushManager",{value:class {}})
+    Object.defineProperty(navigator,"serviceWorker",{value:{register:async()=>({pushManager}),ready:Promise.resolve({pushManager}),addEventListener:()=>{}}})
+  })
+  const calls=[]
+  await page.route("**/api/alerts",route=>{
+    const body=route.request().postDataJSON()
+    calls.push(body.action)
+    assert.equal(route.request().headers()["x-argus"],"1")
+    const key=Buffer.from([4,...Array(64).fill(255)]).toString("base64url")
+    return route.fulfill({json:body.action==="key"?{key}:{ok:true}})
+  })
+  const bell=page.locator('[data-do="alerts"]')
+  await bell.click()
+  assert.equal(await page.evaluate(()=>window.questionCount),0)
+  assert.deepEqual(calls,[])
+  await page.locator("#pushToggle").click()
+  await page.waitForFunction(()=>document.querySelector("#pushToggle")?.getAttribute("aria-pressed")==="true")
+  assert.deepEqual(calls,["key","subscribe"])
+  assert.equal(await page.evaluate(()=>window.questionCount),1)
+  await page.locator("#pushToggle").click()
+  await page.waitForFunction(()=>document.querySelector("#pushToggle")?.getAttribute("aria-pressed")==="false")
+  assert.deepEqual(calls,["key","subscribe","remove"])
+  await page.keyboard.press("Escape")
+  for(const width of [320,375,720]){
+    await page.setViewportSize({width,height:650})
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+  }
+  assert.deepEqual(errors,[])
+})
+test("worker shows a generic locked-screen alert and opens only Argus",async()=>{
+  const listeners={},seen=[],opened=[]
+  const self={navigator:{language:"en"},location:{origin},addEventListener:(name,f)=>{listeners[name]=f},
+    clients:{openWindow:async url=>opened.push(url),matchAll:async()=>[]},
+    registration:{showNotification:async(title,opts)=>seen.push([title,opts.body])}}
+  require("node:vm").runInNewContext(read("sw.js"),{self,URL})
+  let done
+  listeners.push({data:{text:()=>"motion"},waitUntil:p=>{done=p}})
+  await done
+  assert.deepEqual(seen,[["Argus","Motion detected"]])
+  listeners.notificationclick({notification:{close(){}},waitUntil:p=>{done=p}})
+  await done
+  assert.equal(new URL(opened[0],origin).href,origin+"/#recordings")
+})
+
+test("Clock holds keep sound, unknown file times do not invent losses and distinct sessions stay separate", async () => {
+  const errors=[]
+  const page=await open(errors)
+  const result=await page.evaluate(async()=>{
+    const {timeline}=await import("/timeline.js")
+    const base={camera:1,sequence:1,origin:"capture",duration:90000}
+    const clips=[
+      {...base,id:1,saved:5000},
+      {...base,id:2,saved:13000},
+      {...base,id:3,saved:14000,timing:{start_ms:13000,holds:[[9000,54000]],before_ms:0,fill_ms:60}},
+      {...base,id:4,saved:20000,sequence:2,timing:{start_ms:19000,before_ms:0,silent:true}},
+    ]
+    const line=timeline(clips)
+    return {holds:line.holds,fill:line.fill,estimated:line.estimated,missed:line.breaks.map(b=>b.gap),
+      sessions:line.sessions?.length, begin:line.spans[1].at,third:line.spans[2].at}
+  })
+  assert.deepEqual(result,{holds:[{at:2100,gap:500}],fill:1060,estimated:true,missed:[],sessions:1,begin:1000,third:2000})
+  assert.deepEqual(errors,[])
+})
+
+test("In-app movement flags fresh recorded motion once per camera and respects each local switch",async()=>{
+  const errors=[]
+  const page=await open(errors)
+  const check=await page.evaluate(async()=>{
+    const {updateAlerts}=await import("/alerts.js")
+    const seen=[]
+    function sample(now,id,at,watch=false,phase="recording"){
+      const jobs={1:{phase:"recording"},2:{phase:"recording"}}
+      jobs[id]={phase,watch,last_motion_ms:at}
+      updateAlerts({jobs,now},ids=>seen.push(ids))
+    }
+    sample(50000,1,30000)
+    sample(50000,1,50001)
+    sample(50001,1,50000)
+    sample(50002,1,50000)
+    sample(50100,1,50100)
+    sample(50200,2,50200)
+    sample(70000,2,70000,true)
+    sample(71000,1,71000,false,"stopped")
+    sample(72000,1,72000)
+    return seen
+  })
+  assert.deepEqual(check,[["1"],["2"],["1"]])
+  await page.locator('[data-do="alerts"]').click()
+  await page.locator("#inAppToggle").click()
+  assert.equal(await page.locator("#inAppToggle").getAttribute("aria-pressed"),"false")
+  assert.equal(await page.evaluate(async()=>{
+    const {updateAlerts}=await import("/alerts.js")
+    let calls=0
+    updateAlerts({now:100000,jobs:{2:{phase:"recording",last_motion_ms:99999}}},()=>calls++)
+    return calls
+  }),0)
+  assert.deepEqual(errors,[])
+})
+
+test("A shared browser renews only the active member and cannot re-enable a removed subscription",async()=>{
+  const errors=[]
+  const page=await open(errors)
+  const result=await page.evaluate(async()=>{
+    const calls=[]
+    const device={toJSON:()=>({endpoint:"https://web.push.apple.com/example",keys:{}}),unsubscribe:async()=>true}
+    const pushManager={getSubscription:async()=>device}
+    Object.defineProperty(window,"Notification",{value:{permission:"granted"}})
+    Object.defineProperty(window,"PushManager",{value:class {}})
+    Object.defineProperty(navigator,"serviceWorker",{value:{ready:Promise.resolve({pushManager})}})
+    localStorage.setItem("argus.alerts.push","on")
+    localStorage.setItem("argus.alerts.renewed",String(Date.now()))
+    const {renewAlerts,alertSettings}=await import("/alerts.js?renew")
+    const started=Promise.withResolvers(),complete=Promise.withResolvers()
+    let active=false,delay=false,change
+    const key=btoa(String.fromCharCode(4)+"a".repeat(64)).replace(/=+$/,"")
+    const request=async(_,data)=>{
+      calls.push(data.action)
+      if(data.action==="renew" && delay){started.resolve();await complete.promise}
+      if(data.action==="subscribe")active=true
+      if(data.action==="remove")active=false
+      return {active,key}
+    }
+    const open=async()=>{
+      alertSettings({t:{},dialog:(_,html)=>document.body.innerHTML=html,request,task:work=>{change=work()}})
+      const button=document.getElementById("pushToggle")
+      while(button.disabled)await new Promise(resolve=>setTimeout(resolve,1))
+      return button
+    }
+    const button=await open()
+    const states=[button.getAttribute("aria-pressed")]
+    button.click()
+    await change
+    states.push(button.getAttribute("aria-pressed"))
+    delay=true
+    const renewal=renewAlerts(request)
+    await started.promise
+    button.click()
+    await new Promise(resolve=>setTimeout(resolve,0))
+    complete.resolve()
+    await Promise.all([change,renewal])
+    states.push(button.getAttribute("aria-pressed"))
+    return [calls,states,active]
+  })
+  assert.deepEqual(result,[["renew","key","subscribe","renew","remove"],["false","true","false"],false])
   assert.deepEqual(errors,[])
 })

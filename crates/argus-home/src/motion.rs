@@ -1,5 +1,7 @@
-const WIDTH: usize = 48;
-pub(super) const CELLS: usize = WIDTH * 27;
+pub(super) use crate::motion_grid::CELLS;
+use crate::motion_grid::Grid;
+#[cfg(test)]
+use crate::motion_grid::WIDTH;
 pub(super) type Events = Vec<[u64; 2]>;
 
 pub(super) fn mark(events: &mut Events, start: u64, end: u64) {
@@ -16,8 +18,7 @@ pub(super) fn mark(events: &mut Events, start: u64, end: u64) {
 pub(super) struct Detector {
     next: Option<i64>,
     dimensions: (u16, u16),
-    background: Vec<i16>,
-    previous: Vec<i8>,
+    grid: Grid,
 }
 
 impl Detector {
@@ -28,16 +29,18 @@ impl Detector {
         start: i64,
         began: std::time::Instant,
         interrupted: bool,
+        holds: &[[u64; 2]],
     ) -> (Option<Events>, Option<u64>) {
         if interrupted {
             self.next = None;
         }
         let stage = crate::observe::start("motion");
-        let result = self.scan(
+        let result = self.scan_held(
             start,
             (movie.format.width, movie.format.height),
             &movie.lengths,
             samples,
+            holds,
         );
         stage.end(
             result.is_none().then_some("no_samples"),
@@ -54,6 +57,7 @@ impl Detector {
         (result, last)
     }
 
+    #[cfg(test)]
     fn scan(
         &mut self,
         start: i64,
@@ -61,8 +65,19 @@ impl Detector {
         lengths: &[u32],
         samples: &[u8],
     ) -> Option<Events> {
+        self.scan_held(start, dimensions, lengths, samples, &[])
+    }
+
+    fn scan_held(
+        &mut self,
+        start: i64,
+        dimensions: (u16, u16),
+        lengths: &[u32],
+        samples: &[u8],
+        holds: &[[u64; 2]],
+    ) -> Option<Events> {
         if self.next != Some(start) || self.dimensions != dimensions {
-            self.background.clear();
+            self.grid.clear();
             self.dimensions = dimensions;
         }
         self.next = None;
@@ -71,13 +86,24 @@ impl Detector {
         }
         let mut events = Vec::new();
         let mut ticks = 0;
+        let mut gaps = holds.iter().peekable();
         for (&length, grid) in lengths.iter().zip(samples.as_chunks::<CELLS>().0) {
             let end = ticks + u64::from(length);
-            if self.changed(grid, length) {
-                mark(&mut events, ticks, end);
+            let through = if let Some(&&[from, until]) = gaps.peek()
+                && until == end
+                && from >= ticks
+                && from < end
+            {
+                gaps.next();
+                from
+            } else {
+                end
+            };
+            if self.changed(grid, u32::try_from(through - ticks).ok()?) {
+                mark(&mut events, ticks, through);
             }
-            if length > 45_000 {
-                self.background.clear();
+            if through < end || length > 45_000 {
+                self.grid.clear();
             }
             ticks = end;
         }
@@ -85,61 +111,8 @@ impl Detector {
         Some(events)
     }
 
-    fn changed(&mut self, grid: &[u8], length: u32) -> bool {
-        if self.background.is_empty() {
-            self.seed(grid);
-            return false;
-        }
-        let mut residuals = [0_i16; CELLS];
-        for ((diff, &now), &base) in residuals.iter_mut().zip(grid).zip(&self.background) {
-            *diff = i16::from(now) - base;
-        }
-        let shift = *residuals.select_nth_unstable(CELLS / 2).1;
-        let mut stable = [false; CELLS];
-        let mut cells = 0;
-        let step = i16::try_from((length / 1200).clamp(1, 7)).unwrap_or(7);
-        for (i, ((base, prior), &pixel)) in self
-            .background
-            .iter_mut()
-            .zip(&mut self.previous)
-            .zip(grid)
-            .enumerate()
-        {
-            let expected = *base + shift;
-            let delta = i16::from(pixel) - expected.clamp(0, 255);
-            let sign = if delta > 18 {
-                1
-            } else if delta < -18 {
-                -1
-            } else {
-                0
-            };
-            if sign != 0 {
-                cells += 1;
-                stable[i] = sign == *prior;
-            }
-            *prior = sign;
-            *base = (expected + delta.clamp(-step, step)).clamp(-255, 510);
-        }
-        if cells > CELLS / 2 {
-            self.seed(grid);
-            return false;
-        }
-        (WIDTH + 1..CELLS).any(|i| {
-            !i.is_multiple_of(WIDTH)
-                && [i, i - 1, i - WIDTH, i - WIDTH - 1]
-                    .into_iter()
-                    .filter(|&k| stable[k])
-                    .count()
-                    >= 3
-        })
-    }
-
-    fn seed(&mut self, grid: &[u8]) {
-        self.background.clear();
-        self.background.extend(grid.iter().copied().map(i16::from));
-        self.previous.clear();
-        self.previous.resize(CELLS, 0);
+    fn changed(&mut self, image: &[u8], length: u32) -> bool {
+        self.grid.changed(image, length)
     }
 }
 
@@ -217,17 +190,17 @@ mod tests {
         let still = image(48, None);
         let moved = image(48, Some(22));
         let quiet = (Some(Vec::new()), None);
-        assert_eq!(d.group(&movie, &still, 0, now, true), quiet);
-        assert_eq!(d.group(&movie, &moved, 4500, now, false), quiet);
-        assert_eq!(d.group(&movie, &moved, 9000, now, true), quiet);
-        assert_eq!(d.group(&movie, &still, 13500, now, false), quiet);
+        assert_eq!(d.group(&movie, &still, 0, now, true, &[]), quiet);
+        assert_eq!(d.group(&movie, &moved, 4500, now, false, &[]), quiet);
+        assert_eq!(d.group(&movie, &moved, 9000, now, true, &[]), quiet);
+        assert_eq!(d.group(&movie, &still, 13500, now, false, &[]), quiet);
         assert_eq!(
-            d.group(&movie, &moved[..CELLS - 1], 18000, now, false),
+            d.group(&movie, &moved[..CELLS - 1], 18000, now, false, &[]),
             (None, None)
         );
-        assert_eq!(d.group(&movie, &still, 22500, now, false), quiet);
-        assert_eq!(d.group(&movie, &moved, 27000, now, false), quiet);
-        let (events, recent) = d.group(&movie, &moved, 31500, now, false);
+        assert_eq!(d.group(&movie, &still, 22500, now, false, &[]), quiet);
+        assert_eq!(d.group(&movie, &moved, 27000, now, false, &[]), quiet);
+        let (events, recent) = d.group(&movie, &moved, 31500, now, false, &[]);
         assert_eq!(events, Some(vec![[0, 4500]]));
         assert!(recent.is_some());
         Ok(())
@@ -273,6 +246,96 @@ mod tests {
         still[WIDTH * 4 + 5..WIDTH * 4 + 11].fill(140);
         assert!(!d.changed(&still, 4500));
         assert!(d.changed(&still, 4500));
+    }
+
+    #[test]
+    fn a_small_low_contrast_target_moving_one_cell_per_frame_is_visible() {
+        let mut d = Detector::default();
+        let base = image(74, None);
+        assert_eq!(d.scan(0, (1280, 720), &[4500], &base), Some(Vec::new()));
+        for col in 0..=WIDTH - 2 {
+            let mut v = base.clone();
+            for y in 11..14 {
+                v[y * WIDTH + col..y * WIDTH + col + 2].fill(90);
+            }
+            let at = i64::try_from(col + 1).unwrap_or_default() * 4500;
+            let expected = if col == 0 {
+                Vec::new()
+            } else {
+                vec![[0, 4500]]
+            };
+            assert_eq!(d.scan(at, (1280, 720), &[4500], &v), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_small_bright_patch_is_confirmed_after_two_frames() {
+        let mut d = Detector::default();
+        let base = image(74, None);
+        let mut point = base.clone();
+        for i in [400, 401, 448] {
+            point[i] = 180;
+        }
+        assert_eq!(d.scan(0, (1280, 720), &[4500], &base), Some(Vec::new()));
+        assert_eq!(d.scan(4500, (1280, 720), &[4500], &point), Some(Vec::new()));
+        assert_eq!(
+            d.scan(9000, (1280, 720), &[4500], &point),
+            Some(vec![[0, 4500]])
+        );
+    }
+
+    #[test]
+    fn weak_noise_clusters_and_separate_flashes_do_not_confirm_motion() {
+        let mut d = Detector::default();
+        let base = image(74, None);
+        let two = image(74, Some(4));
+        for (i, mut next) in [
+            base.clone(),
+            two.clone(),
+            base.clone(),
+            two,
+            base.clone(),
+            base,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for p in [400, 401, 448, 449] {
+                next[p] = 87;
+            }
+            if i == 0 {
+                next.fill(74);
+            }
+            assert_eq!(
+                d.scan(
+                    i64::try_from(i).unwrap_or_default() * 4500,
+                    (640, 360),
+                    &[4500],
+                    &next
+                ),
+                Some(Vec::new())
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_picture_cannot_generate_a_long_motion_alert() {
+        let mut d = Detector::default();
+        let images = [
+            image(45, None),
+            image(45, Some(7)),
+            image(45, Some(8)),
+            image(45, Some(8)),
+        ]
+        .concat();
+        let marks = d.scan_held(
+            0,
+            (320, 180),
+            &[4500, 4500, 108_000, 4500],
+            &images,
+            &[[13_500, 117_000]],
+        );
+        assert_eq!(marks, Some(vec![[9000, 13500]]));
     }
 
     #[test]

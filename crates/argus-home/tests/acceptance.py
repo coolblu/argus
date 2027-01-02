@@ -812,6 +812,10 @@ def local_motion(app):
         clip = app.home()["cameras"][0]["latest"]
         assert done["last"] == clip["id"] and clip["frames"] == len(frames)
         assert clip["duration"] == 360000 and done["recorded"] == 360000
+        assert "timing" in clip, "consolidation lost recording clock"
+        assert active["began"] <= clip["timing"]["start_ms"] <= clip["saved"]
+        assert clip["timing"]["before_ms"] == 0
+        assert not clip["timing"]["interrupted"]
         assert len(clip["motion"]) == 1, clip
         start, end = clip["motion"][0]
         assert start == 99000 and end == 360000, clip
@@ -1232,6 +1236,7 @@ def parallel(app):
         for camera, _, _, _ in sessions:
             state = app.until(camera, lambda job: job["groups"] == 2)
             assert state["duration"] == 225075 and state["phase"] == "recording"
+            assert state["last_group_ms"] >= state["began"] > 0
         for camera, sent, session, brand in sessions:
             app.stop(camera, session)
             sent.result(timeout=5)

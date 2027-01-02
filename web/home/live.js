@@ -122,6 +122,17 @@ function streamType(Source,codec) {
   return mimes.find(mime => Source?.isTypeSupported(mime))
 }
 
+function switchQuality(buffer,previous,mime) {
+  const avc = /^video\/mp4; codecs="avc1\.[a-f0-9]{6},opus"$/i
+  if (!buffer?.changeType || !avc.test(previous) || !avc.test(mime)) return false
+  try {
+    buffer.changeType(mime)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function readPart(url,session,viewer,direct,signal,after,output) {
   const options = {signal,credentials:"omit",redirect:"error",cache:"no-store"}
   if (!direct) return fetch(`${url}/live/${after}`,options)
@@ -158,15 +169,17 @@ async function follow({url,session,viewer,direct,signal,video,playing,tracks,sta
     if (direct && after && next !== after + 1 && !independent) throw Error("sequence")
     if (!src || previousMime !== mime) {
       if (!independent) throw Error("sequence")
-      reset()
-      src = new Source()
-      object = URL.createObjectURL(src)
-      video.disableRemotePlayback = true
-      const ready = once(src,"sourceopen",signal)
-      video.src = object
-      await ready
-      buffer = src.addSourceBuffer(mime)
-      buffer.mode = "sequence"
+      if (!direct || !switchQuality(buffer,previousMime,mime)) {
+        reset()
+        src = new Source()
+        object = URL.createObjectURL(src)
+        video.disableRemotePlayback = true
+        const ready = once(src,"sourceopen",signal)
+        video.src = object
+        await ready
+        buffer = src.addSourceBuffer(mime)
+        buffer.mode = "sequence"
+      }
       previousMime = mime
     }
     const bytes = await r.arrayBuffer()

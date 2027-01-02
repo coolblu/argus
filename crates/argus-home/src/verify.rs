@@ -126,6 +126,7 @@ fn summary(out: &[u8], format: &Format, count: usize) -> Result<bool> {
 }
 
 pub(super) struct Checked {
+    pub(super) timing: Option<crate::library::Timing>,
     pub(super) video: Bytes,
     pub(super) poster: Bytes,
     pub(super) duration: u64,
@@ -146,6 +147,7 @@ pub(super) struct Preview {
 impl Preview {
     pub(super) fn archive(&self, movie: &Movie) -> Result<Checked> {
         Ok(Checked {
+            timing: None,
             video: observe::start("pack").result(movie.mp4())?.into(),
             poster: self.poster.clone(),
             duration: movie.duration(),
