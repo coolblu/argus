@@ -1,5 +1,7 @@
 pub(super) const WIDTH: usize = 48;
 const HEIGHT: usize = 27;
+const LANES: usize = 16;
+const _: () = assert!(WIDTH == 3 * LANES);
 const THRESHOLD: u8 = 11;
 pub(super) const CELLS: usize = WIDTH * HEIGHT;
 
@@ -28,31 +30,56 @@ fn level(image: &[u8], background: &[u8]) -> i16 {
 }
 
 fn strong(confirmed: &[u8; CELLS]) -> bool {
-    let mut found = [0_u8; WIDTH];
+    let mut found = [0_u8; LANES];
     for y in 1..HEIGHT {
         let r = y * WIDTH;
-        for (i, peak) in found.iter_mut().enumerate().skip(1) {
-            let p = r + i;
-            let sum =
-                confirmed[p] + confirmed[p - 1] + confirmed[p - WIDTH] + confirmed[p - WIDTH - 1];
-            *peak = (*peak).max(sum);
+        for col in [1, LANES, 2 * LANES] {
+            for (i, peak) in found.iter_mut().enumerate() {
+                let p = r + i + col;
+                let sum = confirmed[p]
+                    + confirmed[p - 1]
+                    + confirmed[p - WIDTH]
+                    + confirmed[p - WIDTH - 1];
+                *peak = (*peak).max(sum);
+            }
         }
     }
     found.iter().any(|&v| v >= 3)
 }
 
 fn local(confirmed: &[u8; CELLS]) -> bool {
-    let mut found = [0_u8; WIDTH];
+    let mut found = [0_u8; LANES];
     for y in 2..HEIGHT {
         let r = y * WIDTH;
-        for (i, peak) in found.iter_mut().enumerate().skip(2) {
-            let p = r + i;
-            let row = |j: usize| confirmed[j] + confirmed[j - 1] + confirmed[j - 2];
-            let sum = row(p) + row(p - WIDTH) + row(p - WIDTH * 2);
-            *peak = (*peak).max(sum);
+        for col in [2, LANES, 2 * LANES] {
+            for (i, peak) in found.iter_mut().enumerate() {
+                let p = r + i + col;
+                let row = |j: usize| confirmed[j] + confirmed[j - 1] + confirmed[j - 2];
+                let sum = row(p) + row(p - WIDTH) + row(p - WIDTH * 2);
+                *peak = (*peak).max(sum);
+            }
         }
     }
     found.iter().any(|&v| v >= 6)
+}
+
+fn quiet(image: &[u8], background: &[u8]) -> bool {
+    let mut peaks = [0_u8; LANES];
+    for (row, base) in image
+        .as_chunks::<LANES>()
+        .0
+        .iter()
+        .zip(background.as_chunks::<LANES>().0)
+    {
+        for i in 0..LANES {
+            peaks[i] = peaks[i].max(
+                row[i]
+                    .saturating_sub(base[i])
+                    .max(base[i].saturating_sub(row[i])),
+            );
+        }
+    }
+    peaks.into_iter().max().unwrap_or_default() <= THRESHOLD
 }
 
 impl Grid {
@@ -77,17 +104,7 @@ impl Grid {
             0
         };
         let b = &mut self.background[..CELLS];
-        let mut peaks = [0_u8; 16];
-        for (row, base) in image.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
-            for i in 0..16 {
-                peaks[i] = peaks[i].max(
-                    row[i]
-                        .saturating_sub(base[i])
-                        .max(base[i].saturating_sub(row[i])),
-                );
-            }
-        }
-        if peaks.into_iter().max().unwrap_or_default() <= THRESHOLD {
+        if quiet(image, b) {
             self.active = false;
             return false;
         }
@@ -105,32 +122,38 @@ impl Grid {
         } else {
             rapid
         };
-        let mut confirmed = [0_u8; CELLS];
         let mut sign_match = [0_u8; CELLS];
         let prev = &mut self.previous[..CELLS];
         let mut current = [0_u8; CELLS];
         let mut counts = [0_u8; WIDTH];
-        for i in (0..CELLS).step_by(WIDTH) {
-            for (j, lane) in counts.iter_mut().enumerate() {
-                let k = i + j;
-                let v = image[k];
-                let base = b[k];
-                let e = base.saturating_add(up).saturating_sub(dn);
-                let plus = v.saturating_sub(e);
-                let minus = e.saturating_sub(v);
-                let sign = u8::from(plus > THRESHOLD) + 2 * u8::from(minus > THRESHOLD);
-                sign_match[k] = u8::from(plus.max(minus) > 14) & u8::from(sign & prev[k] != 0);
-                current[k] = sign;
-                *lane += u8::from(sign != 0);
-                let amount = if plus.max(minus) > contrast {
-                    rate
-                } else {
-                    step
-                };
-                b[k] = base
-                    .saturating_add(plus.min(amount))
-                    .saturating_sub(minus.min(amount));
+        let mut update = |compare_direction: bool| {
+            for i in (0..CELLS).step_by(WIDTH) {
+                for (j, lane) in counts.iter_mut().enumerate() {
+                    let k = i + j;
+                    let v = image[k];
+                    let base = b[k];
+                    let e = base.saturating_add(up).saturating_sub(dn);
+                    let plus = v.saturating_sub(e);
+                    let minus = e.saturating_sub(v);
+                    let magnitude = plus.max(minus);
+                    let present = u8::from(magnitude > THRESHOLD);
+                    let sign = present + u8::from(minus > THRESHOLD);
+                    if compare_direction {
+                        sign_match[k] = u8::from(magnitude > 14) & u8::from(sign == prev[k]);
+                    }
+                    current[k] = sign;
+                    *lane += present;
+                    let amount = if magnitude > contrast { rate } else { step };
+                    b[k] = base
+                        .saturating_add(plus.min(amount))
+                        .saturating_sub(minus.min(amount));
+                }
             }
+        };
+        if self.active {
+            update(true);
+        } else {
+            update(false);
         }
         let count = counts.iter().map(|&v| usize::from(v)).sum::<usize>();
         let region = (3..=CELLS / 2).contains(&count);
@@ -138,6 +161,7 @@ impl Grid {
             prev.copy_from_slice(&current);
             return true;
         }
+        let mut confirmed = [0_u8; CELLS];
         let was = self.active;
         self.active = region && strong(&current.map(|v| u8::from(v != 0)));
         let check = self.active && was;
@@ -155,5 +179,40 @@ impl Grid {
         }
         prev.copy_from_slice(&current);
         check && local(&confirmed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighborhoods_cross_vector_lanes_but_never_wrap_rows() {
+        for column in 0..WIDTH - 2 {
+            for row in [0, HEIGHT - 3] {
+                let mut mask = [0; CELLS];
+                let i = row * WIDTH + column;
+                mask[i] = 1;
+                mask[i + 1] = 1;
+                assert!(!strong(&mask));
+                mask[i + WIDTH] = 1;
+                assert!(strong(&mask));
+                mask[i + WIDTH + 1] = 1;
+                mask[i + 2 * WIDTH + 2] = 1;
+                assert!(!local(&mask));
+                mask[i + 2] = 1;
+                assert!(local(&mask));
+            }
+        }
+        let mut edge = [0; CELLS];
+        edge[CELLS - 1] = 1;
+        edge[CELLS - 2] = 1;
+        edge[CELLS - WIDTH - 1] = 1;
+        assert!(strong(&edge));
+        let mut split = [0; CELLS];
+        split[WIDTH - 1] = 1;
+        split[WIDTH] = 1;
+        split[2 * WIDTH - 1] = 1;
+        assert!(!strong(&split));
     }
 }
