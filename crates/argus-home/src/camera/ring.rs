@@ -191,7 +191,14 @@ impl Account {
         self.listed = None;
         self.cameras.clear();
     }
-    async fn ready(&mut self, vault: &Vault, force: bool) -> Result<()> {
+    fn needs_listing(&self, source: Option<&str>) -> bool {
+        source.is_none_or(|name| self.partial && self.camera(name).is_err())
+            || self
+                .listed
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(300))
+    }
+
+    async fn ready(&mut self, vault: &Vault, source: Option<&str>) -> Result<()> {
         if Instant::now() >= self.expires {
             let mut grant = provider::authorize(
                 &self.saved.hardware,
@@ -213,11 +220,7 @@ impl Account {
         if self.listed.is_none() {
             self.api().register().await?;
         }
-        if force
-            || self
-                .listed
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(300))
-        {
+        if self.needs_listing(source) {
             self.cameras.clear();
             self.listed = None;
             self.partial = true;
@@ -377,7 +380,7 @@ impl Connection {
         let mut account = Account::restore(Saved { hardware, refresh });
         account.remember = remember;
         account.install(&mut grant);
-        account.ready(&self.vault, true).await?;
+        account.ready(&self.vault, None).await?;
         status.revision = random_id()?;
         status.phase = Phase::Ready;
         status.remembered = remember;
@@ -411,7 +414,7 @@ impl Connection {
                 self.owner(viewer, &revision)?;
                 self.connected()?;
                 let account = state.account.as_mut().ok_or(EXPIRED)?;
-                self.checked(account.ready(&self.vault, true).await)?;
+                self.checked(account.ready(&self.vault, None).await)?;
                 Ok(self.choices(&state))
             }
             Command::Disconnect { revision } => {
@@ -440,7 +443,7 @@ impl Connection {
         let mut state = self.state.try_lock().map_err(|_| Fault("busy"))?;
         self.connected()?;
         let account = state.account.as_mut().ok_or(EXPIRED)?;
-        self.checked(account.ready(&self.vault, false).await)?;
+        self.checked(account.ready(&self.vault, Some(source)).await)?;
         let id = account.camera(source)?;
         let request = observe::start("ring_ticket");
         let ticket = self.checked(request.result(account.api().ticket().await))?;
@@ -1223,6 +1226,35 @@ mod tests {
         assert_eq!(public[0].as_object().map(serde_json::Map::len), Some(2));
         assert!(public[0].get("camera").is_none() && public[0].get("id").is_none());
         assert_eq!(items[1].source.len(), 69);
+        Ok(())
+    }
+
+    #[test]
+    fn an_incomplete_directory_cannot_hide_a_shared_camera_on_the_next_attempt() -> Result<()> {
+        let mut account = Account::restore(Saved {
+            hardware: random_id()?,
+            refresh: random_id()?,
+        });
+        account.cameras = sample_devices()?;
+        let known = account.cameras[0].source.clone();
+        let shared = account.cameras.pop().ok_or(UNAVAILABLE)?;
+        assert!(account.needs_listing(Some(&known)));
+        account.listed = Some(Instant::now());
+        account.partial = true;
+        assert_eq!(account.camera(&shared.source), Err(UNAVAILABLE));
+        assert!(!account.needs_listing(Some(&known)));
+        assert!(account.needs_listing(Some(&shared.source)));
+        assert!(account.needs_listing(None));
+        account.partial = false;
+        assert_eq!(account.camera(&shared.source), Err(Fault("ring_missing")));
+        assert!(!account.needs_listing(Some(&shared.source)));
+        let source = shared.source.clone();
+        let id = shared.camera;
+        account.cameras.push(shared);
+        assert_eq!(account.camera(&source)?, id);
+        assert!(!account.needs_listing(Some(&source)));
+        account.listed = Instant::now().checked_sub(Duration::from_secs(301));
+        assert!(account.needs_listing(Some(&source)));
         Ok(())
     }
 

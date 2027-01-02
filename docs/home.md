@@ -75,8 +75,10 @@ to the cameras you choose.
 
 For shared homes, Argus combines Ring's camera list with its newer
 device list and shows each camera once. When the newer list is unavailable,
-cameras from the original list are still available. **Try again** refreshes
-the list without opening video. If there are still no cameras, check
+cameras from the original list are still available. If a saved camera is
+missing from an incomplete list, the next recording attempt checks Ring
+again. It never uses a stale camera entry. **Try again** refreshes the
+list without opening video. If there are still no cameras, check
 Live View in the Ring app under the same account and location.
 
 This experimental community connection uses Ring's cloud. Ring can change
