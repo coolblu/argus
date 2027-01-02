@@ -126,7 +126,7 @@ fn connection(local: SocketAddr, now: Instant, config: RtcConfig) -> Result<Rtc>
         .set_fingerprint_verification(true)
         .set_stats_interval(Some(std::time::Duration::from_secs(1)))
         .clear_codecs()
-        .set_reordering_timeout_audio(Some(std::time::Duration::from_millis(90)))
+        .set_reordering_timeout_audio(Some(std::time::Duration::from_millis(145)))
         .enable_opus(true, false)
         .enable_h264(true)
         .build(now);
@@ -717,15 +717,20 @@ mod tests {
 
     #[test]
     fn one_missing_opus_packet_does_not_delay_the_rest_beyond_the_video_buffer() -> Result<()> {
-        audio_gap(false, &[0, 2, 3])
+        audio_gap(None, &[0, 2, 3])
     }
 
     #[test]
     fn a_delayed_opus_packet_is_played_in_order() -> Result<()> {
-        audio_gap(true, &[0, 1, 2, 3])
+        audio_gap(Some((3, 8)), &[0, 1, 2, 3])
     }
 
-    fn audio_gap(reorder: bool, expected: &[u8]) -> Result<()> {
+    #[test]
+    fn a_late_opus_packet_is_recovered_before_the_recording_deadline() -> Result<()> {
+        audio_gap(Some((4, 11)), &[0, 1, 2, 3])
+    }
+
+    fn audio_gap(reorder: Option<(u8, u64)>, expected: &[u8]) -> Result<()> {
         let local = SocketAddr::from(([192, 168, 2, 7], 5000));
         let remote = SocketAddr::from(([1, 1, 1, 1], 51000));
         let mut now = Instant::now();
@@ -744,7 +749,7 @@ mod tests {
                         received.push(p.data[1]);
                         if received.len() == expected.len() {
                             assert_eq!(received, expected);
-                            assert_eq!(held.is_none(), reorder);
+                            assert_eq!(held.is_none(), reorder.is_some());
                             return Ok(());
                         }
                     }
@@ -766,7 +771,7 @@ mod tests {
                     Output::Event(_) => {}
                 }
             }
-            if reorder && sent == 3 && step % 12 == 8 {
+            if reorder == Some((sent, step % 12)) {
                 let late = held.take().ok_or(STREAM)?;
                 peer.packet(now, remote, &late)?;
             }

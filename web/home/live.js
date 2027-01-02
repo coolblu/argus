@@ -133,6 +133,80 @@ function switchQuality(buffer,previous,mime) {
   }
 }
 
+export function playSequence(video,spans,first,offset,failed) {
+  const Source = window.ManagedMediaSource || window.MediaSource
+  if (!Source || !window.ReadableStream) return
+  const controller = new AbortController()
+  const {signal} = controller
+  const source = new Source()
+  const url = URL.createObjectURL(source)
+  const placements = []
+  let buffer, mime, seek
+  function close() {
+    controller.abort()
+    URL.revokeObjectURL(url)
+  }
+  function position() {
+    if (seek>0) return
+    const part = placements.findLast(p => p.base <= video.currentTime+.0001)
+    return part && {index:part.index,elapsed:video.currentTime-part.base+part.skipped}
+  }
+  async function waitForRoom() {
+    while (!signal.aborted && buffer?.buffered.length) {
+      const end = buffer.buffered.end(buffer.buffered.length-1)
+      if (end-Math.max(video.currentTime,seek || 0) <= 6) break
+      await pause(150)
+    }
+    signal.throwIfAborted()
+  }
+  async function run() {
+    video.disableRemotePlayback = true
+    const ready = once(source,"sourceopen",signal)
+    video.src = url
+    await ready
+    let base = 0
+    for (let index=first;index<spans.length;index++) {
+      await waitForRoom()
+      const clip = spans[index].clip
+      const at = index === first ? Math.floor(offset*90000) : 0
+      const r = await fetch(`/api/media/${clip.id}?replay=${at}`,{signal,credentials:"omit",cache:"no-store",redirect:"error"})
+      const type = streamType(Source,r.headers.get("x-codec") || "")
+      const skipped = Number(r.headers.get("x-start"))/90000
+      if (!r.ok || !r.body || !type || !(0<=skipped && skipped<=at/90000)) throw Error("unsupported")
+      if (!buffer) {
+        buffer = source.addSourceBuffer(type)
+        seek = offset-skipped
+      } else if (mime !== type && !switchQuality(buffer,mime,type)) {
+        await r.body.cancel()
+        break
+      }
+      mime = type
+      placements.push({index,base,skipped})
+      buffer.timestampOffset = base
+      const reader = r.body.getReader()
+      for (;;) {
+        await waitForRoom()
+        const {done,value} = await reader.read()
+        if (done) break
+        if (video.currentTime>15 && buffer.buffered.length && buffer.buffered.start(0)<video.currentTime-12) {
+          buffer.remove(0,video.currentTime-8)
+          await once(buffer,"updateend",signal)
+        }
+        buffer.appendBuffer(value)
+        await once(buffer,"updateend",signal)
+        if (seek>0 && buffer.buffered.length && buffer.buffered.end(buffer.buffered.length-1)>=seek) {
+          video.currentTime = seek
+          seek = 0
+        }
+      }
+      base += clip.duration/90000-skipped
+    }
+    if (source.readyState==="open") source.endOfStream()
+  }
+  run().catch(()=>{ if (!signal.aborted) failed() })
+  return {position,close}
+}
+
 function readPart(url,session,viewer,direct,signal,after,output) {
   const options = {signal,credentials:"omit",redirect:"error",cache:"no-store"}
   if (!direct) return fetch(`${url}/live/${after}`,options)

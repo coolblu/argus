@@ -531,10 +531,10 @@ impl Connection {
             ()=tokio::time::sleep(limit.unwrap_or_default()), if limit.is_some()=>Ok(()),
             result=self.capture(source,&mut input,&mut output,limit.is_none())=>result,
         };
-        let flush = if !preview
-            && (result.is_ok() || matches!(result, Err(Fault("timeout" | "ring_ended" | "stream"))))
-        {
+        let flush = if !preview && result.is_ok() {
             output.video.finish(&output.tx)
+        } else if !preview && matches!(result, Err(Fault("timeout" | "ring_ended" | "stream"))) {
+            output.video.disconnected(&output.tx)
         } else {
             output.video.finish_recovery(&output.tx, None)
         };
@@ -664,6 +664,14 @@ impl PictureWatch {
         }
         self.arm(now, counts);
         self.patience.unwrap_or(Duration::from_secs(12))
+    }
+
+    fn awaiting_first(&mut self, now: Instant, counts: (u64, u64)) -> bool {
+        if self.refresh.is_some() || counts.0 == 0 {
+            return false;
+        }
+        self.arm(now, counts);
+        true
     }
 
     fn interrupted(&mut self, now: Instant, counts: (u64, u64)) {
@@ -900,7 +908,17 @@ impl Output {
                 }
             }
             match step? {
-                Step::Waiting => {}
+                Step::Waiting => {
+                    let video = input.call.peer.video;
+                    if self.first.is_some()
+                        && input
+                            .picture
+                            .awaiting_first(Instant::now(), (video.frames, video.audio_packets))
+                    {
+                        input.call.peer.request_picture();
+                        observe::incident("ring_refresh", "initial_key", None);
+                    }
+                }
                 Step::Frame | Step::Recovered => {
                     if let Some(watch) = self.first.take() {
                         watch.end(None, 0);
@@ -1059,6 +1077,27 @@ mod tests {
         assert_eq!(sessions[0]["key_wait_ms"], 200);
         assert_eq!(sessions[0]["blocked_frames"], 4);
         Ok(())
+    }
+
+    #[test]
+    fn initial_dependent_pictures_request_one_refresh_until_the_backoff() {
+        let mut watch = PictureWatch::default();
+        let at = Instant::now();
+        assert!(!watch.awaiting_first(at, (0, 1)));
+        assert!(watch.awaiting_first(at, (1, 1)));
+        assert!(!watch.awaiting_first(at + Duration::from_millis(50), (2, 2)));
+        assert!(
+            watch
+                .due(at + Duration::from_millis(900), (19, 16))
+                .is_none()
+        );
+        assert_eq!(
+            watch.due(at + Duration::from_secs(1), (21, 18)),
+            Some("waiting_for_key")
+        );
+        let mut ready = PictureWatch::default();
+        ready.received(at, Some(0), (1, 0));
+        assert!(!ready.awaiting_first(at, (2, 1)));
     }
 
     #[test]

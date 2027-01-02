@@ -56,14 +56,37 @@ export function rail(line) {
   </svg>`
 }
 
+export async function readRecordingPage(base,before,request,active) {
+  const data = await request(base+before+"?timeline")
+  const last = data.clips.at(-1)
+  if (!last || !capture(last)) return data
+  const day = dayStart(last.saved)
+  while (data.more && data.clips.length < 50000 && active()) {
+    const cursor = data.clips.at(-1)?.id
+    if (!(cursor > 0 && cursor < before)) throw Error("range")
+    const next = await request(base+cursor+"?timeline")
+    const boundary = next.clips.findIndex(c => dayStart(c.saved) !== day || !capture(c))
+    if (boundary >= 0) {
+      data.clips.push(...next.clips.slice(0,boundary))
+      break
+    }
+    data.clips.push(...next.clips)
+    data.more = next.more
+    before = cursor
+  }
+  return data
+}
+
 export async function readDay(clip,request,signal) {
   const from = dayStart(clip.saved)
   const until = new Date(from)
   until.setDate(until.getDate()+1)
   let before = 9000000000000
   const items = []
+  let replay = true
   for (;;) {
     const page = await request(`/api/clips/${clip.camera}/${from}/${+until}/${before}?timeline`,undefined,"GET",signal)
+    replay &&= page.replay === true
     items.push(...page.clips.filter(c=>capture(c) && c.camera===clip.camera && dayStart(c.saved)===from))
     if (!page.more) break
     const cursor = page.clips.at(-1)?.id
@@ -71,10 +94,10 @@ export async function readDay(clip,request,signal) {
     before = cursor
   }
   if (!items.length) throw Error("missing")
-  return timeline(items)
+  return {...timeline(items),replay}
 }
 
-export function playDay(root,line,{t,localTime,read,showFile,failed,initial}) {
+export function playDay(root,line,{t,localTime,read,showFile,failed,initial,playSequence,signal}) {
   const video = root.querySelector("#movie")
   const seek = root.querySelector("#timelineSeek")
   const status = root.querySelector("#timelineStatus")
@@ -83,7 +106,14 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial}) {
   const note = root.querySelector("#coverageNote")
   const sec = ms => +(ms/1000).toFixed(3) + " s"
   let index = 0, scrubbing = false, restoring = false, change = 0, cursor = 0, resume = false
-  const live = () => video.isConnected
+  let sequence, direct = !line.replay
+  const live = () => video.isConnected && !signal?.aborted
+  signal?.addEventListener("abort",()=>sequence?.close(),{once:true})
+  function fallback() {
+    if (!live() || !sequence) return
+    direct = true
+    move(cursor,!video.paused || Boolean(video.error))
+  }
   function clock(ms) {
     position.textContent = localTime(line.from + ms)
     seek.setAttribute("aria-valuetext",position.textContent)
@@ -100,6 +130,18 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial}) {
     seek.value = String(cursor)
     clock(cursor)
     index = next
+    sequence?.close()
+    sequence = null
+    video.onloadedmetadata = null
+    if (!direct) {
+      video.poster = "/api/poster/"+span.clip.id
+      sequence = playSequence?.(video,line.spans,index,offset,fallback)
+      if (sequence) {
+        if (play) video.play().catch(update)
+        else video.pause()
+        return
+      }
+    }
     const url = "/api/media/"+span.clip.id
     const ready = () => {
       if (!live() || id!==change) return
@@ -179,7 +221,17 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial}) {
   update()
   video.ontimeupdate = () => {
     if (!video.readyState || scrubbing || video.seeking) return
-    cursor = Math.min(line.spans[index].end,line.spans[index].at+video.currentTime*1000)
+    let elapsed = video.currentTime
+    if (sequence) {
+      const part = sequence.position()
+      if (!part) return
+      if (part.index !== index) {
+        status.textContent = line.spans[index].end < line.spans[part.index].at ? t.gapSkipped : ""
+        index = part.index
+      }
+      elapsed = part.elapsed
+    }
+    cursor = Math.min(line.spans[index].end,line.spans[index].at+elapsed*1000)
     seek.value = String(cursor)
     clock(cursor)
     const held = line.holds.some(b=>cursor>=b.at && cursor<b.at+b.gap)
@@ -202,10 +254,12 @@ export function playDay(root,line,{t,localTime,read,showFile,failed,initial}) {
   }
   root.querySelector("#partDetails").onclick = () => showFile(line.spans[index].clip)
   video.onended = () => {
+    if (sequence) index = sequence.position()?.index ?? index
     if (!scrubbing && index+1<line.spans.length) move(line.spans[index].end,true)
   }
   video.onerror = async () => {
     if (!live() || restoring || !video.hasAttribute("src")) return
+    if (sequence) return fallback()
     const id = change
     const time = line.from+cursor
     const previous = line.spans[index].clip.id

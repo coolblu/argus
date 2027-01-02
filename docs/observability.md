@@ -126,6 +126,8 @@ Check skipped slots even when the newest valid one is fresh.
    - `ring_video` describes the current WebRTC peer and resets on replacement.
      `audio_packets`, `audio_breaks` and `audio_wait_ms` report delivered
      audio packets, discontinuities and the largest observed assembly delay.
+     The receiver allows 145 ms for reordered audio after later packets
+     arrive. The 220 ms media deadline still limits waiting for sound.
      The peer snapshot is refreshed during a picture stall. After two
      consecutive healthy keyframes, the recorder waits for two measured
      keyframe intervals plus 500 ms, bounded to 4.5–12 seconds since the
@@ -170,7 +172,7 @@ Check skipped slots even when the newest valid one is fresh.
 | `connect`, `first_keyframe`, `capture` or `retry` | Transport establishment, waiting for a decodable group, gaps and reconnects. A frozen or cached preview is not proof of current video. |
 | `ring_peer` with `loss`, `clock_gap` or `clock_order` | WebRTC marked a discontinuity, a group had an outlying forward interval, or two pictures had conflicting or reversed times. Check published coverage on both sides. A gap can be identified when the next independent picture closes the group. An identical adjacent replay is skipped without an incident. |
 | `ring_peer` with `timing` | A continuous Ring call supplied unusable media timing. Argus keeps verified groups and retries the input. A storage or verification error can still stop recording. |
-| `ring_refresh` | A fresh keyframe was requested during a stall. `waiting_for_key` means new video reached the peer, `audio_only` means only audio advanced, and `no_media` means neither advanced since the last check. These counters cannot localize upstream loss. |
+| `ring_refresh` | `initial_key` means the first incoming video could not start playback and Argus requested a keyframe. During a stall, `waiting_for_key` means new video reached the peer, `audio_only` means only audio advanced, and `no_media` means neither advanced since the last check. These counters cannot localize upstream loss. |
 | `live_wait` | Authenticated Live View responses include same-origin `Server-Timing` values in milliseconds. Compare `access` and `live` (request checks and waiting for media) with the browser's time to first byte. Direct parts report `part-age` since publication and, when available, `part-interval` since the previous publication. For a joined opening these describe the newest part. These measurements overlap. They cannot establish camera-to-screen latency. |
 | `motion_alert` | Check access, stale or full queues and provider delivery. Success indicates provider acceptance or expiry processing. A device can still suppress a notification. |
 | `ring_end` | A fixed category for a remote close, a provider error or a WebSocket close. Includes setup and replacement calls. Use the camera's `last_ring_end` for the active stream. The report excludes provider text and identifiers. |

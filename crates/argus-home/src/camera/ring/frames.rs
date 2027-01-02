@@ -325,6 +325,14 @@ impl Video {
     }
 
     pub(super) fn finish(&mut self, tx: &mpsc::Sender<Pending>) -> Result<()> {
+        self.drain(tx, None)
+    }
+
+    pub(super) fn disconnected(&mut self, tx: &mpsc::Sender<Pending>) -> Result<()> {
+        self.drain(tx, Some(i64::MAX))
+    }
+
+    fn drain(&mut self, tx: &mpsc::Sender<Pending>, audio_until: Option<i64>) -> Result<()> {
         let mut loss = false;
         while let Some(frame) = self.held.pop_front() {
             self.held_bytes -= frame.data.len();
@@ -335,7 +343,8 @@ impl Video {
             }
         }
         self.finish_recovery(tx, None)?;
-        if self.publish_tail(tx, None)? || loss {
+        let trimmed = self.publish_tail(tx, audio_until)? && audio_until.is_none();
+        if trimmed || loss {
             return Err(Fault("loss"));
         }
         Ok(())
@@ -1183,6 +1192,67 @@ mod tests {
                 assert_eq!(last.movie.lengths, [4500; 2]);
                 assert!(rx.is_empty());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transport_end_keeps_received_sound_without_inventing_new_pictures() -> Result<()> {
+        use crate::camera::audio::Anchor;
+        let now = Instant::now();
+        for (ended, packets, kept, duration) in [
+            (true, 4, 4, 21_600),
+            (true, 10, 10, 54_000),
+            (true, 90, 71, 381_600),
+            (false, 10, 4, 21_600),
+        ] {
+            let (tx, mut rx) = mpsc::channel(2);
+            let mut video = Video::default();
+            for n in 0u8..packets {
+                let arrived = now + Duration::from_millis(u64::from(n) * 60);
+                let time = i64::from(n) * 2880;
+                let stamp = Anchor {
+                    time,
+                    arrived,
+                    sender: Some(time),
+                };
+                video.group.audio.packet(stamp, &[0x18, n])?;
+                if n < 4 {
+                    let frame = Packet {
+                        stamp: Anchor {
+                            time: i64::from(n) * 5400,
+                            ..stamp
+                        },
+                        data: if n == 0 { FIRST } else { NEXT }.into(),
+                        contiguous: true,
+                    };
+                    assert_eq!(video.process(&frame, false, &tx)?, Step::Frame);
+                }
+            }
+            if ended {
+                video.disconnected(&tx)?;
+            } else {
+                video.finish(&tx)?;
+            }
+            let part = rx.try_recv().map_err(|_| Fault("tail"))?;
+            part.waiting.end(None, 0);
+            assert_eq!(part.movie.frames.len(), 4);
+            assert_eq!(part.source_audio, u64::from(kept) * 2880);
+            assert_eq!(part.movie.duration(), duration);
+            assert_eq!(
+                part.holds,
+                if duration > 21_600 {
+                    vec![[21_600, duration]]
+                } else {
+                    Vec::new()
+                }
+            );
+            let sound = part.movie.sound.ok_or(Fault("audio"))?;
+            assert_eq!(
+                sound.packets.iter().map(|p| p[1]).collect::<Vec<_>>(),
+                (0..kept).collect::<Vec<u8>>()
+            );
+            assert!(rx.is_empty());
         }
         Ok(())
     }

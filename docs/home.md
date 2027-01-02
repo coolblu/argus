@@ -234,6 +234,11 @@ does not end the recording.
   scrub across files, jump ten seconds or choose a motion time. Use
   **Current file** for individual file actions. Imports stay separate.
   The timeline marks measured gaps, held pictures and separate sessions.
+  Supported browsers read ahead across files using the same decoder. Argus
+  remuxes verified groups in memory without re-encoding or writing a second
+  copy. Two replay readers can run at once. Other viewers, incompatible
+  browsers and large files can use ordinary playback with a brief pause
+  between files.
   A direct Ring camera shows **Saving delayed** if no new group has
   been saved for over six seconds during active recording. **Review gaps**
   opens the camera's recordings after a reported interruption.
@@ -278,7 +283,7 @@ does not end the recording.
   remains unknown. Short groups are written promptly for recovery, then
   joined into files of up to two minutes within the payload and format
   limits. The recording timeline spans those files. During Ring video
-  loss or a jump to a later keyframe, the recorder can keep up to four
+  loss, a jump to a later keyframe or an unexpected close, the recorder can keep up to four
   seconds of available sound. It marks the held picture and excludes it from
   motion detection. A playing file can still contain a video or audio gap.
 - Local streams use a single H.264 or HEVC video track with a 90 kHz

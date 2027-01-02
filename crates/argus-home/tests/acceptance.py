@@ -825,6 +825,19 @@ def local_motion(app):
         assert len(page["clips"]) == 1
         assert page["clips"][0]["motion"] == [[start, end]]
         assert app.request(f"/api/media/{clip['id']}").count(patch) == 1
+        timeline = json.loads(app.request("/api/clips/0/0/9000000000000/9000000000000?timeline"))
+        assert timeline["replay"] and timeline["clips"] == page["clips"]
+        path = f"/api/media/{clip['id']}?replay="
+        stream = app.request(path + "0")
+        assert stream.count(b"moof") == 3 and stream.count(patch) == 1
+        middle = app.request(path + "269999")
+        assert middle.count(b"moof") == 2 and middle.count(patch) == 1
+        tail = app.request(path + "359999")
+        assert tail.count(b"moof") == 1 and patch not in tail
+        app.request(path + "360000", expected=416)
+        app.request(path + "-1", expected=416)
+        app.request(path + "0", Range="bytes=0-10", expected=416)
+        assert app.request(f"/api/media/{clip['id']}").count(patch) == 1
 
 
 def storage_upgrade(app):

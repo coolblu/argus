@@ -665,7 +665,11 @@ async fn clips(
         spawn_blocking(move || s.library.clips(id, from, until, before, limit)).await??;
     let more = items.len() > limit;
     items.truncate(limit);
-    Ok(Json(json!({"clips":items,"more":more})))
+    let mut page = json!({"clips":items,"more":more});
+    if uri.query() == Some("timeline") {
+        page["replay"] = true.into();
+    }
+    Ok(Json(page))
 }
 
 async fn upload(State(s): State<App>, Id(id): Id<i64>, req: Request) -> Result<Json<Clip>> {

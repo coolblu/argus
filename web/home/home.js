@@ -1,9 +1,9 @@
 import { routes, importSteps } from "/flow.js"
-import { byDay, timeline, rail, readDay, playDay } from "/timeline.js"
+import { byDay, timeline, rail, readRecordingPage, readDay, playDay } from "/timeline.js"
 import { videos } from "/zip.js"
 import { alertSettings, updateAlerts, renewAlerts } from "/alerts.js"
 import { strings } from "/text.js"
-import { attachViewer, liveScreen } from "/live.js"
+import { attachViewer, liveScreen, playSequence } from "/live.js"
 
 const $ = selector => document.querySelector(selector)
 const content = $("#content")
@@ -1645,7 +1645,7 @@ async function openDay(c, initial) {
     const line = await read()
     if (controller.signal.aborted) return
     $("#partDetails").disabled = $("#timelineSeek").disabled = false
-    playDay(panel,line,{t,localTime,read,initial,showFile:playClip,failed:showError})
+    playDay(panel,line,{t,localTime,read,initial,showFile:playClip,failed:showError,playSequence,signal:controller.signal})
   } catch (e) {
     if (!controller.signal.aborted) {
       $("#timelineStatus").textContent = ""
@@ -1681,8 +1681,9 @@ async function list(append = false) {
   const before = clips.at(-1)?.id || end
   paging.textContent = t.loading
   try {
-    const data = await request(`/api/clips/${cameraFilter}/${from}/${until}/${before}?timeline`)
-    if (version !== listRevision || !results.isConnected) return
+    const active = () => version === listRevision && results.isConnected
+    const data = await readRecordingPage(`/api/clips/${cameraFilter}/${from}/${until}/`,before,request,active)
+    if (!active()) return
     const known = new Set(clips.map(c => c.id))
     clips.push(...data.clips.filter(c => !known.has(c.id)))
     let lastDay = null

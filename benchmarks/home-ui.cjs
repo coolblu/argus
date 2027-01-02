@@ -953,6 +953,145 @@ test("Local motion expires per camera and only marked recordings offer a jump", 
   assert.deepEqual(errors,[])
 })
 
+test("Recordings completes a day across pages without loading older days or losing markers",async()=>{
+  const errors=[]
+  const page=await open(errors)
+  const start=new Date(2026,2,8,12).getTime()
+  const camera={id:1,name:"Entry",brand:"ring",method:"ringLive",count:1609}
+  const rows=Array.from({length:1609},(_,n)=>({
+    id:1609-n,camera:1,origin:"capture",sequence:4,duration:180000,
+    saved:n===1608 ? start-24*3600000 : start-n*2000,
+    motion:[180,700,1440].includes(n)?[[0,90000]]:[],
+    timing:{start_ms:start-(n+1)*2000,interrupted:n===960,before_ms:n===960?2500:0,fill_ms:0},
+  }))
+  await page.route(origin+"/api/home",r=>r.fulfill({json:{now:start+1000,cameras:[camera],jobs:{},
+    storage:{state:"ready",limit:1e10},destination:{choices:1}}}))
+  const cursors=[]
+  await page.route(origin+"/api/clips/**",r=>{
+    const before=Number(new URL(r.request().url()).pathname.split("/").at(-1))
+    cursors.push(before)
+    const all=rows.filter(x=>x.id<before)
+    return r.fulfill({json:{clips:all.slice(0,512),more:all.length>512}})
+  })
+  await page.route(origin+"/api/poster/*",r=>r.fulfill({status:204}))
+  await page.goto(origin+"/#recordings")
+  await page.reload()
+  await page.locator("#paging [data-do=more]").waitFor()
+  const first=page.locator("#results .recording-day").first()
+  assert.equal(await first.locator(".activity-mark").count(),3)
+  assert.equal(await first.locator(".break-mark").count(),1)
+  assert.equal(await page.locator("#results .recording-day").count(),1)
+  assert.deepEqual(cursors.slice(-3),[1098,586,74])
+  await page.locator("#paging [data-do=more]").click()
+  await page.locator("#results .recording-day").nth(1).waitFor()
+  assert.equal(await page.locator("#results .recording-day").count(),2)
+  assert.equal(await first.locator(".activity-mark").count(),3)
+  assert.equal(await page.locator("#paging [data-do=more]").count(),0)
+  assert.deepEqual(errors,[])
+})
+
+test("A busy or oversized replay falls back to the original file, and changing tracks advances",async t=>{
+  const errors=[]
+  const page=await open(errors)
+  const sample=await cameraSample(page,t)
+  if(!sample) return
+  const now=Date.now()
+  const clips=[2,1].map(id=>({id,camera:1,origin:"capture",sequence:3,duration:90000,saved:now+id*1000,codec:"h264"}))
+  await page.route(origin+"/api/home",r=>r.fulfill({json:{now:now+5000,cameras:[
+    {id:1,name:"Side",brand:"ring",method:"ringLive",count:2}],jobs:{},storage:{state:"ready",limit:1e10},destination:{choices:1}}}))
+  await page.route(origin+"/api/clips/**",r=>r.fulfill({json:{clips,more:false,replay:true}}))
+  await page.route(origin+"/api/poster/*",r=>r.fulfill({status:204}))
+  const requests=[]
+  let refusal=409
+  await page.route(origin+"/api/media/**",r=>{
+    const u=new URL(r.request().url())
+    const id=+u.pathname.split("/").at(-1)
+    const stream=u.searchParams.has("replay")
+    requests.push([id,stream])
+    if(stream&&refusal)return r.fulfill({status:refusal})
+    const codec=stream&&id===2&&requests.filter(([n])=>n===2).length===1?"avc1.42E01E":"avc1.42E01E,opus"
+    return r.fulfill({contentType:"video/mp4",body:sample.body,headers:{"x-codec":codec,"x-start":"0"}})
+  })
+  await page.goto(origin+"/#recordings")
+  await page.reload()
+  for(refusal of [409,416,0]){
+    requests.length=0
+    await page.locator(".recording-day").click()
+    await page.waitForFunction(()=>Number(document.querySelector("#timelineSeek")?.value)>1300,null,{timeout:7000})
+    assert.deepEqual(requests[0],[1,true])
+    if(refusal){
+      for(const part of [1,2])assert(requests.some(([n,stream])=>n===part&&!stream))
+    }else{
+      assert(requests.filter(([n])=>n===2).length>=2)
+      assert(!requests.some(([n,stream])=>n===1&&!stream))
+    }
+    await page.keyboard.press("Escape")
+    await page.locator("#movie").waitFor({state:"detached"})
+  }
+  assert.deepEqual(errors,[])
+})
+
+test("The day player keeps a single decoder across short recordings with rolling read-ahead",async t=>{
+  const errors=[]
+  const page=await open(errors)
+  const sample=await cameraSample(page,t)
+  if(!sample) return
+  const start=new Date(2026,5,1,12).getTime()
+  const clips=Array.from({length:12},(_,i)=>({id:12-i,camera:1,origin:"capture",sequence:7,
+    duration:90000,saved:start+(12-i)*1000,codec:"h264",width:64,height:64,depth:8,
+    timing:{start_ms:start+(11-i)*1000,before_ms:i===9?650:0,interrupted:i===9,fill_ms:0}}))
+  await page.route(origin+"/api/home",r=>r.fulfill({json:{now:start+14000,cameras:[
+    {id:1,name:"Hall",brand:"ring",method:"ringLive",count:12}],jobs:{},storage:{state:"ready",limit:1e10},destination:{choices:1}}}))
+  await page.route(origin+"/api/clips/**",r=>r.fulfill({json:{clips,more:false,replay:true}}))
+  await page.route(origin+"/api/poster/*",r=>r.fulfill({status:204}))
+  const progress=[],plain=[]
+  await page.route(origin+"/api/media/**",async r=>{
+    const u=new URL(r.request().url())
+    const id=+u.pathname.split("/").at(-1)
+    if(!u.searchParams.has("replay")){
+      plain.push(id)
+      return r.fulfill({contentType:"video/mp4",body:sample.body})
+    }
+    progress.push(id)
+    if(id>1)await new Promise(done=>setTimeout(done,130))
+    return r.fulfill({contentType:"video/mp4",body:sample.body,
+      headers:{"x-codec":"avc1.42E01E,opus","x-start":"0"}})
+  })
+  await page.goto(origin+"/#recordings")
+  await page.reload()
+  const card=page.locator(".recording-day")
+  await card.waitFor()
+  await page.evaluate(()=>{
+    window.events=[]
+    for(const name of ["waiting","playing","loadstart","error"])document.addEventListener(name,e=>{
+      if(e.target.id==="movie")window.events.push(name)
+    },true)
+  })
+  await card.click()
+  await page.waitForFunction(()=>Number(document.querySelector("#timelineSeek")?.value)>3000,null,{timeout:8500})
+  assert.deepEqual(plain,[])
+  assert.deepEqual(progress.slice(0,4),[1,2,3,4])
+  assert(progress.length<12)
+  const trace=await page.evaluate(()=>window.events)
+  assert.equal(trace.filter(n=>n==="loadstart").length,1)
+  assert(!trace.slice(trace.indexOf("playing")+1).includes("waiting"))
+  assert(!trace.includes("error"))
+  await page.locator("#dayPlay").click()
+  await page.locator("#timelineSeek").evaluate(e=>{
+    e.value=10900
+    e.dispatchEvent(new Event("input"))
+    e.dispatchEvent(new Event("change"))
+  })
+  await page.waitForFunction(()=>document.querySelector("#movie")?.readyState>=2&&document.querySelector("#movie").paused)
+  assert.equal(Number(await page.locator("#timelineSeek").inputValue()),10900)
+  await page.locator("#dayPlay").click()
+  await page.waitForFunction(()=>Number(document.querySelector("#timelineSeek")?.value)>11200)
+  assert(progress.includes(11))
+  await page.keyboard.press("Escape")
+  await page.locator("#movie").waitFor({state:"detached"})
+  assert.deepEqual(errors,[])
+})
+
 test("Recording timeline joins camera parts, preserves breaks and advances without another tap", async t => {
   const errors = []
   const page = await open(errors)
